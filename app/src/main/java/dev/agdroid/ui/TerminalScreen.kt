@@ -558,7 +558,9 @@ enum class TerminalKey(val label: String, val keyCode: Int = 0, val bytes: Strin
 /** Экран терминала одной сессии: эмулятор Termux поверх [PaneController]. */
 @Composable
 fun TerminalScreen(title: String, controller: PaneController, subtitle: String? = null, side: String? = null, onBack: (() -> Unit)? = null, stream: dev.agdroid.ssh.PresentStream? = null,
-                   header: @Composable () -> Unit = {}, actions: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {},
+                   header: @Composable () -> Unit = {}, askSwitcher: (@Composable () -> Unit)? = null,
+                   /** covered — терминал закрыт страницей; usable — ввод открыт и поверх ничего нет (iOS `PaneView.commandsUsable`). */
+                   actions: @Composable (covered: Boolean, usable: Boolean) -> Unit = { _, _ -> },
                    switchPane: ((Int) -> Unit)? = null,
                    /** Где хранить «Текст» этой панели: черновики хоста, имя панели и сессии. */
                    drafts: dev.agdroid.core.ComposeDrafts? = null, draftPane: String? = null, draftSession: String? = null,
@@ -612,7 +614,7 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
             onDispose { controller.onTyped = null; stream.close() }
         }
         LaunchedEffect(stream, phase) { stream.setLeading(phase == PaneController.Phase.Live) }
-        AskDialog(stream)
+        AskDialog(stream, askSwitcher)
     }
     // статус агента, как в подзаголовке iPhone: пока поток событий жив; без статуса — idle
     val link = stream?.link?.collectAsState()?.value
@@ -691,12 +693,12 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
         composeColors = ComposeColors(Color(background), Color(foreground)),
         overlay = {
             if (stream != null) {
-                PaneOverlay(stream.pages, bars)
+                androidx.compose.runtime.CompositionLocalProvider(LocalHostLook provides look) { PaneOverlay(stream.pages, bars) }
                 HudOverlay(stream, Color(background), Color(foreground)) // над страницами, как на маке
             }
         },
         header = header,
-        actions = actions,
+        actions = { actions(covered, phase == PaneController.Phase.Live && accepts && !covered && !questioned && !compose.open) },
         onTakeBack = { controller.takeBack() },
         onRetrySize = { controller.retrySize() },
         onPhoneSize = { controller.openAtPhoneSize() },

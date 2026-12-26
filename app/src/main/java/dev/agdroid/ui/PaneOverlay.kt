@@ -182,11 +182,12 @@ private fun PageBar(s: PanePages.Shown, ctl: PageControl, onClose: () -> Unit, o
 /**
  * Вопрос `agtermctl ask` (02 §2.7), как карточка iOS: заголовок, текст, поле ввода или список со строкой «Другое»,
  * кнопки вопроса. Кнопка неактивна, пока мак такой ответ не примет. После ответа — «Ответ отправлен» до ask.dismiss.
- * Закрыть мимо кнопок нельзя: отвечает только кнопка.
+ * Закрыть мимо кнопок нельзя: отвечает только кнопка. [switcher] — половины разделённой сессии: карточка закрывает
+ * строку над терминалом, а по ней видно, где спросили, и можно уйти в другую (iOS `PaneView.cards`).
  */
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-fun AskDialog(stream: PresentStream) {
+fun AskDialog(stream: PresentStream, switcher: (@Composable () -> Unit)? = null) {
     val ask by stream.ask.collectAsState()
     val sent by stream.sent.collectAsState()
     val a = ask ?: return
@@ -203,6 +204,7 @@ fun AskDialog(stream: PresentStream) {
     androidx.compose.ui.window.Dialog(onDismissRequest = {}, properties = androidx.compose.ui.window.DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)) {
         Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.testTag("ask")) {
             Column(Modifier.padding(24.dp)) {
+                switcher?.let { Box(Modifier.padding(bottom = 16.dp)) { it() } }
                 Column(Modifier.weight(1f, fill = false).verticalScroll(androidx.compose.foundation.rememberScrollState())) {
                     Text(a.title, style = MaterialTheme.typography.headlineSmall)
                     a.message?.takeIf { it.isNotBlank() }?.let {

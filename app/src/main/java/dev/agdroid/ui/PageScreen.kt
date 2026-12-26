@@ -86,16 +86,28 @@ import java.io.ByteArrayInputStream
 import java.util.Base64
 import java.util.UUID
 
-/** Цвета страницы из темы приложения (04 §5.1). */
-data class PageColors(val background: String, val foreground: String, val dark: Boolean) {
-    fun css(styled: Boolean) = PageTheme.css(background, foreground, dark, PageTheme.palette(dark), styled)
+/** Цвета страницы (04 §5.1): темы приложения, а у страницы над терминалом — темы мака, если он её прислал. */
+data class PageColors(val background: String, val foreground: String, val dark: Boolean, val palette: List<String> = PageTheme.palette(dark)) {
+    fun css(styled: Boolean) = PageTheme.css(background, foreground, dark, palette, styled)
 }
+
+/** Тема терминала мака для страниц над ним (iOS `TerminalScreen.pageTheme`); у прочих страниц — null. */
+val LocalHostLook = androidx.compose.runtime.compositionLocalOf<dev.agdroid.core.HostLook?> { null }
+
+private fun webTheme(dark: Boolean) = if (dark) android.R.style.Theme_Material_NoActionBar else android.R.style.Theme_Material_Light_NoActionBar
 
 private fun Color.hex() = "#%06x".format(toArgb() and 0xffffff)
 
 @Composable
 fun pageColors(backgroundColor: String? = null): PageColors {
     val mode by Appearance.theme
+    LocalHostLook.current?.let { look ->
+        val host = terminalColors(resolveTheme(mode, isSystemInDarkTheme()), look)
+        val bg = PageTheme.hex(backgroundColor) ?: host.getProperty("background")
+        val dark = PageTheme.isDark(bg)
+        return PageColors(bg, host.getProperty("foreground"), dark,
+            PageTheme.palette(dark).mapIndexed { i, own -> look.palette.getOrNull(i)?.let(PageTheme::hex) ?: own })
+    }
     // фон, заданный странице (`--background-color`), и читаемый на нём текст
     PageTheme.hex(backgroundColor)?.let { bg ->
         val dark = PageTheme.isDark(bg)
@@ -292,6 +304,9 @@ fun PageWeb(
     }
     val ctx = LocalContext.current
     val colors = pageColors(page.backgroundColor)
+    // WebView создаётся один раз, а тема меняется: перехватчик берёт цвета отсюда
+    val latest = rememberUpdatedState(colors)
+    var themed by remember { mutableStateOf<android.view.ContextThemeWrapper?>(null) }
     var web by remember { mutableStateOf<WebView?>(null) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -309,7 +324,6 @@ fun PageWeb(
     val assets = remember { { name: String -> ctx.assets.open(name).bufferedReader().use { it.readText() } } }
     val document = page.source is PageSource.Document
     val links = page.markdownLinks?.takeIf { page.source is PageSource.Markdown }
-    val styled = colors.css(styled = true)
     val bridged = bridge != null && PageBridge.bridged(page.source) && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
     val nonce = remember(page.page) { java.util.UUID.randomUUID().toString().replace("-", "") }
     val bridgeScript = remember(page.page) { PageBridge.script(page.javascript) + if (refusesText) dev.agdroid.core.Panels.TEXT_GUARD else "" }
@@ -321,7 +335,7 @@ fun PageWeb(
         val file = if (MarkdownPage.normalize(path) == MarkdownPage.normalize(src)) src else MarkdownPage.linkedDocument(path, links!!.root)
         if (!mainFrame || file == null) return refuse("not a linked markdown file")
         return try {
-            val html = kotlinx.coroutines.runBlocking { buildMarkdown(fetch, file, assets, styled, links = true) }
+            val html = kotlinx.coroutines.runBlocking { buildMarkdown(fetch, file, assets, latest.value.css(styled = true), links = true) }
             WebResourceResponse("text/html", "utf-8", 200, "OK", mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(html.toByteArray()))
         } catch (e: Exception) { refuse(e.message ?: e.toString()) }
     }
@@ -336,7 +350,10 @@ fun PageWeb(
     val bars = rememberUpdatedState(onBars)
     Column(modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth().background(Color(android.graphics.Color.parseColor(colors.background)))) {
-            if (!gone) AndroidView(modifier = Modifier.fillMaxSize().testTag("page-web"), factory = { c ->
+            if (!gone) AndroidView(modifier = Modifier.fillMaxSize().testTag("page-web"), factory = { base ->
+                // `prefers-color-scheme` страницы WebView берёт из темы контекста, а тема приложения всегда тёмная
+                val c = android.view.ContextThemeWrapper(base, webTheme(colors.dark))
+                themed = c
                 WebView(c).apply {
                     PageProfiles.attach(this, page.page, page.persistent)
                     val scroll = dev.agdroid.core.ScrollBars((24 * c.resources.displayMetrics.density).toInt())
@@ -379,8 +396,6 @@ fun PageWeb(
                     settings.builtInZoomControls = true // щипок; кнопок «+ −» нет
                     settings.displayZoomControls = false
                     runCatching { settings.isAlgorithmicDarkeningAllowed = false }
-                    if (home != null && page.javascript && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
-                        WebViewCompat.addDocumentStartJavaScript(this, PageTheme.script(colors.css(styled = false)), setOf("*"))
                     setBackgroundColor(android.graphics.Color.parseColor(colors.background))
                     // снаружи в страницу тащат только текст: файл (uri, картинка) не принимаем
                     setOnDragListener { _, e ->
@@ -411,7 +426,7 @@ fun PageWeb(
                                 val r = fetch(path)
                                 val (mime, charset) = r.mimeType.split(";").let { it[0].trim() to it.getOrNull(1)?.substringAfter("charset=")?.trim() }
                                 val body = if (mime == "text/html" && request.isForMainFrame)
-                                    injectTheme(r.body.toString(Charsets.UTF_8), colors.css(styled = true), nonce.takeIf { bridged },
+                                    injectTheme(r.body.toString(Charsets.UTF_8), latest.value.css(styled = true), nonce.takeIf { bridged },
                                         if (bridged) bridgeScript else "", noScript).toByteArray() else r.body
                                 val headers = mapOf("Cache-Control" to "no-store") +
                                     if (noScript) mapOf("Content-Security-Policy" to PageBridge.noScriptPolicy(nonce)) else emptyMap()
@@ -529,9 +544,19 @@ fun PageWeb(
     // после IO корутина не обязана на него вернуться (E2E это поймал).
     var generation by remember { mutableStateOf(0) }
     control.reloadOriginal = { error = null; gone = false; generation++ }
-    LaunchedEffect(web, page.source, colors, generation) {
+    // тема сменилась при открытой странице; скрипт темы страницы-ссылки действует со следующего перехода
+    DisposableEffect(web, colors) {
+        val w = web
+        w?.setBackgroundColor(android.graphics.Color.parseColor(colors.background))
+        themed?.setTheme(webTheme(colors.dark))
+        w?.dispatchConfigurationChanged(w.resources.configuration) // тему контекста WebView перечитывает только здесь
+        val script = if (w != null && home != null && page.javascript && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
+            WebViewCompat.addDocumentStartJavaScript(w, PageTheme.script(colors.css(styled = false)), setOf("*")) else null
+        onDispose { runCatching { script?.remove() } }
+    }
+    // ссылку из-за темы не перезагружаем: в ней могла быть набранная форма (iOS `HtmlOverlayPage.applyTheme`)
+    LaunchedEffect(web, page.source, colors.takeIf { home == null }, generation) {
         val w = web ?: return@LaunchedEffect
-        w.setBackgroundColor(android.graphics.Color.parseColor(colors.background)) // тема сменилась при открытой странице
         val base = "https://$origin/"
         try {
             when (val s = page.source) {

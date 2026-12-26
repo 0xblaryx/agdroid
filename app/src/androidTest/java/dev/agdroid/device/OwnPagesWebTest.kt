@@ -3,6 +3,8 @@ package dev.agdroid.device
 import android.graphics.Color
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -71,6 +73,26 @@ class OwnPagesWebTest {
     }
 
     @Test fun aPdf() = shows(PageSource.Pdf("/n/d.pdf"), mapOf("/n/d.pdf" to ("application/pdf" to pdf())))
+
+    // тема мака пришла или сменилась при открытой странице: и переменные agterm, и выбор светлых стилей самой страницей
+    private fun turnsRed(css: String, from: String, to: String) {
+        var look by androidx.compose.runtime.mutableStateOf(dev.agdroid.core.HostLook(background = from))
+        rule.setContent {
+            androidx.compose.runtime.CompositionLocalProvider(dev.agdroid.ui.LocalHostLook provides look) {
+                PageWeb(PresentationPage("11111111-1111-1111-1111-111111111111", "T", "x", PageSource.File("/n/a.html", null)),
+                    { PageServeClient.Response("text/html", "<style>$css</style><div style='height:600px'></div>".toByteArray()) }, Modifier.fillMaxSize())
+            }
+        }
+        Thread.sleep(1_500) // первая тема показана
+        org.junit.Assert.assertFalse(seesRed())
+        look = dev.agdroid.core.HostLook(background = to)
+        rule.waitUntil(15_000) { seesRed() }
+    }
+
+    @Test fun aPageFollowsTheMacsTheme() = turnsRed("div{background:var(--agterm-background)}", "#102030", "#c81e1e")
+
+    @Test fun aPageUsesItsLightStylesUnderALightMacTheme() =
+        turnsRed("div{background:#000}@media(prefers-color-scheme:light){div{background:rgb(200,30,30)}}", "#102030", "#ffffff")
 
     // файл, который система не читает, — ошибка на странице; после замены на маке «Обновить» показывает новый
     @Test fun aBrokenPdfSaysSoAndReloads() {

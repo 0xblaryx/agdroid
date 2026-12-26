@@ -562,13 +562,16 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         // спрятанная строка половин (iOS «Hide split switch»): сторона уходит в подзаголовок, переключает свайп
         val hide = remember { ComposePrefs.hideSplitSwitch(this@MainActivity) }
         val shownSide = if (hide && session.panes.size > 1) shownSideLabel(session, pane.identity) else null
-        key(pane.identity) { PaneTerminal(host, session, window, pane, keeping, onBack, swipe, drafts, shownSide) {
-            if (session.panes.size > 1 && !hide) PaneSwitcher(session, pane.identity, drafted = kept.keys, drafts = drafts) { shown = it } } }
+        val switcher: (@Composable () -> Unit)? = if (session.panes.size < 2) null else {
+            { PaneSwitcher(session, pane.identity, drafted = kept.keys, drafts = drafts) { shown = it } }
+        }
+        key(pane.identity) { PaneTerminal(host, session, window, pane, keeping, onBack, swipe, drafts, shownSide, switcher) { if (!hide) switcher?.invoke() } }
     }
 
     @Composable
     private fun PaneTerminal(host: Host, session: CatalogSession, window: String?, pane: dev.agdroid.core.CatalogPane, keeping: Boolean?, onBack: () -> Unit,
-                             switchPane: ((Int) -> Unit)?, drafts: dev.agdroid.core.ComposeDrafts, shownSide: String?, header: @Composable () -> Unit) {
+                             switchPane: ((Int) -> Unit)?, drafts: dev.agdroid.core.ComposeDrafts, shownSide: String?,
+                             askSwitcher: (@Composable () -> Unit)?, header: @Composable () -> Unit) {
         val controller = remember(host, session.id) {
             PaneController({ HostLogin.open(host) }, pane, session.hasAgent,
                 // выбор из меню строки держится и при смене половины, пока не вернулись к списку (iOS #1301)
@@ -590,18 +593,19 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             }
         }
         TerminalScreen(session.name, controller, subtitle = host.name, side = shownSide, onBack = onBack, stream = stream, header = header, switchPane = switchPane,
-            drafts = drafts, draftPane = pane.identity, draftSession = session.id, openOriginal = openOriginal, actions = {
+            drafts = drafts, draftPane = pane.identity, draftSession = session.id, openOriginal = openOriginal, askSwitcher = askSwitcher, actions = { covered, usable ->
             // в разделённой сессии — в показанной половине (`--pane-id`, новый мак)
-            CustomCommandsMenu(host, session.id, window, pane.identity.takeIf { session.panes.size > 1 })
+            CustomCommandsMenu(host, session.id, window, pane.identity.takeIf { session.panes.size > 1 }, enabled = usable, hidden = covered)
         })
     }
 
     /**
      * «⋮ → Свои команды» мака (iOS CustomCommands, #1272) для терминала и страницы: список `keymap list`, запуск
      * `keymap run` в окне сессии. У agterm-server своих команд нет — меню не показываем; [enabled] — канал живой.
+     * [hidden] прячет кнопку, а не всё меню: команда может сама открыть страницу, и отказ мака всё равно надо показать.
      */
     @Composable
-    private fun CustomCommandsMenu(host: Host, session: String, window: String?, pane: String?, enabled: Boolean = true) {
+    private fun CustomCommandsMenu(host: Host, session: String, window: String?, pane: String?, enabled: Boolean = true, hidden: Boolean = false) {
         if (window.isNullOrEmpty()) return
         var commands by remember { mutableStateOf(false) }
         var names by remember { mutableStateOf<List<String>?>(null) }
@@ -616,7 +620,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             }.getOrElse { ActionReply.Unanswered }
             runOnUiThread { done(reply) }
         }
-        Box {
+        if (!hidden) Box {
             IconButton(onClick = { menu = true }, enabled = enabled, modifier = Modifier.testTag("terminal-more")) { Icon(Icons.Outlined.MoreVert, stringResource(R.string.more)) }
             DropdownMenu(menu, { menu = false }) {
                 DropdownMenuItem(text = { Text(stringResource(R.string.custom_commands)) }, modifier = Modifier.testTag("custom-commands-open"), onClick = {

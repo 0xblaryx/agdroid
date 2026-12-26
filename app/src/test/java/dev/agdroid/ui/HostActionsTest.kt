@@ -56,6 +56,10 @@ class HostActionsTest {
     }, prepare)
 
     private fun waitForTag(tag: String) = rule.waitUntil(10_000) { rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty() }
+    /** Не [FakeMac.awaitPresent]: он держит главный поток, а кадр появится только от работы экрана. */
+    private fun waitForFrame(mac: FakeMac, vararg parts: String) =
+        rule.waitUntil(10_000) { rule.waitForIdle(); mac.presentReceived.any { l -> parts.all(l::contains) } }
+    private fun waitForGone(tag: String) = rule.waitUntil(10_000) { rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isEmpty() }
     private fun waitFor(text: String) = rule.waitUntil(10_000) { rule.onAllNodes(hasText(text, substring = true)).fetchSemanticsNodes().isNotEmpty() }
     private fun menu(session: String, action: RowAction) {
         waitForTag("session:$session")
@@ -193,13 +197,29 @@ class HostActionsTest {
     @Test fun aCustomCommandRunsOnceInTheOpenSessionAndItsRefusalIsShown() = onMac { mac, _ ->
         mac.sessionReply = { if (it.startsWith("keymap list")) """{"ok":true,"result":{"keymap":{"commands":[{"name":"build"},{"name":"--deploy all"}]}}}""" else """{"ok":false,"error":"no such command"}""" }
         rule.onNodeWithTag("session:$id").performClick()
-        waitForTag("terminal-more")
+        rule.waitUntil(10_000) { rule.onAllNodes(hasTestTag("terminal-more") and androidx.compose.ui.test.isEnabled()).fetchSemanticsNodes().isNotEmpty() }
         rule.onNodeWithTag("terminal-more").performClick()
         rule.onNodeWithTag("custom-commands-open").performClick()
         waitFor("--deploy all")
         rule.onNodeWithText("--deploy all").performClick()
         waitFor("no such command")
         assertEquals(listOf("keymap list --json", "keymap run --target $id --window $window --json -- --deploy all"), mac.sessionCommands.toList())
+    }
+
+    // карточка вопроса закрывает переключатель половин: без своего из неё не уйти в другую, не ответив
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun aQuestionInASplitLetsGoToTheOtherHalfUnanswered() = onMac { mac, _ ->
+        fun half(n: Int) = """{"identity":"P$n","daemon":"agterm-${"$n".repeat(32)}","endpoint":{"executable":"/zmx","socketDirectory":"/tmp"}}"""
+        mac.delta("session.added", """"workspace":"$workspace","index":9,"session":{"id":"D","name":"split","lifecycle":"live","primary":"P1","axis":"vertical","panes":[${half(1)},${half(2)}]}""")
+        waitForTag("session:D")
+        rule.onNodeWithTag("session:D").performClick()
+        waitForFrame(mac, "lead.report", "P1")
+        mac.presentOut!!("""{"gen":7,"kind":"ask.request","rev":10,"ask":{"id":"A","owner":7,"title":"Deploy?","buttons":[{"id":"y","label":"Yes"}]}}""")
+        waitForTag("ask")
+        rule.onNode(hasTestTag("pane-switch:1") and androidx.compose.ui.test.hasAnyAncestor(hasTestTag("ask"))).performClick()
+        waitForFrame(mac, "ask.rejected", "\"A\"")
+        rule.waitUntil(10_000) { rule.waitForIdle(); mac.attaches.any { it.contains("2".repeat(32)) } }
+        waitForGone("ask")
     }
 
     @Test fun aSnoozeGoesToTheSessionWithTheChosenTime() = onMac { mac, _ ->

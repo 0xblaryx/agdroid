@@ -8,6 +8,7 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ### Added
 
+- In a split session a question from the Mac shows which pane asked, and you can go to the other pane and answer later.
 - PDF pages zoom with a pinch or a double tap and stay sharp, and they have Reload after an error.
 - Web pages zoom with a pinch.
 - Text pages show code in color with line numbers, diffs color each file in its own language, and logs keep the colors their program wrote.
@@ -15,6 +16,8 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ### Changed
 
+- Pages over a terminal use the Mac's terminal theme when the Mac shares it, and a web page keeps what you typed when the theme changes.
+- The commands menu is hidden while a page covers the terminal, and off until the terminal takes input.
 - Text with line breaks is no longer pasted into a program that did not ask for a paste, because each line would run at once. The app says so and the text stays in the Text panel, as on the iPhone.
 - The terminal cursor takes the shape set on the Mac.
 - With two pages over a terminal, one tap on the terminal button shows the terminal.
@@ -23,6 +26,8 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ### Fixed
 
+- Pages with their own light and dark styles follow a light theme; they always took the dark one.
+- A page left open while the theme changes takes the new colors.
 - With a hardware keyboard, the first space typed after returning to the app no longer leaves the terminal.
 - With the app in the background, the phone lets go of the terminal: the Mac can take the pane back and gets its questions. Opening the app again returns the pane, unless it was used on the Mac meanwhile.
 - A button pressed on a page while the connection is down no longer acts later, after it returns.

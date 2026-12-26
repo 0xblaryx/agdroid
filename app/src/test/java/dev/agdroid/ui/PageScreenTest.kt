@@ -1,5 +1,7 @@
 package dev.agdroid.ui
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.test.assertIsEnabled
@@ -101,6 +103,24 @@ class PageScreenTest {
         rule.onNodeWithText("https://other.example/").assertDoesNotExist()
         rule.runOnUiThread { assertTrue(client.shouldOverrideUrlLoading(w, request("https://other.example/", tap = true))) }
         rule.onNodeWithText("https://other.example/").assertExists()
+    }
+
+    // смена темы перезагружала страницу-ссылку: набранная в ней форма пропадала
+    @Test fun aNewThemeDoesNotReloadALink() {
+        lateinit var root: android.view.View
+        var look by androidx.compose.runtime.mutableStateOf(dev.agdroid.core.HostLook(background = "#102030"))
+        rule.setContent { root = androidx.compose.ui.platform.LocalView.current
+            androidx.compose.runtime.CompositionLocalProvider(LocalHostLook provides look) {
+                PageWeb(dev.agdroid.core.PresentationPage("P", "T", "x", dev.agdroid.core.PageSource.Url("https://example.com/")), { error("no files") }) } }
+        fun web(v: android.view.View = root): android.webkit.WebView? = v as? android.webkit.WebView
+            ?: (v as? android.view.ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { web(g.getChildAt(it)) } }
+        rule.waitForIdle()
+        val shadow = org.robolectric.Shadows.shadowOf(web()!!)
+        assertEquals("https://example.com/", shadow.lastLoadedUrl)
+        rule.runOnUiThread { web()!!.loadUrl("https://example.com/form") } // человек ушёл дальше
+        look = dev.agdroid.core.HostLook(background = "#ffffff")
+        rule.waitForIdle()
+        assertEquals("https://example.com/form", shadow.lastLoadedUrl)
     }
 
     @Test fun noNavigationBarWhenPageHasNone() {
