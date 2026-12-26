@@ -569,8 +569,10 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     var ctrl by remember { mutableStateOf(false) }
     val holder = remember { arrayOfNulls<TerminalView>(1) }
     val hold = remember(controller) { ReplayHold { holder[0] } }
+    var pasteRefused by remember { mutableStateOf(false) }
+    if (pasteRefused) PasteRefusedDialog { pasteRefused = false }
     val session = remember(controller) {
-        TerminalSession(controller, 5000, SessionClient(context, hold::output) { holder[0] }).also { s ->
+        TerminalSession(controller, 5000, SessionClient(context, hold::output, { stream?.look?.value?.cursorStyle }, { pasteRefused = true }) { holder[0] }).also { s ->
             s.setRoleListener { controller.onRoleReport(it) }
         }
     }
@@ -616,7 +618,7 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     var asked by remember(controller) { mutableStateOf<String?>(null) }
     asked?.let { url -> LinkDialog(url, onDismiss = { asked = null }) { asked = null; openLink(context, url, stream) } }
     // палитра терминала: тема мака, если он её делит (iOS TerminalScreen `restyle`), иначе телефонная по теме;
-    // общая схема Termux, затем сброс цветов эмулятора и перерисовка
+    // общая схема Termux, затем цвета и курсор эмулятора, кроме заданных самой программой, и перерисовка
     val mode = resolveTheme(Appearance.theme.value, isSystemInDarkTheme())
     val look by (stream?.look ?: remember { kotlinx.coroutines.flow.MutableStateFlow(null) }).collectAsState()
     LaunchedEffect(mode, look) {
@@ -624,7 +626,8 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
         com.termux.view.TerminalRenderer.sReadable = look == null
         TerminalColors.COLOR_SCHEME.updateWith(terminalColors(mode, look))
         TerminalLook.background = look?.background?.let(::hostColor)
-        session.emulator?.mColors?.reset()
+        session.emulator?.mColors?.applyDefaults()
+        session.emulator?.applyDefaultCursorStyle()
         holder[0]?.onScreenUpdated()
     }
     DisposableEffect(Unit) { onDispose { TerminalLook.background = null } }
@@ -644,7 +647,7 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     val scope = rememberCoroutineScope()
     val sender = remember(session) {
         dev.agdroid.core.ComposeSend(
-            paste = { session.emulator?.paste(it) }, // с bracketed paste, если программа его включила
+            paste = { text -> (session.emulator?.paste(text) == true).also { if (!it) pasteRefused = true } },
             enter = { session.write("\r".toByteArray(), 0, 1) },
             later = { ms, action -> val job = scope.launch { delay(ms); action() }; { job.cancel() } },
         )
@@ -677,7 +680,7 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
         onTakeBack = { controller.takeBack() },
         onRetrySize = { controller.retrySize() },
         onPhoneSize = { controller.openAtPhoneSize() },
-        onPaste = { hold.release(); SessionClient(context) { holder[0] }.onPasteTextFromClipboard(session) },
+        onPaste = { hold.release(); session.onPasteTextFromClipboard() },
         onKeyboard = {
             val view = holder[0] ?: return@TerminalChrome
             val imm = context.getSystemService(InputMethodManager::class.java)
@@ -689,7 +692,7 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
         onCompose = { text, send ->
             hold.release()
             val emulator = session.emulator
-            if (!controller.typable || emulator == null) false else if (send) sender.send(text) else { emulator.paste(text); true }
+            if (!controller.typable || emulator == null) false else if (send) sender.send(text) else emulator.paste(text).also { if (!it) pasteRefused = true }
         },
         onKey = { key ->
             hold.release()
@@ -755,7 +758,17 @@ private fun openLink(context: Context, url: String, stream: dev.agdroid.ssh.Pres
     }
 }
 
-private class SessionClient(private val context: Context, private val output: () -> Unit = {}, private val view: () -> TerminalView?) : TerminalSessionClient {
+/** Перевод строки без bracketed paste — это Enter, которого человек не нажимал (iOS `PasteOutcome.refusal`). */
+@Composable
+private fun PasteRefusedDialog(onDismiss: () -> Unit) = AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(stringResource(R.string.paste_refused_title)) },
+    text = { Text(stringResource(R.string.paste_refused)) },
+    confirmButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.ok)) } },
+)
+
+private class SessionClient(private val context: Context, private val output: () -> Unit, private val cursorStyle: () -> String?,
+                            private val onPasteRefused: () -> Unit, private val view: () -> TerminalView?) : TerminalSessionClient {
     override fun onTextChanged(changedSession: TerminalSession) { output(); view()?.onScreenUpdated() }
     override fun onTitleChanged(changedSession: TerminalSession) {}
     override fun onSessionFinished(finishedSession: TerminalSession) { view()?.onScreenUpdated() }
@@ -764,12 +777,17 @@ private class SessionClient(private val context: Context, private val output: ()
     }
     override fun onPasteTextFromClipboard(session: TerminalSession) {
         val text = context.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() ?: return
-        session.emulator?.paste(text)
+        if (session.emulator?.paste(text) == false) onPasteRefused()
     }
     override fun onBell(session: TerminalSession) {}
     override fun onColorsChanged(session: TerminalSession) {}
     override fun onTerminalCursorStateChange(state: Boolean) {}
-    override fun getTerminalCursorStyle(): Int? = null
+    /** Курсор темы мака; `block_hollow` рисуем обычным блоком. */
+    override fun getTerminalCursorStyle(): Int = when (cursorStyle()) {
+        "bar" -> com.termux.terminal.TerminalEmulator.TERMINAL_CURSOR_STYLE_BAR
+        "underline" -> com.termux.terminal.TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE
+        else -> com.termux.terminal.TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK
+    }
     override fun logError(tag: String, message: String) { android.util.Log.e(tag, message) }
     override fun logWarn(tag: String, message: String) { android.util.Log.w(tag, message) }
     override fun logInfo(tag: String, message: String) {}

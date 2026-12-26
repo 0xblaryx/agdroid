@@ -22,6 +22,9 @@ Changes against the original:
 - `TerminalView.holdPicture` and `showLive` (added) keep the drawn text, or nothing, on screen while the emulator goes on taking output; `HoldListener` hears of a new size and of a touch, scroll or key. agdroid hides a conversation printed again this way, as agterm's iPhone app does (#1422).
 - A long press selects the word by Ghostty's boundaries or the whole web link (`TerminalWords`, added), without the brackets and quotes around it, and dragging before the lift adds whole words, as agterm's iPhone app does (#1424).
 - `TextSelectionHandleView` keeps its window's size when it moves: drawn before the window was laid out, the handles of the first selection got a 0x0 window and stayed invisible.
-- `TerminalEmulator` ignores a color index of OSC 104 (reset color) that is no number or past the palette; it threw, which closed the app.
+- `TerminalEmulator` ignores a color index of OSC 104 (reset color) that is no number or past the palette; it threw, which closed the app. A bare OSC 104 leaves the foreground, background and cursor colors.
+- A theme change keeps the colors (`TerminalColors.applyDefaults`) and the cursor style (`TerminalEmulator.applyDefaultCursorStyle`) a program set itself, and `TerminalRenderer` fills the background a program set with OSC 11.
+- `TerminalEmulator.paste` refuses text with line breaks when the program did not turn bracketed paste on, as agterm's iPhone app does, and sends the text with its brackets in one write; the middle mouse button pastes through `TerminalSessionClient`.
+- A touch that stops a glide opens neither the keyboard nor a link.
 
 Each modified or added file says so in its header.

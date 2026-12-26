@@ -117,6 +117,31 @@ class PaneSwipeTest {
         assertEquals("", sent.toString())
     }
 
+    // касание, остановившее прокрутку, открывало клавиатуру
+    @Test fun aTouchThatStopsAGlideIsNoTap() {
+        var taps = 0
+        val client = Proxy.newProxyInstance(TerminalViewClient::class.java.classLoader, arrayOf(TerminalViewClient::class.java)) { _, m, args ->
+            if (m.name == "onSingleTapUp") taps++
+            when (m.returnType) { java.lang.Boolean.TYPE -> false; java.lang.Float.TYPE -> args!![0]; else -> null }
+        } as TerminalViewClient
+        val view = terminal(null, client)
+        "line\r\n".repeat(400).toByteArray().let { view.mEmulator.append(it, it.size) }
+        fun tap() {
+            val t0 = SystemClock.uptimeMillis()
+            view.dispatchTouchEvent(MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, 200f, 400f, 0))
+            view.dispatchTouchEvent(MotionEvent.obtain(t0, t0 + 50, MotionEvent.ACTION_UP, 200f, 400f, 0))
+            shadowOf(android.os.Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(1000))
+        }
+        val t0 = SystemClock.uptimeMillis()
+        view.dispatchTouchEvent(MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, 200f, 200f, 0))
+        for (i in 1..10) view.dispatchTouchEvent(MotionEvent.obtain(t0, t0 + 10 * i, MotionEvent.ACTION_MOVE, 200f, 200f + 40 * i, 0))
+        view.dispatchTouchEvent(MotionEvent.obtain(t0, t0 + 100, MotionEvent.ACTION_UP, 200f, 600f, 0))
+        tap()
+        assertEquals(0, taps)
+        tap()
+        assertEquals(1, taps)
+    }
+
     // Claude Code включает мышь: тогда нажатие обрабатывают и отпускание, и подтверждённый тап; второй открывал превью
     // поверх уже пришедшего оригинала (мак отказывал: страница уже открыта)
     @Test fun aTapOnAPictureUnderMouseTrackingOpensItOnce() {

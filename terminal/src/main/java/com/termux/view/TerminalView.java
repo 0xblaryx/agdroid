@@ -11,15 +11,14 @@
  * touches act on what is drawn under them; in a split (setPaneSwitch) a clearly sideways drag pulls past the edge
  * toward the pane beside it and switches on lift (PaneSwipe);
  * dragging on after a long press adds words to the selection;
- * holdPicture keeps what is drawn, or nothing, on screen while the emulator goes on taking output, until showLive.
+ * holdPicture keeps what is drawn, or nothing, on screen while the emulator goes on taking output, until showLive;
+ * a touch that stops a glide is no tap; the middle mouse button pastes through the session's client.
  */
 package com.termux.view;
 
 import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
 import android.app.Activity;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Typeface;
@@ -29,7 +28,6 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
-import android.text.TextUtils;
 import android.util.AttributeSet;
 import android.view.ActionMode;
 import android.view.HapticFeedbackConstants;
@@ -112,6 +110,8 @@ public final class TerminalView extends View {
     private long mMouseStartDownTime = -1;
 
     final Scroller mScroller;
+    /** The current touch stopped a glide, so its lift opens neither the keyboard nor a link. */
+    private boolean mBraked;
 
     /** What was left in from scrolling movement. */
     float mScrollRemainder;
@@ -182,7 +182,7 @@ public final class TerminalView extends View {
             public boolean onUp(MotionEvent event) {
                 mScrollRemainder = 0.0f;
                 if (mScroller.isFinished()) settleHistory();
-                if (mEmulator != null && mEmulator.isMouseTrackingActive() && !event.isFromSource(InputDevice.SOURCE_MOUSE) && !isSelectingText() && !scrolledWithFinger) {
+                if (mEmulator != null && mEmulator.isMouseTrackingActive() && !event.isFromSource(InputDevice.SOURCE_MOUSE) && !isSelectingText() && !scrolledWithFinger && !mBraked) {
                     if (openLink(event) || openImage(event)) { mTapOpened = event.getDownTime(); return true; }
                     // Quick event processing when mouse tracking is active - do not wait for check of double tapping
                     // for zooming.
@@ -196,7 +196,7 @@ public final class TerminalView extends View {
 
             @Override
             public boolean onSingleTapUp(MotionEvent event) {
-                if (mEmulator == null) return true;
+                if (mEmulator == null || mBraked) return true;
 
                 if (isSelectingText()) {
                     stopTextSelectionMode();
@@ -803,8 +803,11 @@ public final class TerminalView extends View {
 
     private boolean touch(MotionEvent event) {
         final int action = event.getAction();
-        // a touch brakes a glide where it is drawn; the lift settles it on a whole row
-        if (action == MotionEvent.ACTION_DOWN && !mScroller.isFinished()) mScroller.forceFinished(true);
+        // a touch brakes a glide where it is drawn; the lift settles it on a whole row and is no tap
+        if (action == MotionEvent.ACTION_DOWN) {
+            mBraked = !mScroller.isFinished();
+            if (mBraked) mScroller.forceFinished(true);
+        }
 
         if (isSelectingText()) {
             updateFloatingToolbarVisibility(event);
@@ -816,15 +819,7 @@ public final class TerminalView extends View {
                 if (action == MotionEvent.ACTION_DOWN) showContextMenu();
                 return true;
             } else if (event.isButtonPressed(MotionEvent.BUTTON_TERTIARY)) {
-                ClipboardManager clipboardManager = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-                ClipData clipData = clipboardManager.getPrimaryClip();
-                if (clipData != null) {
-                    ClipData.Item clipItem = clipData.getItemAt(0);
-                    if (clipItem != null) {
-                        CharSequence text = clipItem.coerceToText(getContext());
-                        if (!TextUtils.isEmpty(text)) mEmulator.paste(text.toString());
-                    }
-                }
+                if (action == MotionEvent.ACTION_DOWN) mTermSession.onPasteTextFromClipboard();
             } else if (mEmulator.isMouseTrackingActive()) { // BUTTON_PRIMARY.
                 switch (event.getAction()) {
                     case MotionEvent.ACTION_DOWN:

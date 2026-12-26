@@ -311,6 +311,8 @@
     <string name="update_other_key">This copy of agdroid is signed with another key (a debug build?), so Android will not update it. Install the release from the release page.</string>
     <string name="update_install_failed">Android did not install the update: %1$s</string>
     <string name="clear">Clear</string>
+    <string name="paste_refused_title">Not pasted</string>
+    <string name="paste_refused">The text has line breaks, and the program here did not ask for a paste, so each line would run as typed.</string>
     <string name="link_open_title">Open link?</string>
     <string name="link_open">Open</string>
     <string name="link_no_forward">Could not open a port on the phone for this page.</string>

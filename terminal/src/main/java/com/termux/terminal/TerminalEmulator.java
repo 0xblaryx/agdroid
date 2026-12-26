@@ -1,7 +1,9 @@
 /*
  * Modified by the agdroid authors (2026) from Termux terminal-emulator v0.118.3 (Apache License 2.0):
  * kitty graphics commands in APC go to KittyImages, whose placeholder cells (U+10EEEE) the renderer draws as images;
- * OSC 104 with a color index that is no number or past the palette is ignored instead of throwing.
+ * OSC 104 with a color index that is no number or past the palette is ignored instead of throwing, and a bare one leaves
+ * the colors of OSC 10/11/12; a cursor style chosen by a program outlives a new theme (applyDefaultCursorStyle), and
+ * DECSCUSR 0 is the style of the theme; paste() refuses text with line breaks without bracketed paste and writes it at once.
  */
 package com.termux.terminal;
 
@@ -164,6 +166,8 @@ public final class TerminalEmulator {
 
     /** The terminal cursor styles. */
     private int mCursorStyle = DEFAULT_TERMINAL_CURSOR_STYLE;
+    /** A program chose the cursor style itself (DECSCUSR 1..6): a new theme does not change it. */
+    private boolean mProgramCursorStyle;
 
 
     /** The normal screen buffer. Stores the characters that appear on the screen of the emulated terminal. */
@@ -454,6 +458,11 @@ public final class TerminalEmulator {
             mCursorStyle = DEFAULT_TERMINAL_CURSOR_STYLE;
         else
             mCursorStyle = cursorStyle;
+    }
+
+    /** Take the cursor style of a changed theme, unless a program chose its own. */
+    public void applyDefaultCursorStyle() {
+        if (!mProgramCursorStyle) setCursorStyle();
     }
 
     public boolean isReverseVideo() {
@@ -881,8 +890,11 @@ public final class TerminalEmulator {
                         int arg = getArg0(0);
                         switch (b) {
                             case 'q': // "${CSI}${STYLE} q" - set cursor style (http://www.vt100.net/docs/vt510-rm/DECSCUSR).
+                                mProgramCursorStyle = arg >= 1 && arg <= 6;
                                 switch (arg) {
-                                    case 0: // Blinking block.
+                                    case 0: // The style of the theme.
+                                        setCursorStyle();
+                                        break;
                                     case 1: // Blinking block.
                                     case 2: // Steady block.
                                         mCursorStyle = TERMINAL_CURSOR_STYLE_BLOCK;
@@ -2131,9 +2143,9 @@ public final class TerminalEmulator {
                 // "104;$c" → Reset Color Number $c. It is reset to the color specified by the corresponding X
                 // resource. Any number of c parameters may be given. These parameters correspond to the ANSI colors 0-7,
                 // their bright versions 8-15, and if supported, the remainder of the 88-color or 256-color table. If no
-                // parameters are given, the entire table will be reset.
+                // parameters are given, the entire table will be reset (not the colors of OSC 10/11/12).
                 if (textParameter.isEmpty()) {
-                    mColors.reset();
+                    mColors.resetPalette();
                     mSession.onColorsChanged();
                 } else {
                     for (String index : textParameter.split(";")) {
@@ -2535,6 +2547,7 @@ public final class TerminalEmulator {
     /** Reset terminal state so user can interact with it regardless of present state. */
     public void reset() {
         mKittyImages.clear();
+        mProgramCursorStyle = false;
         setCursorStyle();
         mArgIndex = 0;
         mContinueSequence = false;
@@ -2584,19 +2597,25 @@ public final class TerminalEmulator {
         }
     }
 
-    /** If DECSET 2004 is set, prefix paste with "\033[200~" and suffix with "\033[201~". */
-    public void paste(String text) {
+    /**
+     * If DECSET 2004 is set, prefix paste with "\033[200~" and suffix with "\033[201~".
+     * Without it a line break is a Return the user did not press, so text with one is refused (as agterm's iPhone app does).
+     *
+     * @return false if the text was refused and nothing was sent.
+     */
+    public boolean paste(String text) {
+        boolean bracketed = isDecsetInternalBitSet(DECSET_BIT_BRACKETED_PASTE_MODE);
+        if (!bracketed && LINE_BREAK.matcher(text).find()) return false;
         // First: Always remove escape key and C1 control characters [0x80,0x9F]:
         text = text.replaceAll("(\u001B|[\u0080-\u009F])", "");
         // Second: Replace all newlines (\n) or CRLF (\r\n) with carriage returns (\r).
         text = text.replaceAll("\r?\n", "\r");
-
-        // Then: Implement bracketed paste mode if enabled:
-        boolean bracketed = isDecsetInternalBitSet(DECSET_BIT_BRACKETED_PASTE_MODE);
-        if (bracketed) mSession.write("\033[200~");
-        mSession.write(text);
-        if (bracketed) mSession.write("\033[201~");
+        // One write: nothing can come between the text and its brackets.
+        mSession.write(bracketed ? "\033[200~" + text + "\033[201~" : text);
+        return true;
     }
+
+    private static final java.util.regex.Pattern LINE_BREAK = java.util.regex.Pattern.compile("\\R");
 
     /** http://www.vt100.net/docs/vt510-rm/DECSC */
     static final class SavedScreenState {

@@ -18,7 +18,8 @@ import com.termux.terminal.WcWidth;
  * Saves font metrics, so needs to be recreated each time the typeface or font size changes.
  * <p/>
  * Modified by the agdroid authors (2026): with {@link #sReadable} text too close to its background is raised to a
- * readable contrast ({@link ContrastFloor}); {@code render} can draw one extra row for history shown between rows;
+ * readable contrast ({@link ContrastFloor}); {@code render} fills the background a program set (OSC 11)
+ * and can draw one extra row for history shown between rows;
  * symbols Android would draw as emoji or not at all are drawn as text shapes ({@link TextGlyphs}); web links are
  * underlined ({@link TerminalLinks}); {@link #mCursorHidden} hides the cursor; kitty image placeholder cells show their
  * image ({@link KittyImages}) instead of a glyph, and {@link #imageAt} finds the image drawn under a point and {@link #imageOrder} its place in a row of them; box-drawing
@@ -87,8 +88,8 @@ public final class TerminalRenderer {
         final int[] palette = mEmulator.mColors.mCurrentColors;
         final int cursorShape = mEmulator.getCursorStyle();
 
-        if (reverseVideo)
-            canvas.drawColor(palette[TextStyle.COLOR_INDEX_FOREGROUND], PorterDuff.Mode.SRC);
+        // always: a background a program set (OSC 11) differs from what lies under the view
+        canvas.drawColor(palette[reverseVideo ? TextStyle.COLOR_INDEX_FOREGROUND : TextStyle.COLOR_INDEX_BACKGROUND], PorterDuff.Mode.SRC);
 
         mDrawnImages.clear();
         mDrawnIds.clear();

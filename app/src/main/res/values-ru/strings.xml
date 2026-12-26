@@ -310,6 +310,8 @@
     <string name="update_other_key">Эта копия agdroid подписана другим ключом (отладочная сборка?), Android её не обновит. Поставьте релиз со страницы релиза.</string>
     <string name="update_install_failed">Android не установил обновление: %1$s</string>
     <string name="clear">Очистить</string>
+    <string name="paste_refused_title">Не вставлено</string>
+    <string name="paste_refused">В тексте есть переводы строк, а программа не просила вставку: каждая строка выполнилась бы как набранная.</string>
     <string name="link_open_title">Открыть ссылку?</string>
     <string name="link_open">Открыть</string>
     <string name="link_no_forward">Не удалось открыть порт на телефоне для этой страницы.</string>

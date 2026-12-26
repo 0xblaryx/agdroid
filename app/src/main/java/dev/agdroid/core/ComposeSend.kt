@@ -8,7 +8,8 @@ package dev.agdroid.core
  * [later] откладывает действие и возвращает его отмену: в приложении — корутина, в тестах — ручные часы.
  */
 class ComposeSend(
-    private val paste: (String) -> Unit,
+    /** false — вставка отклонена, ничего не ушло: Enter за ней не нужен. */
+    private val paste: (String) -> Boolean,
     private val enter: () -> Unit,
     private val later: (delayMs: Long, action: () -> Unit) -> () -> Unit,
 ) {
@@ -16,10 +17,10 @@ class ComposeSend(
 
     val sending get() = pending != null
 
-    /** false — предыдущий Enter ещё не ушёл: второй вставки до него не будет. */
+    /** false — вставку отклонили или предыдущий Enter ещё не ушёл: второй вставки до него не будет. */
     fun send(text: String): Boolean {
         if (pending != null) return false
-        paste(text)
+        if (!paste(text)) return false
         pending = later(GAP_MS) {
             pending = null
             enter()

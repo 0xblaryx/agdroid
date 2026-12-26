@@ -1,3 +1,8 @@
+/*
+ * Modified by the agdroid authors (2026) from Termux terminal-emulator v0.118.3 (Apache License 2.0):
+ * remembers which colors a program set (OSC 4/10/11/12), so that applyDefaults() changes the theme without losing them;
+ * resetPalette() resets 0..255 only.
+ */
 package com.termux.terminal;
 
 import android.graphics.Color;
@@ -14,6 +19,9 @@ public final class TerminalColors {
      */
     public final int[] mCurrentColors = new int[TextStyle.NUM_INDEXED_COLORS];
 
+    /** Colors a program set through OSC 4/10/11/12: a new theme leaves them until the program resets them. */
+    private final boolean[] mProgramSet = new boolean[TextStyle.NUM_INDEXED_COLORS];
+
     /** Create a new instance with default colors from the theme. */
     public TerminalColors() {
         reset();
@@ -21,12 +29,26 @@ public final class TerminalColors {
 
     /** Reset a particular indexed color with the default color from the color theme. */
     public void reset(int index) {
+        mProgramSet[index] = false;
         mCurrentColors[index] = COLOR_SCHEME.mDefaultColors[index];
     }
 
     /** Reset all indexed colors with the default color from the color theme. */
     public void reset() {
+        java.util.Arrays.fill(mProgramSet, false);
         System.arraycopy(COLOR_SCHEME.mDefaultColors, 0, mCurrentColors, 0, TextStyle.NUM_INDEXED_COLORS);
+    }
+
+    /** Reset the 256 colors of the palette, but not the foreground, background and cursor (bare OSC 104). */
+    public void resetPalette() {
+        for (int i = 0; i < TextStyle.COLOR_INDEX_FOREGROUND; i++) reset(i);
+    }
+
+    /** Take the colors of a changed theme, except those a program set itself. */
+    public void applyDefaults() {
+        for (int i = 0; i < TextStyle.NUM_INDEXED_COLORS; i++) {
+            if (!mProgramSet[i]) mCurrentColors[i] = COLOR_SCHEME.mDefaultColors[i];
+        }
     }
 
     /**
@@ -72,7 +94,10 @@ public final class TerminalColors {
     /** Try parse a color from a text parameter and into a specified index. */
     public void tryParseColor(int intoIndex, String textParameter) {
         int c = parse(textParameter);
-        if (c != 0) mCurrentColors[intoIndex] = c;
+        if (c != 0) {
+            mCurrentColors[intoIndex] = c;
+            mProgramSet[intoIndex] = true;
+        }
     }
 
     /**

@@ -97,6 +97,17 @@ class PaneOverlayTest {
         mac.awaitPresent { it.contains("page.state") && it.contains("\"hidden\":false") }
     }
 
+    // под скрытой страницей оказывалась вторая, а не терминал
+    @Test fun oneTapShowsTheTerminalUnderTwoPages() {
+        show()
+        openUrlPage()
+        send("page.request", """"page":{"page":"7AC1F12D-6865-4A48-9E7D-51A055FFBBC1","offer":10,"token":"U","identity":"example.org","javascript":false,"navigation":true,"source":{"url":{"_0":"https://example.org/"}}}""")
+        rule.waitUntil(5000) { stream.pages.shown.value.size == 2 }
+        rule.onAllNodes(androidx.compose.ui.test.hasContentDescription("Показать терминал"))[1].performClick()
+        waitTag("page-show")
+        assertTrue(stream.pages.shown.value.all { it.state.hidden })
+    }
+
     // скрытая страница оставалась прозрачной поверх терминала и забирала его касания
     @Test fun aHiddenPageLetsTouchesThrough() {
         var taps = 0

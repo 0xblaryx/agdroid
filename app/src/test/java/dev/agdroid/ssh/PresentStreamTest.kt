@@ -212,6 +212,23 @@ class PresentStreamTest {
         dev.close()
     }
 
+    // мак о ссылке не знает: после обрыва её страница пропадала насовсем
+    @Test fun aLinkPageComesBackAfterADropAsItWasUnlessClosed() {
+        val s = leading()
+        assertTrue(s.pages.openLink("http://localhost:3000/"))
+        s.pages.hideAll()
+        val first = s.pages.shown.value.single().page.page
+        mac.presentDrop!!()
+        val back = runBlocking { withTimeout(5000) { s.pages.shown.first { l -> l.any { it.page.page != first } } } }.single()
+        assertTrue(back.state.hidden)
+        s.setLeading(false)
+        assertTrue(s.pages.shown.value.isEmpty())
+        s.setLeading(true)
+        s.pages.closeByUser(s.pages.shown.value.single().page.page)
+        s.setLeading(false); s.setLeading(true)
+        assertTrue(s.pages.shown.value.isEmpty())
+    }
+
     @Test fun forwardedPageToAnotherHostIsRejected() {
         leading()
         pageRequest("FX", """{"forwarded":{"_0":"http://example.com:80/"}}""")

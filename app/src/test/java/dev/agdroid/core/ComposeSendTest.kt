@@ -7,7 +7,7 @@ import org.junit.Test
 class ComposeSendTest {
     private val wrote = mutableListOf<String>()
     private val timers = mutableListOf<() -> Unit>()
-    private val send = ComposeSend(paste = { wrote += it }, enter = { wrote += "\r" }, later = { _, action ->
+    private val send = ComposeSend(paste = { if (it == "refused") false else wrote.add(it) }, enter = { wrote += "\r" }, later = { _, action ->
         var live = true
         timers += { if (live) action() }
         ({ live = false })
@@ -28,5 +28,12 @@ class ComposeSendTest {
         fire()
         assertEquals(listOf("hi", "\r", "rm -rf build"), wrote)
         assertFalse(send.sending)
+    }
+
+    // отклонённая вставка: одинокий Enter отправил бы то, что уже стояло в строке
+    @Test fun noEnterAfterARefusedPaste() {
+        assertFalse(send.send("refused"))
+        fire()
+        assertEquals(emptyList<String>(), wrote)
     }
 }

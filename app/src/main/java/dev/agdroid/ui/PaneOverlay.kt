@@ -61,7 +61,6 @@ import kotlinx.coroutines.delay
 @Composable
 fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars() }) {
     val shown by pages.shown.collectAsState()
-    val hidden = remember { mutableStateMapOf<String, Boolean>() }
     val controls = remember { mutableMapOf<String, PageControl>() }
 
     val texts = remember { mutableMapOf<String, TextController>() }
@@ -78,25 +77,23 @@ fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars(
             }
             val ctl = controls[c.page]
             when (c.action) {
-                "hide" -> hidden[c.page] = true
-                "show" -> hidden[c.page] = false
+                "hide", "show" -> pages.report(c.page) { it.copy(hidden = c.action == "hide") }
                 "reloadOriginal" -> ctl?.reloadOriginal()
                 "reloadCurrent" -> ctl?.reload()
                 "back" -> ctl?.back()
                 "forward" -> ctl?.forward()
                 else -> {} // resize — у телефона всё во весь экран; browser — только по кнопке человека
             }
-            pages.report(c.page) { it.copy(hidden = hidden[c.page] == true) }
             pages.applied(c.page, c.seq)
         }
     }
 
     // видимая страница сменилась или все скрыты: панели снова на месте
-    val visible = shown.filter { hidden[it.page.page] != true }.map { it.page.page }
+    val visible = shown.filter { !it.state.hidden }.map { it.page.page }
     LaunchedEffect(visible) { bars.hidden = false }
     shown.forEach { s ->
         key(s.page.page) {
-            val isHidden = hidden[s.page.page] == true
+            val isHidden = s.state.hidden
             val ctl = controls.getOrPut(s.page.page) { PageControl() }
             // скрытая страница остаётся в композиции, но не видна и не ловит касания
             Column(Modifier.fillMaxSize().alpha(if (isHidden) 0f else 1f).layout { m, c ->
@@ -106,8 +103,8 @@ fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars(
             }.testTag("pane-page")) {
                 if (!bars.hidden) {
                     PageBar(s, ctl,
-                        onClose = { pages.closeByUser(s.page.page); controls.remove(s.page.page); texts.remove(s.page.page); hidden.remove(s.page.page) },
-                        onHide = { hidden[s.page.page] = true; pages.report(s.page.page) { it.copy(hidden = true) } })
+                        onClose = { pages.closeByUser(s.page.page); controls.remove(s.page.page); texts.remove(s.page.page) },
+                        onHide = { pages.hideAll() })
                 }
                 val fw = s.forward
                 val onLoad = { l: WebLoad, raw: String? ->
@@ -139,10 +136,10 @@ fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars(
         }
     }
     // все страницы скрыты — кнопка вернуть верхнюю; две скрытые — меню, иначе нижняя осталась бы недоступна (iOS PageLayer `pageButton`)
-    val top = shown.lastOrNull()?.takeIf { shown.all { s -> hidden[s.page.page] == true } }
+    val top = shown.lastOrNull()?.takeIf { shown.all { s -> s.state.hidden } }
     if (top != null) {
         var pick by remember { mutableStateOf(false) }
-        fun show(s: PanePages.Shown) { hidden[s.page.page] = false; pages.report(s.page.page) { it.copy(hidden = false) } }
+        fun show(s: PanePages.Shown) { pages.report(s.page.page) { it.copy(hidden = false) } }
         Box(Modifier.align(Alignment.TopEnd).padding(8.dp)) {
         Surface(Modifier.testTag("page-show").clickable { if (shown.size > 1) pick = true else show(top) },
             shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.secondaryContainer) {

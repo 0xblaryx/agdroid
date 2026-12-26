@@ -6,6 +6,18 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Changed
+
+- Text with line breaks is no longer pasted into a program that did not ask for a paste, because each line would run at once. The app says so and the text stays in the Text panel, as on the iPhone.
+- The terminal cursor takes the shape set on the Mac.
+- With two pages over a terminal, one tap on the terminal button shows the terminal.
+
+### Fixed
+
+- A new theme on the Mac or the phone no longer erases colors and the cursor shape that a program set itself, and a background set by a program fills the whole terminal.
+- A touch that stops scrolling no longer opens the keyboard or a link.
+- A page opened from a localhost link comes back after a lost connection.
+
 ## [0.13.1] - 2026-12-26
 
 ### Added
