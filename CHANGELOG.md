@@ -6,6 +6,12 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Fixed
+
+- Leaving the app and coming back now hands off a live session cleanly before reclaiming it, waits until the app is unlocked when Fingerprint lock is on, clears notification suppression while away or locked, and never steals back a pane the Mac took over.
+- Regaining leadership of a live pane cancels pending Compose Send and key repeats and re-syncs asks without redrawing or dropping open pages; pages stay intact and non-interactive when the Mac takes over.
+- Opening a pane now waits for the host's `asks.only` agreement before attaching, shows an update notice when agterm on the host is too old, and lets you copy any unsent draft from Text.
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

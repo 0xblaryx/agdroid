@@ -71,9 +71,13 @@ class FakeMac : AutoCloseable {
     @Volatile var attachRole = "leader"
     @Volatile var attachDrop: (() -> Unit)? = null
     @Volatile var attachExit: ((Int) -> Unit)? = null
+    /** Отправить в активный attach сырой OSC 2 отчёт о роли (`role` и `generation`) для тестов regain / TakenBack. */
+    @Volatile var attachSendRole: ((role: String, generation: Int) -> Unit)? = null
     /** question presence / answer: строки команд, ответы мака, что пришло на stdin. */
     val presences = CopyOnWriteArrayList<String>()
     @Volatile var presenceReply = """{"ok":true}"""
+    /** Хук перед ответом на `question presence` (для детерминированной задержки ухода/продления). */
+    @Volatile var onPresence: ((String) -> Unit)? = null
     val answers = CopyOnWriteArrayList<String>()
     @Volatile var answerReply = """{"ok":true}"""
     /** Действия из меню строки (`agtermctl session …`): команды без кавычек оболочки и ответ мака; null — оборвал, не ответив. */
@@ -157,7 +161,7 @@ class FakeMac : AutoCloseable {
                         command.contains("version --json") -> { write(version); exit.onExit(0) }
                         command.contains("zmx tree --json") -> { write(tree); exit.onExit(0) }
                         command.contains("agdroid-away") -> { awayProbes.incrementAndGet(); write(awayReply); exit.onExit(0) }
-                        command.contains("question presence") -> { presences += command; write(presenceReply); exit.onExit(if (presenceReply.contains("\"ok\":true")) 0 else 1) }
+                        command.contains("question presence") -> { presences += command; onPresence?.invoke(command); write(presenceReply); exit.onExit(if (presenceReply.contains("\"ok\":true")) 0 else 1) }
                         command.contains("question answer") -> {
                             answers += input.bufferedReader().readLine()
                             write(answerReply); exit.onExit(if (answerReply.contains("\"ok\":true")) 0 else 1)
@@ -203,6 +207,9 @@ class FakeMac : AutoCloseable {
             val nonce = Regex("'ZMX_MANAGED=([0-9a-f]+)'").find(command)!!.groupValues[1]
             attachDrop = { channel.session.close(true) } // обрыв = соединение пропало
             attachExit = { code -> exit.onExit(code) }
+            attachSendRole = { role, gen ->
+                synchronized(output) { output.write("\u001b]2;zmx-role;$nonce:$role:$gen\u001b\\".toByteArray()); output.flush() }
+            }
             synchronized(output) { output.write("hello\u001b]2;zmx-role;$nonce:$attachRole:${attaches.size}\u001b\\".toByteArray()); output.flush() }
             while (true) {
                 val b = input.read()

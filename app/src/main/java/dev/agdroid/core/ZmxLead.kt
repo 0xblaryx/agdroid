@@ -91,10 +91,18 @@ object ZmxLead {
 }
 
 /**
- * Следит за отчётами о роли текущего attach: принимает только свой nonce и не старее последней generation.
- * Возвращает новую роль, если она сменилась (или лидерство вернулось с большей generation).
+ * Следит за отчётами о роли текущего attach (iOS `Terminal/LeadTracker.swift`): принимает только свой nonce
+ * и не старее последней generation. Различает смену роли ([Change.Role]) и возврат лидерства с большей
+ * generation без промежуточного отчёта о потере ([Change.Regained]).
  */
 class LeadTracker(val nonce: String) {
+    sealed interface Change {
+        data object None : Change
+        data class Role(val role: ZmxLead.Role) : Change
+        /** Лидерство ушло и вернулось с большей generation без отчёта о потере (Live -> Live). */
+        data object Regained : Change
+    }
+
     var role: ZmxLead.Role? = null
         private set
     private var generation = -1L
@@ -102,14 +110,24 @@ class LeadTracker(val nonce: String) {
     var wasLeader = false
         private set
 
-    fun accept(report: ZmxLead.Report): ZmxLead.Role? {
-        if (report.nonce != nonce || report.generation < generation) return null
-        val regained = report.role == ZmxLead.Role.LEADER && role == ZmxLead.Role.LEADER && report.generation > generation
-        val changed = report.role != role
+    fun apply(report: ZmxLead.Report): Change {
+        if (report.nonce != nonce || report.generation < generation) return Change.None
+        val prevRole = role
+        val prevGen = generation
         generation = report.generation
         role = report.role
         if (report.role == ZmxLead.Role.LEADER) wasLeader = true
-        return if (changed || regained) report.role else null
+        return when {
+            report.role != prevRole -> Change.Role(report.role)
+            prevRole == ZmxLead.Role.LEADER && report.role == ZmxLead.Role.LEADER && report.generation > prevGen -> Change.Regained
+            else -> Change.None
+        }
+    }
+
+    fun accept(report: ZmxLead.Report): ZmxLead.Role? = when (val c = apply(report)) {
+        Change.None -> null
+        is Change.Role -> c.role
+        Change.Regained -> ZmxLead.Role.LEADER
     }
 
     /** Чем делать reclaim после обрыва (docs §3.4 `reclaimAfterDrop`). */

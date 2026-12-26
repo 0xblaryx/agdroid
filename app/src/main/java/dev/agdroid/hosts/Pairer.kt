@@ -81,7 +81,7 @@ class Pairer(private val store: HostRegistry, private val deviceName: String, pr
                     obj["added"]?.jsonPrimitive?.booleanOrNull?.let { added = it }
                     (obj["phone"] as? JsonObject)?.get("id")?.jsonPrimitive?.content?.let { phoneId = it }
                 }
-                s.waitForCondition(ChannelCondition.EXIT_STATUS, 5_000)
+                s.waitForExitStatus(5_000)
                 val err = s.stderr.readBytes().toString(Charsets.UTF_8).trim()
                 if (added == null && phoneId == null) {
                     throw Failed(if (err.isNotEmpty()) UiText.of(R.string.pair_refused, err) else UiText.of(R.string.pair_no_answer))

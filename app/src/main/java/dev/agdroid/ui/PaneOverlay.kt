@@ -38,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,11 +55,12 @@ import dev.agdroid.ssh.PresentStream
 import kotlinx.coroutines.delay
 
 /**
- * Страницы панели поверх терминала (04 §3.5): последняя сверху, у каждой полоска «× · терминал · ← → ⟳».
- * Скрытая страница живёт дальше (WebView не пересоздаётся), а поверх терминала остаётся кнопка «показать».
+ * Страницы панели поверх терминала (04 §3.5; iOS `Pages/PageLayer.swift`): последняя сверху, у каждой полоска
+ * «× · терминал · ← → ⟳». Скрытая страница живёт дальше (WebView не пересоздаётся), а при потере лидерства
+ * (`interactive == false`) страницы остаются на месте, но не принимают ввод.
  */
 @Composable
-fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars() }) {
+fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars() }, interactive: Boolean = true) {
     val shown by pages.shown.collectAsState()
     val hidden = remember { mutableStateMapOf<String, Boolean>() }
     val controls = remember { mutableMapOf<String, PageControl>() }
@@ -90,8 +92,9 @@ fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars(
         }
     }
 
-    // видимая страница сменилась или все скрыты: панели снова на месте
+    // видимая страница сменилась, все скрыты или потеряно лидерство: панели снова на месте
     val visible = shown.filter { hidden[it.page.page] != true }.map { it.page.page }
+    LaunchedEffect(visible, interactive) { if (!interactive) bars.hidden = false }
     LaunchedEffect(visible) { bars.hidden = false }
     shown.forEach { s ->
         key(s.page.page) {
@@ -100,9 +103,9 @@ fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars(
             // скрытая страница остаётся в композиции, но не видна и не ловит касания
             Column(Modifier.fillMaxSize().alpha(if (isHidden) 0f else 1f).then(if (isHidden) Modifier.size(1.dp) else Modifier).testTag("pane-page")) {
                 if (!bars.hidden) {
-                    PageBar(s, ctl,
-                        onClose = { pages.closeByUser(s.page.page); controls.remove(s.page.page); texts.remove(s.page.page); hidden.remove(s.page.page) },
-                        onHide = { hidden[s.page.page] = true; pages.report(s.page.page) { it.copy(hidden = true) } })
+                    PageBar(s, ctl, interactive = interactive,
+                        onClose = { if (!interactive) return@PageBar; pages.closeByUser(s.page.page); controls.remove(s.page.page); texts.remove(s.page.page); hidden.remove(s.page.page) },
+                        onHide = { if (!interactive) return@PageBar; hidden[s.page.page] = true; pages.report(s.page.page) { it.copy(hidden = true) } })
                 }
                 val fw = s.forward
                 val onLoad = { l: WebLoad, raw: String? ->
@@ -113,22 +116,31 @@ fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars(
                             canGoBack = l.canGoBack, canGoForward = l.canGoForward)
                     }
                 }
-                if (s.page.source is PageSource.Text) {
-                    val t = texts.getOrPut(s.page.page) {
-                        TextController(s.page.textLog != null, s.page.textLog?.follow == true, s.page.textSeed, (s.page.source as PageSource.Text).path).also { t ->
-                            t.onChange = { st -> pages.report(s.page.page) { it.copy(text = st) } }
-                            pages.report(s.page.page) { it.copy(text = t.state.value) }
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    if (s.page.source is PageSource.Text) {
+                        val t = texts.getOrPut(s.page.page) {
+                            TextController(s.page.textLog != null, s.page.textLog?.follow == true, s.page.textSeed, (s.page.source as PageSource.Text).path).also { t ->
+                                t.onChange = { st -> pages.report(s.page.page) { it.copy(text = st) } }
+                                pages.report(s.page.page) { it.copy(text = t.state.value) }
+                            }
                         }
+                        ctl.reloadOriginal = { reloads[s.page.page] = (reloads[s.page.page] ?: 0) + 1 }
+                        key(reloads[s.page.page]) { TextPageView(s.page, { path -> pages.fetch(s.page.page, path) },
+                            s.page.textLog?.let { { stamp -> pages.tail(s.page.page, stamp) } }, t, Modifier.fillMaxSize(), active = !isHidden && interactive, onLoad = onLoad) }
+                    } else {
+                        // проброс: WebView видит ту же ссылку с портом телефона
+                        val shownPage = if (fw != null) s.page.copy(source = PageSource.Url(fw.url)) else s.page
+                        PageWeb(shownPage, { path -> pages.fetch(s.page.page, path) }, Modifier.fillMaxSize(), showNavigation = false, control = ctl, onLoad = onLoad,
+                            bridge = { request -> pages.bridge(s.page.page, request) },
+                            stillOpen = { pages.shown.value.any { it.page.page == s.page.page } }, onBars = { bars.hidden = it }, takesBack = !isHidden,
+                            interactive = interactive)
                     }
-                    ctl.reloadOriginal = { reloads[s.page.page] = (reloads[s.page.page] ?: 0) + 1 }
-                    key(reloads[s.page.page]) { TextPageView(s.page, { path -> pages.fetch(s.page.page, path) },
-                        s.page.textLog?.let { { stamp -> pages.tail(s.page.page, stamp) } }, t, Modifier.weight(1f), active = !isHidden, onLoad = onLoad) }
-                } else {
-                    // проброс: WebView видит ту же ссылку с портом телефона
-                    val shownPage = if (fw != null) s.page.copy(source = PageSource.Url(fw.url)) else s.page
-                    PageWeb(shownPage, { path -> pages.fetch(s.page.page, path) }, Modifier.weight(1f), showNavigation = false, control = ctl, onLoad = onLoad,
-                        bridge = { request -> pages.bridge(s.page.page, request) },
-                        stillOpen = { pages.shown.value.any { it.page.page == s.page.page } }, onBars = { bars.hidden = it }, takesBack = !isHidden)
+                    // при перехвате маком (TakenBack) страница остаётся видна, но касания не проходят
+                    if (!interactive && !isHidden) {
+                        Box(Modifier.matchParentSize().testTag("page-inert").pointerInput(Unit) {
+                            awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
+                        })
+                    }
                 }
             }
         }
@@ -137,9 +149,10 @@ fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars(
     val top = shown.lastOrNull()?.takeIf { shown.all { s -> hidden[s.page.page] == true } }
     if (top != null) {
         var pick by remember { mutableStateOf(false) }
-        fun show(s: PanePages.Shown) { hidden[s.page.page] = false; pages.report(s.page.page) { it.copy(hidden = false) } }
+        LaunchedEffect(interactive) { if (!interactive) pick = false }
+        fun show(s: PanePages.Shown) { if (!interactive) return; hidden[s.page.page] = false; pages.report(s.page.page) { it.copy(hidden = false) } }
         Box(Modifier.align(Alignment.TopEnd).padding(8.dp)) {
-        Surface(Modifier.testTag("page-show").clickable { if (shown.size > 1) pick = true else show(top) },
+        Surface(Modifier.testTag("page-show").alpha(if (interactive) 1f else 0.5f).clickable(enabled = interactive) { if (shown.size > 1) pick = true else show(top) },
             shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
             Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Web, null, Modifier.size(18.dp))
@@ -147,7 +160,7 @@ fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars(
                     style = MaterialTheme.typography.labelLarge)
             }
         }
-        androidx.compose.material3.DropdownMenu(pick, { pick = false }) {
+        androidx.compose.material3.DropdownMenu(pick && interactive, { pick = false }) {
             shown.reversed().forEach { s ->
                 // у двух страниц может быть одно имя: каждая говорит, какое место занимает
                 androidx.compose.material3.DropdownMenuItem(
@@ -161,19 +174,19 @@ fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars(
 }
 
 @Composable
-private fun PageBar(s: PanePages.Shown, ctl: PageControl, onClose: () -> Unit, onHide: () -> Unit) {
+private fun PageBar(s: PanePages.Shown, ctl: PageControl, interactive: Boolean, onClose: () -> Unit, onHide: () -> Unit) {
     Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(horizontal = 4.dp).testTag("page-bar"),
         verticalAlignment = Alignment.CenterVertically) {
-        IconButton(onClick = onClose, Modifier.testTag("page-close")) { Icon(Icons.Filled.Close, stringResource(R.string.page_close)) }
-        IconButton(onClick = onHide) { Icon(Icons.Outlined.Terminal, stringResource(R.string.page_hide)) }
+        IconButton(onClick = onClose, enabled = interactive, modifier = Modifier.testTag("page-close")) { Icon(Icons.Filled.Close, stringResource(R.string.page_close)) }
+        IconButton(onClick = onHide, enabled = interactive) { Icon(Icons.Outlined.Terminal, stringResource(R.string.page_hide)) }
         Text(s.state.title?.takeIf { it.isNotBlank() } ?: s.page.identity, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.titleSmall)
         val web = s.page.source is PageSource.Url || s.page.source is PageSource.File || s.page.source is PageSource.Forwarded || s.page.markdownLinks != null
         if (web && s.page.navigation) {
-            IconButton(onClick = { ctl.back() }, enabled = s.state.canGoBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.page_back)) }
-            IconButton(onClick = { ctl.forward() }, enabled = s.state.canGoForward) { Icon(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.page_forward)) }
+            IconButton(onClick = { if (interactive) ctl.back() }, enabled = interactive && s.state.canGoBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.page_back)) }
+            IconButton(onClick = { if (interactive) ctl.forward() }, enabled = interactive && s.state.canGoForward) { Icon(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.page_forward)) }
         }
-        IconButton(onClick = { ctl.reload() }) { Icon(Icons.Filled.Refresh, stringResource(R.string.page_reload)) }
+        IconButton(onClick = { if (interactive) ctl.reload() }, enabled = interactive) { Icon(Icons.Filled.Refresh, stringResource(R.string.page_reload)) }
     }
 }
 

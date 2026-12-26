@@ -170,12 +170,14 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     override fun onStart() {
-        super.onStart()
+        // замок ставится до ON_START, чтобы открытая панель не начала reclaim до проверки замка
         if (AppLock.started(this)) lockAsk = true
+        super.onStart()
     }
 
     override fun onStop() {
         AppLock.stopped()
+        Watching.session = null
         super.onStop()
     }
 
@@ -193,13 +195,16 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     override fun onResume() {
-        super.onResume()
         UpdateInstall.resume(this) // вернулись из настройки «Установка приложений»
         DeviceKey.gate.reset()
         DeviceKey.gate.asker = ::askPresence
         DeviceKey.dropLegacyUnless(store.all())
+        super.onResume()
         // после onResume: окно отпечатка показывается только экрану в состоянии RESUMED, а оно наступает после возврата отсюда
-        if (lockAsk) { lockAsk = false; window.decorView.post { unlock() } }
+        if (lockAsk) {
+            lockAsk = false
+            if (promptLock) window.decorView.post { if (AppLock.locked.value) unlock() }
+        }
     }
 
     override fun onPause() {
@@ -560,14 +565,15 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     @Composable
     private fun PaneTerminal(host: Host, session: CatalogSession, window: String?, pane: dev.agdroid.core.CatalogPane, keeping: Boolean?, onBack: () -> Unit,
                              switchPane: ((Int) -> Unit)?, drafts: dev.agdroid.core.ComposeDrafts, shownSide: String?, header: @Composable () -> Unit) {
-        val controller = remember(host, session.id) {
+        val stream = remember(host, session.id, pane.identity) {
+            dev.agdroid.ssh.PresentStream({ HostLogin.open(host) }, session.id, pane.identity)
+        }
+        val controller = remember(host, session.id, pane.identity) {
             PaneController({ HostLogin.open(host) }, pane, session.hasAgent,
                 // выбор из меню строки держится и при смене половины, пока не вернулись к списку (iOS #1301)
-                keepHostSize = { keeping ?: ComposePrefs.keepHostSize(this@MainActivity) })
-        }
-        DisposableEffect(session.id) { Watching.session = session.id; onDispose { if (Watching.session == session.id) Watching.session = null } }
-        val stream = remember(host, session.id) {
-            dev.agdroid.ssh.PresentStream({ HostLogin.open(host) }, session.id, pane.identity)
+                keepHostSize = { keeping ?: ComposePrefs.keepHostSize(this@MainActivity) },
+                stream = stream,
+                initiallyPaused = AppLock.locked.value || !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED))
         }
         // в разделённой сессии — половина, которую ведёт телефон: первая — primary
         val side = if (session.panes.size > 1) (if (session.panes.indexOfFirst { it.identity == pane.identity } == 0) "primary" else "split") else null
@@ -851,5 +857,11 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             confirmButton = { TextButton(onClick = { confirmForget = false; onRemoved() }) { Text(stringResource(R.string.forget)) } },
             dismissButton = { TextButton(onClick = { confirmForget = false }) { Text(stringResource(R.string.cancel)) } },
         )
+    }
+
+    companion object {
+        /** В инструментальных тестах на устройстве подавляет автопоказ системного окна PIN при блокировке [AppLock]. */
+        @androidx.annotation.VisibleForTesting
+        internal var promptLock: Boolean = true
     }
 }

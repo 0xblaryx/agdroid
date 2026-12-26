@@ -129,6 +129,7 @@ fun phaseLabel(p: PaneController.Phase): UiText? = when (p) {
     is PaneController.Phase.Gone -> p.reason
     is PaneController.Phase.Failed -> UiText.of(R.string.failed_with, p.reason)
     PaneController.Phase.SizeUnread -> UiText.of(R.string.size_unread)
+    PaneController.Phase.NeedsUpdate -> UiText.of(R.string.phase_needs_update)
 }
 
 /** Короткое состояние для подзаголовка шапки. */
@@ -140,6 +141,7 @@ fun phaseShort(p: PaneController.Phase): Int = when (p) {
     is PaneController.Phase.Gone -> R.string.short_gone
     is PaneController.Phase.Failed -> R.string.short_failed
     PaneController.Phase.SizeUnread -> R.string.short_size_unread
+    PaneController.Phase.NeedsUpdate -> R.string.short_needs_update
 }
 
 /** Шапка, карточка состояния и полоса клавиш без самого терминала: проверяется UI-тестами. */
@@ -174,11 +176,18 @@ fun TerminalChrome(
     opening: Boolean = false,
     /** Страница поверх терминала раскрыта на весь экран поверх панелей (прокрутили вниз): размер терминала не меняется. */
     expandOverlay: Boolean = false,
+    /** Эпоха ввода: при смене (уход, regain, потеря лида) мгновенно останавливает автоповтор клавиш. */
+    inputEpoch: Int = 0,
+    /** Синхронное чтение актуальной эпохи ввода (без ожидания рекомпозиции при regain). */
+    readInputEpoch: (() -> Int)? = null,
+    /** Регистрация активной задачи автоповтора для немедленной отмены из `onInputInvalidated`. */
+    onRepeatJob: ((kotlinx.coroutines.Job?) -> Unit)? = null,
     terminal: @Composable (Modifier) -> Unit,
 ) {
     val live = phase == PaneController.Phase.Live
-    // страница поверх терминала: её кнопки — выход из неё, панель уступает и хранит черновик (iOS ComposeSlot.yield)
-    LaunchedEffect(covered) { if (covered) compose.open = false }
+    val unavailable = phase is PaneController.Phase.Gone || phase == PaneController.Phase.NeedsUpdate
+    // страница поверх терминала или недоступная панель: её кнопки — выход/копирование, панель уступает и хранит черновик (iOS ComposeSlot.yield)
+    LaunchedEffect(covered, unavailable) { if (covered || unavailable) compose.open = false }
     // системный «Назад» прячет панель, но не стирает набранное: «Отмена» — явная кнопка рядом
     androidx.activity.compose.BackHandler(compose.open) { compose.open = false }
     // место терминала на экране: там лежат страницы панели, пока их не раскрыли поверх панелей
@@ -233,8 +242,8 @@ fun TerminalChrome(
                         if (phase == PaneController.Phase.TakenBack || phase is PaneController.Phase.Failed) {
                             Button(onClick = onTakeBack) { Text(stringResource(R.string.take_back)) }
                         }
-                        // закончившаяся панель не вернётся, и «Текст» к ней уже не отправить: черновик — только скопировать (iOS PaneView `draftCopy`)
-                        if (phase is PaneController.Phase.Gone && compose.text.isNotEmpty()) {
+                        // закончившаяся или устаревшая панель не вернётся, и «Текст» к ней не отправить: черновик — только скопировать (iOS PaneView `draftCopy`)
+                        if (unavailable && compose.text.isNotEmpty()) {
                             val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
                             var copied by remember(compose.text) { mutableStateOf(false) }
                             TextButton(onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(compose.text)); copied = true },
@@ -266,9 +275,9 @@ fun TerminalChrome(
                     val off = compose.open
                     Box(Modifier.onSizeChanged { keyBarHeight = it.height }.alpha(if (off) 0f else 1f)
                         .then(if (off) Modifier.clearAndSetSemantics {} else Modifier)) {
-                        if (off) KeyBar(ctrl, {}, {}, onPaste = {}, onCompose = {}, onKeyboard = {})
-                        else KeyBar(ctrl, onKey, onCtrl, onPaste = onPaste, onCompose = { compose.open = true }, onKeyboard = onKeyboard,
-                            draftWaiting = compose.text.isNotEmpty())
+                        if (off) KeyBar(ctrl, {}, {}, onPaste = {}, onCompose = {}, onKeyboard = {}, inputEpoch = inputEpoch, readInputEpoch = readInputEpoch, onRepeatJob = onRepeatJob)
+                        else KeyBar(ctrl, onKey, onCtrl, onPaste = onPaste, onCompose = { if (!unavailable) compose.open = true }, onKeyboard = onKeyboard,
+                            draftWaiting = compose.text.isNotEmpty(), inputEpoch = inputEpoch, readInputEpoch = readInputEpoch, onRepeatJob = onRepeatJob)
                     }
                 }
                 // поверх терминала, а не над ним: исчезнув, полоса сменила бы размер панели, и программа печатала бы всё заново
@@ -468,7 +477,7 @@ object ComposePrefs {
  */
 @Composable
 private fun KeyBar(ctrl: Boolean, onKey: (TerminalKey) -> Unit, onCtrl: () -> Unit, onPaste: () -> Unit, onCompose: () -> Unit, onKeyboard: () -> Unit,
-                   draftWaiting: Boolean = false) {
+                   draftWaiting: Boolean = false, inputEpoch: Int = 0, readInputEpoch: (() -> Int)? = null, onRepeatJob: ((kotlinx.coroutines.Job?) -> Unit)? = null) {
     // сетка 7 колонок: стрелки перевёрнутой «Т», как на клавиатуре ноутбука — ↑ ровно над ↓, ← и → по бокам от ↓
     BoxWithConstraints(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(6.dp).testTag("keybar")) {
         val gap = 6.dp
@@ -481,7 +490,7 @@ private fun KeyBar(ctrl: Boolean, onKey: (TerminalKey) -> Unit, onCtrl: () -> Un
                 KeyCap("⇧Tab", one) { onKey(TerminalKey.SHIFT_TAB) }
                 KeyCap("^C", one) { onKey(TerminalKey.CTRL_C) }
                 KeyCap("Ctrl", one, selected = ctrl, onClick = onCtrl)
-                KeyCap(null, one, icon = Icons.Outlined.ArrowUpward, description = stringResource(R.string.key_up), repeat = true) { onKey(TerminalKey.UP) }
+                KeyCap(null, one, icon = Icons.Outlined.ArrowUpward, description = stringResource(R.string.key_up), repeat = true, inputEpoch = inputEpoch, readInputEpoch = readInputEpoch, onRepeatJob = onRepeatJob) { onKey(TerminalKey.UP) }
                 KeyCap(null, one, icon = Icons.Outlined.ContentPaste, description = stringResource(R.string.key_paste), onClick = onPaste)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
@@ -491,9 +500,9 @@ private fun KeyBar(ctrl: Boolean, onKey: (TerminalKey) -> Unit, onCtrl: () -> Un
                     state = if (draftWaiting) stringResource(R.string.draft_waiting) else null, dot = draftWaiting)
                 // Enter на две колонки вместе с промежутком: следующие клавиши остаются в сетке
                 KeyCap(null, Modifier.width(cell * 2 + gap), icon = Icons.AutoMirrored.Outlined.KeyboardReturn, description = stringResource(R.string.key_enter)) { onKey(TerminalKey.ENTER) }
-                KeyCap(null, one, icon = Icons.AutoMirrored.Outlined.ArrowBack, description = stringResource(R.string.key_left), repeat = true) { onKey(TerminalKey.LEFT) }
-                KeyCap(null, one, icon = Icons.Outlined.ArrowDownward, description = stringResource(R.string.key_down), repeat = true) { onKey(TerminalKey.DOWN) }
-                KeyCap(null, one, icon = Icons.AutoMirrored.Outlined.ArrowForward, description = stringResource(R.string.key_right), repeat = true) { onKey(TerminalKey.RIGHT) }
+                KeyCap(null, one, icon = Icons.AutoMirrored.Outlined.ArrowBack, description = stringResource(R.string.key_left), repeat = true, inputEpoch = inputEpoch, readInputEpoch = readInputEpoch, onRepeatJob = onRepeatJob) { onKey(TerminalKey.LEFT) }
+                KeyCap(null, one, icon = Icons.Outlined.ArrowDownward, description = stringResource(R.string.key_down), repeat = true, inputEpoch = inputEpoch, readInputEpoch = readInputEpoch, onRepeatJob = onRepeatJob) { onKey(TerminalKey.DOWN) }
+                KeyCap(null, one, icon = Icons.AutoMirrored.Outlined.ArrowForward, description = stringResource(R.string.key_right), repeat = true, inputEpoch = inputEpoch, readInputEpoch = readInputEpoch, onRepeatJob = onRepeatJob) { onKey(TerminalKey.RIGHT) }
             }
         }
     }
@@ -508,17 +517,51 @@ private fun KeyCap(
     description: String? = null,
     selected: Boolean = false,
     repeat: Boolean = false,
+    inputEpoch: Int = 0,
+    readInputEpoch: (() -> Int)? = null,
+    onRepeatJob: ((kotlinx.coroutines.Job?) -> Unit)? = null,
     state: String? = null,
     dot: Boolean = false,
     onClick: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
-    val press = if (repeat) Modifier.pointerInput(Unit) {
+    val currentEpoch = androidx.compose.runtime.rememberUpdatedState(inputEpoch)
+    val epochReader = androidx.compose.runtime.rememberUpdatedState(readInputEpoch)
+    val reportJob = androidx.compose.runtime.rememberUpdatedState(onRepeatJob)
+    fun liveEpoch(): Int = epochReader.value?.invoke() ?: currentEpoch.value
+    val repeatJob = remember { arrayOfNulls<kotlinx.coroutines.Job>(1) }
+    val seenEpoch = remember { intArrayOf(inputEpoch) }
+    androidx.compose.runtime.SideEffect {
+        if (seenEpoch[0] != inputEpoch) {
+            seenEpoch[0] = inputEpoch
+            repeatJob[0]?.cancel()
+            repeatJob[0] = null
+        }
+    }
+    val press = if (repeat) Modifier.pointerInput(inputEpoch) {
         detectTapGestures(onPress = {
-            val job = scope.launch { onClick(); delay(400); while (true) { onClick(); delay(70) } }
-            tryAwaitRelease()
-            job.cancel()
+            // читаем эпоху синхронно из контроллера: при regain до рекомпозиции повтор не уйдёт в обновлённую панель
+            val startEpoch = liveEpoch()
+            val job = scope.launch {
+                if (liveEpoch() != startEpoch) return@launch
+                onClick()
+                delay(400)
+                while (liveEpoch() == startEpoch) {
+                    onClick()
+                    delay(70)
+                }
+            }
+            repeatJob[0] = job
+            reportJob.value?.invoke(job)
+            if (liveEpoch() != startEpoch) job.cancel()
+            try {
+                tryAwaitRelease()
+            } finally {
+                job.cancel()
+                if (repeatJob[0] === job) repeatJob[0] = null
+                reportJob.value?.invoke(null)
+            }
         })
     } else Modifier.clickable(onClick = onClick)
     Surface(
@@ -562,6 +605,8 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     val original = androidx.compose.runtime.rememberUpdatedState(openOriginal)
     val context = LocalContext.current
     val phase by controller.state.collectAsState()
+    val inputEpoch by controller.inputEpoch.collectAsState()
+    val leaving by controller.leaving.collectAsState()
     var ctrl by remember { mutableStateOf(false) }
     val holder = remember { arrayOfNulls<TerminalView>(1) }
     val hold = remember(controller) { ReplayHold { holder[0] } }
@@ -574,6 +619,59 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
         controller.onRedraw = { holder[0]?.post { hold.reprint() } }
         onDispose { controller.onRedraw = null; hold.stop(); controller.close() }
     }
+    // единое время жизни экрана с Activity и замком: ON_STOP и замок немедленно отпускают панель и снимают Watching,
+    // ON_RESUME и разблокировка возвращают её после завершения ухода (iOS HostsModel.scene / PaneSession.resume)
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val locked = AppLock.locked.value
+    var resumed by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(controller, lifecycleOwner, draftSession) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                    resumed = true
+                    if (!AppLock.locked.value) {
+                        if (draftSession != null) dev.agdroid.service.Watching.session = draftSession
+                        controller.resume {
+                            lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) && !AppLock.locked.value
+                        }
+                    }
+                }
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> {
+                    resumed = false
+                }
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                    resumed = false
+                    if (draftSession != null && dev.agdroid.service.Watching.session == draftSession) {
+                        dev.agdroid.service.Watching.session = null
+                    }
+                    controller.leaveForBackground()
+                }
+                else -> {}
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (draftSession != null && dev.agdroid.service.Watching.session == draftSession) {
+                dev.agdroid.service.Watching.session = null
+            }
+        }
+    }
+    LaunchedEffect(controller, locked, resumed, draftSession) {
+        if (locked) {
+            if (draftSession != null && dev.agdroid.service.Watching.session == draftSession) {
+                dev.agdroid.service.Watching.session = null
+            }
+            controller.leaveForBackground()
+        } else if (resumed) {
+            if (draftSession != null) dev.agdroid.service.Watching.session = draftSession
+            controller.resume {
+                lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) && !AppLock.locked.value
+            }
+        }
+    }
     LaunchedEffect(hold, phase) {
         when (phase) {
             PaneController.Phase.Opening, is PaneController.Phase.Reconnecting -> hold.opened()
@@ -583,15 +681,19 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     }
     // масштаб пальцами меняет сетку, а значит размер панели на маке: только пока телефон ведёт панель и вопроса нет (как iOS)
     val askShown = stream?.ask?.collectAsState()?.value != null
-    val zoomable = androidx.compose.runtime.rememberUpdatedState(phase == PaneController.Phase.Live && !askShown)
-    // поток событий сессии: мак узнаёт, что панель ведёт телефон, и шлёт сюда вопросы и страницы
+    val pageInteractive = phase == PaneController.Phase.Live && !askShown && !leaving
+    val zoomable = androidx.compose.runtime.rememberUpdatedState(pageInteractive)
+    // поток событий сессии: если передан в контроллер, его время жизни единое; иначе ведём здесь
+    val managedStream = stream != null && controller.stream === stream
     if (stream != null) {
-        DisposableEffect(stream) {
-            controller.onTyped = stream::typed
-            stream.start()
-            onDispose { controller.onTyped = null; stream.close() }
+        if (!managedStream) {
+            DisposableEffect(stream) {
+                controller.onTyped = stream::typed
+                stream.start()
+                onDispose { controller.onTyped = null; stream.close() }
+            }
+            LaunchedEffect(stream, phase) { stream.setLeading(phase == PaneController.Phase.Live) }
         }
-        LaunchedEffect(stream, phase) { stream.setLeading(phase == PaneController.Phase.Live) }
         AskDialog(stream)
     }
     // статус агента, как в подзаголовке iPhone: пока поток событий жив; без статуса — idle
@@ -638,15 +740,44 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     val compose = remember(controller) { ComposeState(atBottom = ComposePrefs.atBottom(context), drafts, draftPane.orEmpty(), draftSession.orEmpty()) }
     val bars = remember(controller) { PageBars() }
     val scope = rememberCoroutineScope()
-    val sender = remember(session) {
+    val sendEpoch = remember(controller) { java.util.concurrent.atomic.AtomicInteger(-1) }
+    val sender = remember(session, controller) {
         dev.agdroid.core.ComposeSend(
             paste = { session.emulator?.paste(it) }, // с bracketed paste, если программа его включила
-            enter = { session.write("\r".toByteArray(), 0, 1) },
+            enter = {
+                val armed = sendEpoch.get()
+                if (armed >= 0 && controller.inputEpoch.value == armed) {
+                    session.write("\r".toByteArray(), 0, 1)
+                }
+            },
             later = { ms, action -> val job = scope.launch { delay(ms); action() }; { job.cancel() } },
         )
     }
-    // Enter после вставки уходит, только пока панель всё ещё ведёт телефон
-    LaunchedEffect(phase) { if (phase != PaneController.Phase.Live) sender.drop() }
+    // Enter после вставки и активный автоповтор клавиш сбрасываются синхронно только для эпох < invalidatedEpoch,
+    // чтобы запоздалый старый reader не отменил ввод, уже отправленный в новом attach
+    val activeRepeat = remember { java.util.concurrent.atomic.AtomicReference<Pair<Int, kotlinx.coroutines.Job>?>(null) }
+    DisposableEffect(controller, sender) {
+        controller.onInputInvalidatedAt = { invalidatedEpoch ->
+            sender.dropBefore(invalidatedEpoch)
+            activeRepeat.get()?.let { (repEpoch, job) ->
+                if (repEpoch < invalidatedEpoch && activeRepeat.compareAndSet(repEpoch to job, null)) {
+                    job.cancel()
+                }
+            }
+        }
+        onDispose {
+            controller.onInputInvalidatedAt = null
+            sender.drop()
+            activeRepeat.getAndSet(null)?.second?.cancel()
+        }
+    }
+    LaunchedEffect(phase, inputEpoch, leaving) {
+        if (phase != PaneController.Phase.Live || leaving) {
+            sender.drop()
+            activeRepeat.getAndSet(null)?.second?.cancel()
+        }
+    }
+    LaunchedEffect(inputEpoch) { sender.dropBefore(inputEpoch) }
     // курсор терминала прячется, пока каретка — в «Тексте» (iOS #1295)
     LaunchedEffect(compose.open) { holder[0]?.setCursorHidden(compose.open) }
     // схему Termux эффект выше обновит позже этой композиции: цвета мака берём из его темы напрямую
@@ -658,11 +789,14 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
 
     TerminalChrome(
         title = title, phase = phase, ctrl = ctrl, subtitle = subtitle, side = side, onBack = onBack, agentStatus = agentStatus,
-        compose = compose, composeSends = ComposePrefs.sends(context), covered = covered, opening = hold.opening, expandOverlay = covered && bars.hidden,
+        compose = compose, composeSends = ComposePrefs.sends(context), covered = covered, opening = hold.opening,
+        expandOverlay = covered && bars.hidden && pageInteractive, inputEpoch = inputEpoch,
+        readInputEpoch = { controller.inputEpoch.value },
+        onRepeatJob = { job -> activeRepeat.set(job?.let { controller.inputEpoch.value to it }) },
         composeColors = ComposeColors(Color(background), Color(foreground)),
         overlay = {
             if (stream != null) {
-                PaneOverlay(stream.pages, bars)
+                PaneOverlay(stream.pages, bars, interactive = pageInteractive)
                 HudOverlay(stream, Color(background), Color(foreground)) // над страницами, как на маке
             }
         },
@@ -671,7 +805,7 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
         onTakeBack = { controller.takeBack() },
         onRetrySize = { controller.retrySize() },
         onPhoneSize = { controller.openAtPhoneSize() },
-        onPaste = { hold.release(); SessionClient(context) { holder[0] }.onPasteTextFromClipboard(session) },
+        onPaste = { if (!leaving && phase == PaneController.Phase.Live) { hold.release(); SessionClient(context) { holder[0] }.onPasteTextFromClipboard(session) } },
         onKeyboard = {
             val view = holder[0] ?: return@TerminalChrome
             val imm = context.getSystemService(InputMethodManager::class.java)
@@ -679,8 +813,23 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
             if (shown) imm.hideSoftInputFromWindow(view.windowToken, 0) else { view.requestFocus(); imm.showSoftInput(view, 0) }
         },
         onCtrl = { ctrl = !ctrl },
-        onCompose = { text, send -> hold.release(); if (send) sender.send(text) else session.emulator?.paste(text) },
+        onCompose = { text, send ->
+            if (!leaving && phase == PaneController.Phase.Live) {
+                hold.release()
+                if (send) {
+                    val epoch = controller.inputEpoch.value
+                    if (!sender.sending) {
+                        sendEpoch.set(epoch)
+                        if (sender.send(text, epoch = epoch)) {
+                            val now = controller.inputEpoch.value
+                            if (now > epoch) sender.dropBefore(now)
+                        }
+                    }
+                } else session.emulator?.paste(text)
+            }
+        },
         onKey = { key ->
+            if (leaving || phase != PaneController.Phase.Live) return@TerminalChrome
             hold.release()
             val view = holder[0]
             when {

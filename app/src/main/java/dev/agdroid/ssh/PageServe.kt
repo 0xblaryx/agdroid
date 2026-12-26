@@ -1,6 +1,5 @@
 package dev.agdroid.ssh
 
-import com.trilead.ssh2.Session
 import dev.agdroid.core.PageAttach
 import dev.agdroid.core.PageServeFrame
 import dev.agdroid.core.Remote
@@ -33,7 +32,7 @@ fun HostConnection.pageServe(token: String, onClosed: () -> Unit = {}): PageServ
  * Клиент канала `page-serve`: [fetch] просит файл по абсолютному пути на маке и ждёт ответ целиком.
  * Не больше 8 запросов в полёте, как у мака: лишние ждут своей очереди, а не получают отказ.
  */
-class PageServeClient(private val session: Session, private val onClosed: () -> Unit) : AutoCloseable {
+class PageServeClient(private val session: HostConnection.Channel, private val onClosed: () -> Unit) : AutoCloseable {
     class Response(val mimeType: String, val body: ByteArray)
     class Failed(message: String) : IOException(message)
 

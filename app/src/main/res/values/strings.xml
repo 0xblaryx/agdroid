@@ -390,6 +390,8 @@
     <string name="theme_host_look">A pane from a Mac that shares its theme keeps that theme\'s look.</string>
     <string name="size_unread">Couldn\'t read the size this pane has on the host</string>
     <string name="short_size_unread">size unread</string>
+    <string name="phase_needs_update">Update agterm on the host to use this session from the phone</string>
+    <string name="short_needs_update">update agterm</string>
     <string name="open_phone_size">Open at phone size</string>
     <string name="open_host_size_once">Open at current size</string>
     <string name="open_phone_size_once">Open at phone size</string>

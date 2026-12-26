@@ -47,14 +47,18 @@ object AppLock {
     val locked = mutableStateOf(false)
     private var leftAt: Long? = null
 
+    /** Источник времени для правила 60 с; тесты подменяют для проверки порога без ожидания. */
+    @androidx.annotation.VisibleForTesting
+    var clock: () -> Long = { SystemClock.elapsedRealtime() }
+
     /** true — замок только что поставлен: показать окно отпечатка сразу, один раз. */
     fun started(c: Context): Boolean {
-        if (locked.value || !LockRule.locks(enabled(c), leftAt, SystemClock.elapsedRealtime())) return false
+        if (locked.value || !LockRule.locks(enabled(c), leftAt, clock())) return false
         locked.value = true
         return true
     }
 
-    fun stopped() { leftAt = SystemClock.elapsedRealtime() }
+    fun stopped() { leftAt = clock() }
 
     /**
      * Приложение открыто заново (иконкой, после «Назад» или смахивания из недавних), а не возвращено из фона:

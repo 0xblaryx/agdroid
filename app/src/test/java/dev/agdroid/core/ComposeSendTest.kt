@@ -29,4 +29,19 @@ class ComposeSendTest {
         assertEquals(listOf("hi", "\r", "rm -rf build"), wrote)
         assertFalse(send.sending)
     }
+
+    @Test fun dropBeforeOnlyCancelsOlderEpochAndKeepsNewerReclaimSend() {
+        // отправка на новом attach (epoch=3) не должна отменяться запоздалым сбросом старого reader (epoch=2)
+        send.send("echo ok", epoch = 3)
+        send.dropBefore(2)
+        fire()
+        assertEquals(listOf("echo ok", "\r"), wrote)
+
+        // а сброс с большей эпохой (epoch=4) отменяет Enter, поставленный при epoch=3
+        send.send("danger", epoch = 3)
+        send.dropBefore(4)
+        fire()
+        assertEquals(listOf("echo ok", "\r", "danger"), wrote)
+        assertFalse(send.sending)
+    }
 }

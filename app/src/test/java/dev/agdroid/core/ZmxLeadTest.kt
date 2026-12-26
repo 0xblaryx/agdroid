@@ -56,6 +56,18 @@ class ZmxLeadTest {
         assertEquals(ZmxLead.Role.LEADER, t.accept(ZmxLead.Report("me", ZmxLead.Role.LEADER, 6))) // вернули с большей generation
     }
 
+    @Test fun trackerDistinguishesRegainedFromRoleChange() {
+        val t = LeadTracker("me")
+        assertEquals(LeadTracker.Change.None, t.apply(ZmxLead.Report("other", ZmxLead.Role.LEADER, 5)))
+        assertEquals(LeadTracker.Change.Role(ZmxLead.Role.LEADER), t.apply(ZmxLead.Report("me", ZmxLead.Role.LEADER, 1)))
+        assertEquals(LeadTracker.Change.None, t.apply(ZmxLead.Report("me", ZmxLead.Role.LEADER, 1)))
+        assertEquals(LeadTracker.Change.Regained, t.apply(ZmxLead.Report("me", ZmxLead.Role.LEADER, 3)))
+        assertEquals(LeadTracker.Change.None, t.apply(ZmxLead.Report("me", ZmxLead.Role.FOLLOWER, 2)))
+        assertEquals(LeadTracker.Change.Role(ZmxLead.Role.FOLLOWER), t.apply(ZmxLead.Report("me", ZmxLead.Role.FOLLOWER, 4)))
+        assertEquals(LeadTracker.Change.None, t.apply(ZmxLead.Report("me", ZmxLead.Role.FOLLOWER, 5)))
+        assertEquals(LeadTracker.Change.Role(ZmxLead.Role.LEADER), t.apply(ZmxLead.Report("me", ZmxLead.Role.LEADER, 6)))
+    }
+
     @Test fun reclaimAfterDrop() {
         val t = LeadTracker("mine")
         assertEquals("mine", t.reclaimAfterDrop(claimed = true, cameWith = null))

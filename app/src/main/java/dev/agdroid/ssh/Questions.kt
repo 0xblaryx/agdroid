@@ -14,9 +14,9 @@ fun HostConnection.answerQuestion(paneId: String, answer: JsonObject): AnswerOut
 }
 
 /** Аренда «панель открыта на телефоне» (§3.4); true — мак принял. */
-fun HostConnection.questionPresence(paneId: String, viewer: String, close: Boolean = false): Boolean = runCatching {
+fun HostConnection.questionPresence(paneId: String, viewer: String, close: Boolean = false, timeoutMs: Long = 5000): Boolean = runCatching {
     val cmd = "question presence --pane-id ${Remote.shQuote(paneId)} --viewer ${Remote.shQuote(viewer)}" + (if (close) " --close" else "") + " --json"
-    presenceAccepted(run(Remote.agtermctl(cmd), timeoutMs = 5000).stdout)
+    presenceAccepted(run(Remote.agtermctl(cmd), timeoutMs = timeoutMs).stdout)
 }.getOrDefault(false)
 
 /** Действие с сессией (core/SessionActions.kt): один запрос, без повтора — мак мог его уже выполнить. */

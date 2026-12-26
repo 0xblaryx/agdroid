@@ -8,6 +8,10 @@ object HostLogin {
     @androidx.annotation.VisibleForTesting
     internal var auth: (Host) -> HostConnection.Auth = { DeviceKey.auth(it) }
 
-    fun open(host: Host): HostConnection =
-        HostConnection.open(host.address, host.port, host.user, HostCheck.Pinned(host.hostKey), auth(host))
+    /** Подмена транспорта целиком в инструментальных тестах без sshd. */
+    @androidx.annotation.VisibleForTesting
+    var connector: ((Host) -> HostConnection)? = null
+
+    fun open(host: Host): HostConnection = connector?.invoke(host)
+        ?: HostConnection.open(host.address, host.port, host.user, HostCheck.Pinned(host.hostKey), auth(host))
 }

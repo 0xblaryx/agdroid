@@ -276,6 +276,8 @@ fun PageWeb(
     barsHidden: Boolean = false,
     /** Системное «назад» сначала листает историю страницы (iOS #1399); у страницы панели и скрытой — нет: список и терминал над ней. */
     takesBack: Boolean = true,
+    /** Принимает ли страница касания и ввод (false на TakenBack или под вопросом, iOS `PageLayer.interactive`). */
+    interactive: Boolean = true,
 ) {
     if (page.source is PageSource.Pdf) return PdfPages(page.source.path, fetch, modifier, onLoad)
     if (page.source is PageSource.Text) {
@@ -291,7 +293,7 @@ fun PageWeb(
     var canBack by remember { mutableStateOf(false) }
     var canForward by remember { mutableStateOf(false) }
     // включён только пока есть куда листать: иначе predictive back показал бы уход со страницы, а не случилось бы ничего
-    androidx.activity.compose.BackHandler(enabled = takesBack && canBack) { web?.goBack() }
+    androidx.activity.compose.BackHandler(enabled = takesBack && interactive && canBack) { web?.goBack() }
     val origin = PageOrigin.host(page.page)
     val firstHost = (page.source as? PageSource.Url)?.let { Uri.parse(it.url).host }
     val assets = remember { { name: String -> ctx.assets.open(name).bufferedReader().use { it.readText() } } }
@@ -322,6 +324,7 @@ fun PageWeb(
     }
 
     val bars = rememberUpdatedState(onBars)
+    val interactiveState = rememberUpdatedState(interactive)
     Column(modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth().background(Color(android.graphics.Color.parseColor(colors.background)))) {
             AndroidView(modifier = Modifier.fillMaxSize().testTag("page-web"), factory = { c ->
@@ -340,13 +343,14 @@ fun PageWeb(
                     setOnScrollChangeListener { v, _, y, _, oldY ->
                         val resized = v.height != lastHeight
                         lastHeight = v.height
-                        if (bars.value != null && byUser() && !resized) scroll.scrolled(y, y - oldY).let { if (!touching) tell(it) }
+                        if (bars.value != null && interactiveState.value && byUser() && !resized) scroll.scrolled(y, y - oldY).let { if (!touching) tell(it) }
                     }
                     // картинку обычно не прокрутить: панели прячет и возвращает нажатие
                     val taps = if (page.source !is PageSource.Image) null else android.view.GestureDetector(c, object : android.view.GestureDetector.SimpleOnGestureListener() {
-                        override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean { if (bars.value != null) tell(scroll.toggle()); return false }
+                        override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean { if (bars.value != null && interactiveState.value) tell(scroll.toggle()); return false }
                     })
                     setOnTouchListener { _, e ->
+                        if (!interactiveState.value) return@setOnTouchListener true
                         when (e.actionMasked) {
                             android.view.MotionEvent.ACTION_DOWN -> touching = true
                             android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
@@ -470,13 +474,18 @@ fun PageWeb(
                     web = this
                     control.web = this
                 }
+            }, update = { v ->
+                v.isEnabled = interactive
+                v.isFocusable = interactive
+                v.isFocusableInTouchMode = interactive
+                if (!interactive && v.hasFocus()) v.clearFocus()
             }, onRelease = { it.destroy(); if (!page.persistent && !stillOpen()) PageProfiles.drop(page.page) })
             if (error != null) {
                 Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(24.dp).testTag("page-error"),
                     verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(stringResource(R.string.page_load_failed), style = MaterialTheme.typography.titleMedium)
                     Text(error.orEmpty(), Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Button(onClick = { error = null; control.reloadOriginal() }, Modifier.padding(top = 16.dp)) { Text(stringResource(R.string.page_reload)) }
+                    Button(onClick = { error = null; control.reloadOriginal() }, modifier = Modifier.padding(top = 16.dp), enabled = interactive) { Text(stringResource(R.string.page_reload)) }
                 }
             } else if (loading) {
                 CircularProgressIndicator(Modifier.align(Alignment.Center).testTag("page-loading"))
@@ -484,9 +493,9 @@ fun PageWeb(
         }
         if (showNavigation && (page.source !is PageSource.Markdown || links != null) && !barsHidden) {
             BottomAppBar(Modifier.testTag("page-nav")) {
-                IconButton(onClick = { web?.goBack() }, enabled = canBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.page_back)) }
-                IconButton(onClick = { web?.goForward() }, enabled = canForward) { Icon(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.page_forward)) }
-                IconButton(onClick = { web?.reload() }) { Icon(Icons.Filled.Refresh, stringResource(R.string.page_reload)) }
+                IconButton(onClick = { web?.goBack() }, enabled = interactive && canBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.page_back)) }
+                IconButton(onClick = { web?.goForward() }, enabled = interactive && canForward) { Icon(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.page_forward)) }
+                IconButton(onClick = { web?.reload() }, enabled = interactive) { Icon(Icons.Filled.Refresh, stringResource(R.string.page_reload)) }
             }
         }
     }

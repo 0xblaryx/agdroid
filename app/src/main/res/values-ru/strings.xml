@@ -391,6 +391,8 @@
     <string name="theme_host_look">Панель с мака, который делится темой, выглядит как на маке.</string>
     <string name="size_unread">Не удалось прочитать размер панели на хосте</string>
     <string name="short_size_unread">размер не прочитан</string>
+    <string name="phase_needs_update">Обновите agterm на хосте, чтобы работать с этой сессией с телефона</string>
+    <string name="short_needs_update">обновите agterm</string>
     <string name="open_phone_size">По размеру телефона</string>
     <string name="open_host_size_once">Открыть в текущем размере</string>
     <string name="open_phone_size_once">Открыть по размеру телефона</string>

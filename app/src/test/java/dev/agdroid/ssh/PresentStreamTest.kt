@@ -310,8 +310,70 @@ class PresentStreamTest {
         mac.awaitPresent { it == """{"gen":7,"kind":"page.closed","rev":0,"page":{"offer":9,"page":"$pageId"}}""" }
         pageRequest("PT", """{"url":{"_0":"https://example.com/"}}""")
         mac.awaitPresent { it.contains("page.state") }
+        // потеря лидерства (TakenBack) оставляет страницу на месте; уход с панели (leave) снимает её молча
         s.setLeading(false)
-        runBlocking { withTimeout(5000) { s.pages.shown.first { it.isEmpty() } } } // уход снимает молча
+        mac.awaitPresent { it.contains("lead.report") && it.contains("\"leaders\":[]") }
+        assertEquals(1, s.pages.shown.value.size)
+        s.leave(permanent = false)
+        runBlocking { withTimeout(5000) { s.pages.shown.first { it.isEmpty() } } }
+    }
+
+    @Test fun duplicateLeadWithdrawalIsNoOpAndLeaveOrdersLeadBeforeAskRejected() {
+        val s = leading()
+        mac.awaitPresent { it.contains("status.clear") }
+        send("ask.request", """"ask":{"id":"U1","owner":7,"offer":5,"title":"Q?","buttons":[{"id":"y"}]}""")
+        runBlocking { withTimeout(5000) { s.ask.first { it != null } } }
+        s.setLeading(false)
+        val first = mac.awaitPresent { true }
+        val second = mac.awaitPresent { true }
+        assertEquals("""{"gen":7,"kind":"lead.report","rev":0,"lead":{"leaders":[]}}""", first)
+        assertEquals("""{"gen":7,"kind":"ask.rejected","rev":0,"ask":{"id":"U1","owner":7,"offer":5}}""", second)
+        // повторный отзыв и уход не шлют дубликат lead.report([])
+        s.setLeading(false)
+        s.leave(permanent = true)
+        assertEquals(null, mac.presentReceived.poll(250, java.util.concurrent.TimeUnit.MILLISECONDS))
+    }
+
+    @Test fun regainedResyncsUnansweredAskOnlyAndKeepsPagesIntact() {
+        val s = leading()
+        mac.awaitPresent { it.contains("status.clear") }
+        pageRequest("PT", """{"url":{"_0":"https://example.com/"}}""")
+        mac.awaitPresent { it.contains("page.state") }
+        send("ask.request", """"ask":{"id":"R1","owner":7,"offer":2,"title":"Q?","buttons":[{"id":"y"}]}""")
+        runBlocking { withTimeout(5000) { s.ask.first { it != null } } }
+        s.regained()
+        assertEquals("""{"gen":7,"kind":"lead.report","rev":0,"lead":{"leaders":[]}}""", mac.awaitPresent { true })
+        assertEquals("""{"gen":7,"kind":"ask.rejected","rev":0,"ask":{"id":"R1","owner":7,"offer":2}}""", mac.awaitPresent { true })
+        assertEquals("""{"gen":7,"kind":"lead.report","rev":0,"lead":{"leaders":["$pane"]}}""", mac.awaitPresent { true })
+        assertEquals(1, s.pages.shown.value.size)
+        // уже отвеченный вопрос при regain не отклоняется
+        send("ask.request", """"ask":{"id":"R2","owner":7,"offer":3,"title":"Q2?","buttons":[{"id":"y"}]}""")
+        val a2 = runBlocking { withTimeout(5000) { s.ask.first { it?.id == "R2" }!! } }
+        s.answer(a2, AskForm.Answer("y"))
+        mac.awaitPresent { it.contains("ask.resolve") }
+        s.regained()
+        assertEquals("""{"gen":7,"kind":"lead.report","rev":0,"lead":{"leaders":[]}}""", mac.awaitPresent { true })
+        assertEquals("""{"gen":7,"kind":"lead.report","rev":0,"lead":{"leaders":["$pane"]}}""", mac.awaitPresent { true })
+        assertEquals(1, s.pages.shown.value.size)
+        assertNull(s.ask.value)
+    }
+
+    @Test fun incomingPingDuringLeaveDoesNotCutOffLeadWithdrawalOrAskRejection() {
+        val s = leading()
+        mac.awaitPresent { it.contains("status.clear") }
+        send("ask.request", """"ask":{"id":"P1","owner":7,"offer":6,"title":"Wait?","buttons":[{"id":"y"}]}""")
+        runBlocking { withTimeout(5000) { s.ask.first { it?.id == "P1" } } }
+        // посылаем ping в момент ухода, чтобы читатель вышел через finally до flush writer
+        send("ping", "\"ping\":{}")
+        s.leave(permanent = true)
+        val received = mutableListOf<String>()
+        val end = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+        while (received.none { it.contains("ask.rejected") } && System.nanoTime() < end) {
+            mac.presentReceived.poll(50, java.util.concurrent.TimeUnit.MILLISECONDS)?.let { received += it }
+        }
+        val leadIdx = received.indexOf("""{"gen":7,"kind":"lead.report","rev":0,"lead":{"leaders":[]}}""")
+        val rejIdx = received.indexOf("""{"gen":7,"kind":"ask.rejected","rev":0,"ask":{"id":"P1","owner":7,"offer":6}}""")
+        assertTrue("оба кадра должны дойти в порядке lead < ask.rejected: $received", leadIdx >= 0 && rejIdx > leadIdx)
     }
 
     @Test fun closeWithdrawsLeadAndRejectsAsk() {
