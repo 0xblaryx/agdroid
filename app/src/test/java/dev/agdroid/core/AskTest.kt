@@ -74,8 +74,82 @@ class AskTest {
         assertEquals(AnswerOutcome.Accepted, AnswerOutcome.parse(0, "{\"ok\":true}\n"))
         assertEquals(AnswerOutcome.Ended, AnswerOutcome.parse(1, "{\"ok\":false,\"error\":\"question ended\"}"))
         assertEquals(AnswerOutcome.Misfit, AnswerOutcome.parse(1, "{\"ok\":false,\"error\":\"answer does not fit the question\"}"))
-        assertTrue(AnswerOutcome.parse(null, "") is AnswerOutcome.Unknown)
-        assertTrue(AnswerOutcome.parse(1, "garbage") is AnswerOutcome.Unknown)
+        assertTrue(AnswerOutcome.parse(null, "") is AnswerOutcome.Unanswered)
+        assertTrue(AnswerOutcome.parse(-1, "") is AnswerOutcome.Unanswered)
+        assertEquals(AnswerOutcome.Failed(UiText.of(R.string.mac_bad_answer)), AnswerOutcome.parse(1, "garbage"))
+        assertEquals(AnswerOutcome.Failed(UiText.raw("pane busy")), AnswerOutcome.parse(1, "{\"ok\":false,\"error\":\"pane busy\"}"))
+    }
+
+    @Test fun endedAfterLostReplyOnlyAfterUnansweredThenManualRetry() {
+        // потерянный ответ транспорта -> ручной повтор -> Ended => endedAfterLostReply (iOS QuestionSheet.swift:78-123)
+        val afterLost = HeldQuestionReplyState().sending().onOutcome(AnswerOutcome.Unanswered())
+        assertTrue(afterLost.unconfirmed)
+        assertFalse(afterLost.busy)
+        assertEquals(UiText.of(R.string.answer_unanswered), afterLost.notice)
+        val endedAfterLost = afterLost.sending().onOutcome(AnswerOutcome.Ended)
+        assertEquals(UiText.of(R.string.answer_ended_after_lost), endedAfterLost.endedHere)
+
+        // явный отказ (Failed / Misfit) -> ручной повтор -> Ended => обычный endedElsewhere, НЕ endedAfterLostReply
+        val afterFailed = HeldQuestionReplyState().sending().onOutcome(AnswerOutcome.Failed(UiText.raw("host error")))
+        assertFalse(afterFailed.unconfirmed)
+        val endedAfterFailed = afterFailed.sending().onOutcome(AnswerOutcome.Ended)
+        assertEquals(UiText.of(R.string.answer_ended), endedAfterFailed.endedHere)
+
+        val afterMisfit = HeldQuestionReplyState().sending().onOutcome(AnswerOutcome.Misfit)
+        assertFalse(afterMisfit.unconfirmed)
+        val endedAfterMisfit = afterMisfit.sending().onOutcome(AnswerOutcome.Ended)
+        assertEquals(UiText.of(R.string.answer_ended), endedAfterMisfit.endedHere)
+    }
+
+    @Test fun lateReplyForQ1IsIgnoredWhenQ2OrDifferentOfferIsBound() {
+        val k1 = QuestionKey("me@mac:22", "W1", "S1", "P1", "Q1", owner = 1, offer = 1)
+        val k2 = QuestionKey("me@mac:22", "W1", "S1", "P1", "Q2", owner = 1, offer = 1)
+        val k1NewOffer = k1.copy(offer = 2)
+        val k1OtherOwner = k1.copy(owner = 2)
+        val state = HeldQuestionReplyState().sending()
+
+        assertNull(state.applyIfBound(k2, k1, AnswerOutcome.Accepted))
+        assertNull(state.applyIfBound(k1NewOffer, k1, AnswerOutcome.Ended))
+        assertNull(state.applyIfBound(k1OtherOwner, k1, AnswerOutcome.Unanswered()))
+        assertEquals(true, state.applyIfBound(k1, k1, AnswerOutcome.Accepted)?.dismissed)
+
+        // отсутствующий offer не является wildcard: переход null <-> non-null — уже другое предложение
+        val qWithOffer = CatalogQuestion(claudeStep, "P1")
+        val noOfferAsk = catalogJson.parseToJsonElement("""{"id":"A1B2","title":"Which database?","owner":2}""") as JsonObject
+        val qNoOffer = CatalogQuestion(noOfferAsk, "P1")
+        val keyWithOffer = QuestionKey.of("h", "W1", "S1", qWithOffer)!!
+        val keyNoOffer = QuestionKey.of("h", "W1", "S1", qNoOffer)!!
+        assertFalse(keyNoOffer.matchesLive("W1", "S1", qWithOffer))
+        assertFalse(keyWithOffer.matchesLive("W1", "S1", qNoOffer))
+        assertTrue(keyWithOffer.matchesLive("W1", "S1", qWithOffer))
+    }
+
+    @Test fun questionSourceDistinguishesReconnectingRefusedAndClosedWindow() {
+        val win = MacFeed.Window("W1", "Main")
+        val q = CatalogQuestion(claudeStep, "P1")
+        val snap = CatalogSnapshot("e", 1, workspaces = listOf(
+            CatalogWorkspace("WS", "work", sessions = listOf(CatalogSession("S1", "api", question = q)))
+        ))
+        // переподключение
+        assertEquals(QuestionSource.Reconnecting, questionSource(
+            live = false, listed = false, listedWindows = emptySet(), freshWindows = emptySet(),
+            windows = listOf(win to snap), refused = emptyList(), window = "W1", sessionId = "S1",
+        ))
+        // окно в списке, но мак отказал — Unavailable, не WindowClosed
+        assertEquals(QuestionSource.Unavailable(UiText.raw("window busy")), questionSource(
+            live = true, listed = true, listedWindows = setOf("W1"), freshWindows = emptySet(),
+            windows = emptyList(), refused = listOf(win to UiText.raw("window busy")), window = "W1", sessionId = "S1",
+        ))
+        // окно пропало из живого списка — WindowClosed
+        assertEquals(QuestionSource.WindowClosed, questionSource(
+            live = true, listed = true, listedWindows = setOf("W2"), freshWindows = setOf("W2"),
+            windows = emptyList(), refused = emptyList(), window = "W1", sessionId = "S1",
+        ))
+        // свежее окно с вопросом
+        assertEquals(QuestionSource.Current(q), questionSource(
+            live = true, listed = true, listedWindows = setOf("W1"), freshWindows = setOf("W1"),
+            windows = listOf(win to snap), refused = emptyList(), window = "W1", sessionId = "S1",
+        ))
     }
 
     @Test fun presenceAcceptedByOkOrOldHost() {

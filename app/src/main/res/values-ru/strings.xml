@@ -114,9 +114,13 @@
     <string name="agterm_server">Это agterm-server: телефон пока умеет только мак</string>
     <string name="agterm_cannot">Мак не может отдать сессии: обновите agterm</string>
     <string name="question_gone">Вопроса больше нет</string>
+    <string name="question_reconnecting">Переподключаюсь…</string>
+    <string name="question_window_closed">Больше не ждёт здесь: окно закрыли на маке.</string>
     <string name="answer_sent">Ответ ушёл в Claude</string>
     <string name="answer_ended">Вопрос уже не ждёт: ответили в терминале, вернули Claude или вышел срок</string>
+    <string name="answer_ended_after_lost">Больше не ждёт здесь. Предыдущий ответ мог дойти — откройте сессию, чтобы проверить.</string>
     <string name="answer_misfit">Мак не принял ответ: он не подходит к вопросу</string>
+    <string name="answer_unanswered">Хост не ответил. Проверьте связь и попробуйте ещё раз.</string>
     <string name="answer_unknown">Не знаю, дошёл ли ответ: %1$s</string>
     <string name="mac_no_answer">мак не ответил</string>
     <string name="mac_bad_answer">непонятный ответ мака</string>

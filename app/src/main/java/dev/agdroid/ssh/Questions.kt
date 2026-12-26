@@ -9,8 +9,10 @@ import kotlinx.serialization.json.JsonObject
 fun HostConnection.answerQuestion(paneId: String, answer: JsonObject): AnswerOutcome = try {
     val r = run(Remote.agtermctl("question answer --pane-id ${Remote.shQuote(paneId)} --json"), stdin = answer.toString() + "\n", timeoutMs = 15_000)
     AnswerOutcome.parse(r.status, r.stdout)
+} catch (e: HostConnection.NotSentException) {
+    AnswerOutcome.Failed(dev.agdroid.core.UiText.from(e.cause ?: e))
 } catch (e: Exception) {
-    AnswerOutcome.Unknown(dev.agdroid.core.UiText.from(e))
+    AnswerOutcome.Unanswered(dev.agdroid.core.UiText.from(e))
 }
 
 /** Аренда «панель открыта на телефоне» (§3.4); true — мак принял. */

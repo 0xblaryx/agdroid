@@ -181,12 +181,16 @@ fun CloseDialog(group: Closing, host: String, onClose: () -> Unit, onDismiss: ()
     )
 }
 
-/** Пока мак выполняет действие: список не трогаем, повторно не шлём. */
+/** Пока мак выполняет действие: список не трогаем, повторно не шлём; для отменяемого [onCancel] доступны Back и «Отмена». */
 @Composable
-fun WorkingDialog(label: String) {
+fun WorkingDialog(label: String, onCancel: (() -> Unit)? = null) {
     AlertDialog(
-        onDismissRequest = {}, properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
+        onDismissRequest = { onCancel?.invoke() },
+        properties = DialogProperties(dismissOnBackPress = onCancel != null, dismissOnClickOutside = false),
         confirmButton = {},
+        dismissButton = onCancel?.let { cancel ->
+            { TextButton(onClick = cancel, modifier = Modifier.testTag("working-cancel")) { Text(stringResource(R.string.cancel)) } }
+        },
         text = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.testTag("working")) {
                 CircularProgressIndicator(Modifier.size(24.dp)); Text(label)

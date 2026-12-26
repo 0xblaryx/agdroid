@@ -201,4 +201,36 @@ class CatalogTest {
         assertEquals(setOf("SHOWN", "OVER"), alerts.map { it.sessionId }.toSet())
         assertEquals("blocked", SessionList.worst(listOf(snap), now = 1000.0)?.state)
     }
+
+    @Test fun refreshWhileLiveDistinguishesWholeSnapshotFromDelta() {
+        val (feed, _) = feedFixture()
+        assertTrue(feed.listed)
+        assertTrue(feed.isFresh(win))
+        val prevSnap = feed.snapshot(win)!!
+
+        // дельта меняет состояние, но НЕ помечает окно как wholeWindows
+        val firstSession = prevSnap.workspaces.flatMap { it.sessions }.first()
+        val deltaRes = feed.onLine(frame("""{"epoch":"${prevSnap.epoch}","kind":"session.changed","rev":3,"session":{"id":"${firstSession.id}","name":"updated","primary":"","lifecycle":"live"}}"""))
+        assertTrue(deltaRes.changed)
+        assertTrue(deltaRes.wholeWindows.isEmpty())
+
+        // refresh while Live шлёт новый hello, сохраняет displaySnapshot для UI и сбрасывает isFresh
+        val sent = feed.refresh(win)
+        assertEquals(1, sent.size)
+        assertTrue(sent.single().contains("\"hello\""))
+        assertFalse(feed.isFresh(win))
+        assertNotNull(feed.displaySnapshot(win))
+
+        // хвост прошлой подписки до нового hello игнорируется
+        val tail = feed.onLine(frame("""{"epoch":"${prevSnap.epoch}","kind":"session.changed","rev":4,"session":{"id":"x","name":"x","primary":"","lifecycle":"live"}}"""))
+        assertFalse(tail.changed)
+        assertTrue(tail.wholeWindows.isEmpty())
+
+        // новый hello + целый snapshot дают wholeWindows = {win} и снова isFresh = true
+        assertFalse(feed.onLine(fixture[2]).changed)
+        val snapRes = feed.onLine(fixture[3])
+        assertTrue(snapRes.changed)
+        assertEquals(setOf(win), snapRes.wholeWindows)
+        assertTrue(feed.isFresh(win))
+    }
 }

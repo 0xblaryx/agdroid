@@ -6,6 +6,12 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Fixed
+
+- Tapping a notification now fetches a fresh whole snapshot of the target session even while the list is already connected: repeated taps on the same session work every time, cross-host notifications with matching session IDs no longer overwrite each other, stale or ended questions stay on the list instead of opening a newer question, and rotating the phone no longer replays an already-handled notification.
+- Foreground notifications are suppressed only for the exact host, window and session open in front of you, covering both terminals and pages.
+- Opening a snoozed session or question wakes it on one cancellable path and opens the question's split pane; held question cards keep your draft while reconnecting or when a window is temporarily refused, distinguish a refused window from a closed one, bind replies strictly to the question shown, and never resend an answer on their own.
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

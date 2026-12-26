@@ -45,4 +45,48 @@ class WatchNotificationsTest {
         val airKey = "me@air.example.ts.net:22"
         assertEquals(setOf(studioKey to "B", airKey to "A"), shown())
     }
+
+    // одинаковый sessionId на двух разных маках: PendingIntent не перезаписывают друг друга и несут window/pane/question
+    @Test fun crossHostIdenticalSessionIdsHaveDistinctPendingIntentsAndPayloads() {
+        val aStudio = AlertRules.Alert("SAME-SESSION", "proj", "WIN-1", "Q-STUDIO", "Approve?", pane = "P-STUDIO")
+        val aAir = AlertRules.Alert("SAME-SESSION", "proj", "WIN-2", "Q-AIR", "Continue?", pane = "P-AIR")
+        service.notify(studio, aStudio)
+        service.notify(air, aAir)
+
+        val studioKey = WatchService.hostKey(studio)
+        val airKey = WatchService.hostKey(air)
+        val byTag = nm.activeNotifications
+            .filter { it.notification.channelId == WatchService.CH_WAITING }
+            .associateBy { it.tag }
+
+        val piStudio = byTag.getValue(studioKey).notification.contentIntent
+        val piAir = byTag.getValue(airKey).notification.contentIntent
+        org.junit.Assert.assertNotEquals(piStudio, piAir)
+
+        val intentStudio = org.robolectric.Shadows.shadowOf(piStudio).savedIntent
+        val intentAir = org.robolectric.Shadows.shadowOf(piAir).savedIntent
+        assertEquals(studioKey, intentStudio.getStringExtra(WatchService.EXTRA_HOST))
+        assertEquals("WIN-1", intentStudio.getStringExtra(WatchService.EXTRA_WINDOW))
+        assertEquals("SAME-SESSION", intentStudio.getStringExtra(WatchService.EXTRA_SESSION))
+        assertEquals("P-STUDIO", intentStudio.getStringExtra(WatchService.EXTRA_PANE))
+        assertEquals("Q-STUDIO", intentStudio.getStringExtra(WatchService.EXTRA_QUESTION))
+
+        assertEquals(airKey, intentAir.getStringExtra(WatchService.EXTRA_HOST))
+        assertEquals("WIN-2", intentAir.getStringExtra(WatchService.EXTRA_WINDOW))
+        assertEquals("SAME-SESSION", intentAir.getStringExtra(WatchService.EXTRA_SESSION))
+        assertEquals("P-AIR", intentAir.getStringExtra(WatchService.EXTRA_PANE))
+        assertEquals("Q-AIR", intentAir.getStringExtra(WatchService.EXTRA_QUESTION))
+        org.junit.Assert.assertNotEquals(intentStudio.data, intentAir.data)
+    }
+
+    // закрытие окна W1 снимает его уведомление, даже если в окне W2 ждёт сессия с тем же sessionId
+    @Test fun settleTargetsUsesWindowAndSessionSoClosingW1ClearsW1EvenWhenW2StillWaits() {
+        service.notify(studio, AlertRules.Alert("SAME", "proj", "W1", null, null))
+        service.notify(studio, AlertRules.Alert("SAME", "proj", "W2", null, null))
+        service.settleTargets(studio, waiting = setOf("W2" to "SAME"))
+        val active = nm.activeNotifications
+            .filter { it.notification.channelId == WatchService.CH_WAITING }
+            .map { it.notification.extras.getString(WatchService.EXTRA_WINDOW) to it.notification.extras.getString(WatchService.EXTRA_SESSION) }
+        assertEquals(listOf("W2" to "SAME"), active)
+    }
 }

@@ -21,6 +21,7 @@ class HostWatch(
     private val connect: () -> HostConnection,
     private val onAlert: (AlertRules.Alert) -> Unit,
     private val watching: () -> String? = { null },
+    private val isWatching: (window: String, sessionId: String) -> Boolean = { _, sid -> watching()?.equals(sid, ignoreCase = true) == true },
     private val assumeAway: Boolean = false,
     private val awayEveryMs: Long = 5_000,
     private val clock: () -> Long = System::currentTimeMillis,
@@ -32,6 +33,8 @@ class HostWatch(
      * (iOS `DeliveredAlerts`). Только по свежему: в неполном каталоге ждущей сессии может просто не быть.
      */
     private val onSettled: (Set<String>) -> Unit = {},
+    /** Свежий каталог: пары `(WINDOW, SESSION)` ждущих сессий, чтобы закрытое окно не удерживалось другим окном с тем же sessionId. */
+    private val onSettledTargets: (Set<Pair<String, String>>) -> Unit = {},
 ) {
     private val rules = rules
     var stream: CatalogStream? = null
@@ -48,8 +51,11 @@ class HostWatch(
             stream.state.collect { st ->
                 items = st.rows.filterIsInstance<SessionRow.Item>()
                 evaluate()
-                if (st.status == CatalogStream.Status.Live && st.fresh)
-                    onSettled(items.filter { it.session.needsYou && it.snooze?.held != true }.map { it.session.id }.toSet())
+                if (st.status == CatalogStream.Status.Live && st.fresh) {
+                    val waitingItems = items.filter { it.session.needsYou && it.snooze?.held != true }
+                    onSettled(waitingItems.map { it.session.id }.toSet())
+                    onSettledTargets(waitingItems.map { it.window.uppercase() to it.session.id.uppercase() }.toSet())
+                }
             }
         }
         scope.launch {
@@ -67,7 +73,7 @@ class HostWatch(
     }
 
     private suspend fun evaluate() = mutex.withLock {
-        rules.update(items, away || assumeAway, clock(), watching()).forEach(onAlert)
+        rules.update(items, away || assumeAway, clock(), isWatching).forEach(onAlert)
     }
 
     private fun probe(): Boolean {

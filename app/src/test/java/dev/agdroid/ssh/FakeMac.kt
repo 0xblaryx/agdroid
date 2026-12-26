@@ -76,6 +76,10 @@ class FakeMac : AutoCloseable {
     @Volatile var presenceReply = """{"ok":true}"""
     val answers = CopyOnWriteArrayList<String>()
     @Volatile var answerReply = """{"ok":true}"""
+    /** Опциональный обработчик `question answer`: возвращает (exitStatus, stdout); exitStatus == null рвёт соединение. */
+    @Volatile var answerHandler: ((pane: String, stdin: String) -> Pair<Int?, String>)? = null
+    /** Вызывается после закрытия SSH-канала команды `question answer` (когда клиент уже получил ответ). */
+    @Volatile var onAnswerClosed: ((stdin: String) -> Unit)? = null
     /** Действия из меню строки (`agtermctl session …`): команды без кавычек оболочки и ответ мака; null — оборвал, не ответив. */
     val sessionCommands = CopyOnWriteArrayList<String>()
     @Volatile var sessionReply: (String) -> String? = { """{"ok":true}""" }
@@ -108,6 +112,8 @@ class FakeMac : AutoCloseable {
     /** Что мак отвечает вместо `catalog.windows` и каталога окна: пустой список, отказ окна. */
     @Volatile var windowsReply: String? = null
     @Volatile var windowRefusal: String? = null
+    /** Опциональный обработчик `catalog.window` hello: позволяет слать произвольные снапшоты или задерживать ответ. */
+    @Volatile var onWindowHello: ((window: String, write: (String) -> Unit) -> Unit)? = null
     /** Не отвечать вообще (для сторожа тишины). */
     @Volatile var silentCatalog = false
 
@@ -143,12 +149,15 @@ class FakeMac : AutoCloseable {
         private lateinit var output: OutputStream
         private lateinit var error: OutputStream
         private lateinit var exit: ExitCallback
+        @Volatile private var answerBody: String? = null
 
         override fun setInputStream(`in`: InputStream) { input = `in` }
         override fun setOutputStream(out: OutputStream) { output = out }
         override fun setErrorStream(err: OutputStream) { error = err }
         override fun setExitCallback(callback: ExitCallback) { exit = callback }
-        override fun destroy(channel: ChannelSession) {}
+        override fun destroy(channel: ChannelSession) {
+            answerBody?.let { body -> answerBody = null; onAnswerClosed?.invoke(body) }
+        }
 
         override fun start(channel: ChannelSession, env: Environment) {
             thread(isDaemon = true) {
@@ -159,8 +168,22 @@ class FakeMac : AutoCloseable {
                         command.contains("agdroid-away") -> { awayProbes.incrementAndGet(); write(awayReply); exit.onExit(0) }
                         command.contains("question presence") -> { presences += command; write(presenceReply); exit.onExit(if (presenceReply.contains("\"ok\":true")) 0 else 1) }
                         command.contains("question answer") -> {
-                            answers += input.bufferedReader().readLine()
-                            write(answerReply); exit.onExit(if (answerReply.contains("\"ok\":true")) 0 else 1)
+                            val body = input.bufferedReader().readLine() ?: ""
+                            answerBody = body
+                            answers += body
+                            val handler = answerHandler
+                            if (handler != null) {
+                                val pane = Regex("""--pane-id '\\''([^']+)'""").find(command)?.groupValues?.get(1) ?: ""
+                                val (status, out) = handler(pane, body)
+                                if (status == null) {
+                                    channel.session.close(true)
+                                } else {
+                                    if (out.isNotEmpty()) write(out)
+                                    exit.onExit(status)
+                                }
+                            } else {
+                                write(answerReply); exit.onExit(if (answerReply.contains("\"ok\":true")) 0 else 1)
+                            }
                         }
                         command.contains("page-attach") || command.contains("sidebar panel attach") -> { pageAttaches += command; write(pageAttachReply); exit.onExit(if (pageAttachReply.contains("\"ok\":true")) 0 else 1) }
                         command.contains("page-serve") -> pageServe()
@@ -273,17 +296,39 @@ class FakeMac : AutoCloseable {
         private fun catalog() {
             subscribes.incrementAndGet()
             if (silentCatalog) { Thread.sleep(60_000); return }
-            catalogOut = { write(it) }
+            val mirror = dev.agdroid.core.MacFeed()
+            val mirrorLock = Any()
+            fun writeAndTrack(line: String) {
+                synchronized(mirrorLock) { runCatching { mirror.onLine(line) } }
+                write(line)
+            }
+            catalogOut = { writeAndTrack(it) }
             closeCatalog = { exit.onExit(0) }
             val reader = input.bufferedReader()
             while (true) {
                 val line = reader.readLine() ?: break
                 catalogReceived += line
                 when {
-                    line.startsWith("""{"hello"""") -> { write(if (checkedClose) fixture[0].replace("\"live\":true", "\"checkedClose\":true,\"live\":true") else fixture[0]); write(windowsReply ?: fixture[1]) }
-                    line.contains("\"catalog.window\"") && line.contains("\"hello\"") -> windowRefusal?.let {
-                        write("""{"frame":{"kind":"refused","reason":"$it"},"kind":"catalog.window","window":"7AD05211-9E89-434B-BA33-41F431BE096D"}""")
-                    } ?: fixture.drop(2).forEach { write(it) }
+                    line.startsWith("""{"hello"""") -> {
+                        writeAndTrack(if (checkedClose) fixture[0].replace("\"live\":true", "\"checkedClose\":true,\"live\":true") else fixture[0])
+                        writeAndTrack(windowsReply ?: fixture[1])
+                    }
+                    line.contains("\"catalog.window\"") && line.contains("\"hello\"") -> {
+                        val win = Regex(""""window"\s*:\s*"([^"]+)"""").find(line)?.groupValues?.get(1) ?: "7AD05211-9E89-434B-BA33-41F431BE096D"
+                        val custom = onWindowHello
+                        val tracked = synchronized(mirrorLock) { mirror.snapshot(win) }
+                        when {
+                            custom != null -> custom(win) { writeAndTrack(it) }
+                            windowRefusal != null -> writeAndTrack("""{"frame":{"kind":"refused","reason":"$windowRefusal"},"kind":"catalog.window","window":"$win"}""")
+                            tracked != null -> {
+                                // повторный hello (lookupFresh): отдаём целый снимок с уже применёнными дельтами
+                                val snapJson = dev.agdroid.core.catalogJson.encodeToString(dev.agdroid.core.CatalogSnapshot.serializer(), tracked)
+                                writeAndTrack("""{"frame":{"hello":{"epoch":"${tracked.epoch}","version":1},"kind":"hello"},"kind":"catalog.window","window":"$win"}""")
+                                writeAndTrack("""{"frame":{"kind":"snapshot","snapshot":$snapJson},"kind":"catalog.window","window":"$win"}""")
+                            }
+                            else -> fixture.drop(2).forEach { writeAndTrack(it) }
+                        }
+                    }
                 }
             }
             exit.onExit(0)

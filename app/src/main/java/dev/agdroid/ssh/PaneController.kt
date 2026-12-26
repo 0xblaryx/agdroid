@@ -3,8 +3,6 @@ package dev.agdroid.ssh
 import dev.agdroid.core.UiText
 import dev.agdroid.R
 import com.termux.terminal.RemotePty
-import com.trilead.ssh2.ChannelCondition
-import com.trilead.ssh2.Session
 import dev.agdroid.core.CatalogPane
 import dev.agdroid.core.LeadTracker
 import dev.agdroid.core.Remote
@@ -50,7 +48,7 @@ class PaneController(
 
     private val lock = Object()
     @Volatile private var conn: HostConnection? = null
-    @Volatile private var session: Session? = null
+    @Volatile private var session: HostConnection.Channel? = null
     @Volatile private var tracker: LeadTracker? = null
     @Volatile private var closing = false
     @Volatile private var cols = 80
@@ -136,7 +134,7 @@ class PaneController(
         cols = columns; this.rows = rows
         if (_state.value != Phase.Live) return
         val s = session ?: return
-        writer.execute { runCatching { s.resizePTY(columns, rows, 0, 0) } }
+        writer.execute { runCatching { s.resizePTY(columns, rows) } }
     }
 
     /** Отпустить сессию: мак вернёт себе размер; агенту на маке — Ctrl+L, чтобы перерисовался. */
@@ -183,7 +181,7 @@ class PaneController(
         if (_state.value !is Phase.Reconnecting) _state.value = Phase.Opening
         if (!grid(claim, reclaim)) return
         val s = try {
-            connection().open(ZmxLead.attachCommand(pane, nonce, claim, reclaim), HostConnection.Pty(cols, rows))
+            connection().openChannel(ZmxLead.attachCommand(pane, nonce, claim, reclaim), HostConnection.Pty(cols, rows))
         } catch (e: Exception) {
             // attach даже не открылся: повторяем с теми же параметрами
             return retry(UiText.from(e), claim, reclaim, failures)
@@ -209,7 +207,7 @@ class PaneController(
                 if (tail.length > 512) tail.delete(0, tail.length - 256)
             }
         } catch (_: Exception) {}
-        s.waitForCondition(ChannelCondition.EXIT_STATUS, 1000)
+        s.waitForExit(1000)
         val exit = s.exitStatus
         runCatching { s.close() }
         if (closing) { sink?.onExit(0); return }

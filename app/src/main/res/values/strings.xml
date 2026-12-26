@@ -115,9 +115,13 @@
     <string name="agterm_server">This is agterm-server: the phone supports only a Mac for now</string>
     <string name="agterm_cannot">The Mac cannot list sessions: update agterm</string>
     <string name="question_gone">The question is gone</string>
+    <string name="question_reconnecting">Reconnecting…</string>
+    <string name="question_window_closed">No longer waiting here: its window was closed on the Mac.</string>
     <string name="answer_sent">Answer sent to Claude</string>
     <string name="answer_ended">The question no longer waits: answered in the terminal, handed back to Claude or expired</string>
+    <string name="answer_ended_after_lost">No longer waiting here. Your earlier answer may have reached it; open the session to check.</string>
     <string name="answer_misfit">The Mac did not accept the answer: it does not fit the question</string>
+    <string name="answer_unanswered">The host did not answer. Check the connection and try again.</string>
     <string name="answer_unknown">Not sure the answer arrived: %1$s</string>
     <string name="mac_no_answer">the Mac did not answer</string>
     <string name="mac_bad_answer">the Mac\'s answer cannot be read</string>

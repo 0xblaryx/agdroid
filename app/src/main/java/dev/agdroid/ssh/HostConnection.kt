@@ -1,17 +1,20 @@
 package dev.agdroid.ssh
 
-import dev.agdroid.core.HasUiText
-import dev.agdroid.core.UiText
-import dev.agdroid.R
+import androidx.annotation.VisibleForTesting
 import com.trilead.ssh2.ChannelCondition
 import com.trilead.ssh2.Connection
 import com.trilead.ssh2.ServerHostKeyVerifier
 import com.trilead.ssh2.Session
 import com.trilead.ssh2.auth.SignatureProxy
+import dev.agdroid.R
+import dev.agdroid.core.HasUiText
 import dev.agdroid.core.Remote
+import dev.agdroid.core.UiText
 import java.io.IOException
-import java.util.Base64
+import java.io.InputStream
+import java.io.OutputStream
 import java.security.KeyPair
+import java.util.Base64
 
 /** Как проверять ключ мака при подключении. */
 sealed interface HostCheck {
@@ -29,7 +32,31 @@ class KeyRefused : IOException("phone key refused"), HasUiText { override val te
  * Одно ssh-соединение с маком; на каждую команду свой канал (docs/protocol/01 §1).
  * Ключ предлагается ровно один раз и только publickey: повторные отказы OpenSSH наказывает блокировкой.
  */
-class HostConnection private constructor(private val conn: Connection, val hostKey: String) : AutoCloseable {
+class HostConnection private constructor(
+    private val conn: Connection?,
+    val hostKey: String,
+    private val transport: Transport?,
+) : AutoCloseable {
+
+    /** Канал потоковой команды (`catalog subscribe`, `zmx attach`, `zmx present`). */
+    interface Channel : AutoCloseable {
+        val stdin: OutputStream
+        val stdout: InputStream
+        val stderr: InputStream
+        val exitStatus: Int? get() = null
+        fun waitForExit(timeoutMs: Long) {}
+        fun resizePTY(cols: Int, rows: Int) {}
+        override fun close()
+    }
+
+    /** Подменяемый транспорт для детерминированных инструментальных тестов без sshd. */
+    interface Transport : AutoCloseable {
+        fun run(command: String, stdin: String?, timeoutMs: Long): Result
+        fun openChannel(command: String, pty: Pty?): Channel
+    }
+
+    @VisibleForTesting
+    internal constructor(hostKey: String, transport: Transport) : this(null, hostKey, transport)
 
     companion object {
         private const val CONNECT_TIMEOUT_MS = 10_000
@@ -70,7 +97,7 @@ class HostConnection private constructor(private val conn: Connection, val hostK
                 throw e
             }
             if (!ok) { conn.close(); throw KeyRefused() }
-            return HostConnection(conn, presented)
+            return HostConnection(conn, presented, null)
         }
     }
 
@@ -83,11 +110,24 @@ class HostConnection private constructor(private val conn: Connection, val hostK
 
     class Result(val status: Int?, val stdout: String, val stderr: String)
 
+    /** Ошибка открытия канала до отправки команды на хост: хост точно её не получил. */
+    class NotSentException(cause: Throwable) : IOException(cause.message, cause)
+
     /** Разовая команда без pty. stdin, если задан, отправляется целиком и закрывается (EOF). */
     fun run(command: String, stdin: String? = null, timeoutMs: Long = 15_000): Result {
-        val s = conn.openSession()
+        transport?.let { return it.run(command, stdin, timeoutMs) }
+        val s = try {
+            conn!!.openSession()
+        } catch (e: Exception) {
+            throw NotSentException(e)
+        }
         try {
-            s.execCommand(wire(command))
+            try {
+                s.execCommand(wire(command))
+            } catch (e: Exception) {
+                // когда данные команды передаются через stdin, сбой execCommand до записи stdin означает «не отправлено»
+                if (stdin != null) throw NotSentException(e) else throw e
+            }
             if (stdin != null) s.stdin.use { it.write(stdin.toByteArray()) } else s.stdin.close()
             val out = s.stdout.readBytes().toString(Charsets.UTF_8)
             val err = s.stderr.readBytes().toString(Charsets.UTF_8)
@@ -98,10 +138,25 @@ class HostConnection private constructor(private val conn: Connection, val hostK
 
     /** Канал для потоков (каталог, события сессии) и для redeem с построчным ответом. */
     fun open(command: String, pty: Pty? = null): Session {
-        val s = conn.openSession()
+        val s = conn!!.openSession()
         if (pty != null) s.requestPTY("xterm-256color", pty.cols, pty.rows, 0, 0, null)
         s.execCommand(wire(command))
         return s
+    }
+
+    /** Абстрактный потоковый канал: поверх SSH `Session` в продакшне или тестового [Transport]. */
+    fun openChannel(command: String, pty: Pty? = null): Channel {
+        transport?.let { return it.openChannel(command, pty) }
+        val s = open(command, pty)
+        return object : Channel {
+            override val stdin: OutputStream get() = s.stdin
+            override val stdout: InputStream get() = s.stdout
+            override val stderr: InputStream get() = s.stderr
+            override val exitStatus: Int? get() = s.exitStatus
+            override fun waitForExit(timeoutMs: Long) { s.waitForCondition(ChannelCondition.EXIT_STATUS, timeoutMs) }
+            override fun resizePTY(cols: Int, rows: Int) { s.resizePTY(cols, rows, 0, 0) }
+            override fun close() = s.close()
+        }
     }
 
     data class Pty(val cols: Int, val rows: Int)
@@ -114,7 +169,7 @@ class HostConnection private constructor(private val conn: Connection, val hostK
 
     /** Канал `direct-tcpip` к [host]:[port] на стороне мака (проброс dev-сервера, 04 §6). */
     fun tunnel(host: String, port: Int): PhoneForward.Tunnel {
-        val f = conn.createLocalStreamForwarder(host, port)
+        val f = conn!!.createLocalStreamForwarder(host, port)
         return object : PhoneForward.Tunnel {
             override val input = f.inputStream
             override val output = f.outputStream
@@ -122,5 +177,7 @@ class HostConnection private constructor(private val conn: Connection, val hostK
         }
     }
 
-    override fun close() = conn.close()
+    override fun close() {
+        transport?.close() ?: conn?.close()
+    }
 }

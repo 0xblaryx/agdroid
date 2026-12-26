@@ -1,8 +1,5 @@
 package dev.agdroid.ui
 
-import androidx.compose.ui.platform.LocalContext
-import dev.agdroid.R
-import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -12,18 +9,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -33,12 +30,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.agdroid.R
 import dev.agdroid.core.AskDraft
 import dev.agdroid.core.CatalogQuestion
 import dev.agdroid.core.PresentationAsk
+import dev.agdroid.core.QuestionSource
+import dev.agdroid.core.askId
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonObject
 
@@ -70,8 +72,9 @@ fun countdown(expires: Double?, nowMs: Long): String? {
 }
 
 /**
- * Карточка удержанного вопроса Claude (docs/protocol/02 §3.3). Один шаг AskUserQuestion: варианты (один или несколько),
- * «Другое» со своим текстом, кнопки хоста. Следующий шаг приходит новым вопросом в каталоге — карточка его подхватит.
+ * Карточка удержанного вопроса Claude (docs/protocol/02 §3.3, iOS `QuestionSheet.swift:78-123`).
+ * Привязана к конкретному предложению `(pane, askId, owner, offer)`: хранит черновик при обрыве связи или
+ * недоступном окне, различает закрытое окно, отказ окна и ответ хоста, и никогда не переотправляет ответ сама.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,7 +86,10 @@ fun QuestionCard(
     onAnswer: (button: String, answer: JsonObject) -> Unit,
     onOpenSession: () -> Unit,
     onDismiss: () -> Unit,
+    source: QuestionSource = QuestionSource.Current(question),
+    endedNote: String? = null,
 ) {
+    val context = LocalContext.current
     val ask = PresentationAsk.of(question.ask)
     if (ask == null) {
         AlertDialog(onDismissRequest = onDismiss, title = { Text(stringResource(R.string.question_in, dev.agdroid.core.TextSymbols.plain(session))) },
@@ -92,11 +98,28 @@ fun QuestionCard(
             dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) } })
         return
     }
-    // черновик на каждый шаг свой
-    val draft = remember(ask.id) { AskDraft(ask) }
-    var tick by remember(ask.id) { mutableIntStateOf(0) } // перерисовка после правки черновика
+    // черновик привязан к конкретному предложению: переживает Reconnecting/Unavailable/ошибки, но не чужой offer
+    val draft = remember(question.pane, ask.id, ask.owner, ask.offer) { AskDraft(ask) }
+    var tick by remember(question.pane, ask.id, ask.owner, ask.offer) { mutableIntStateOf(0) }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(question.expires) { while (question.expires != null) { now = System.currentTimeMillis(); delay(1000) } }
+
+    val waiting: String? = when (source) {
+        QuestionSource.Reconnecting -> stringResource(R.string.question_reconnecting)
+        is QuestionSource.Unavailable -> source.reason.get(context)
+        QuestionSource.WindowClosed, is QuestionSource.Current -> null
+    }
+    val liveMatches = source is QuestionSource.Current && source.question != null &&
+        source.question.pane.equals(question.pane, ignoreCase = true) &&
+        source.question.askId() == ask.id &&
+        (PresentationAsk.of(source.question.ask)?.let { it.owner == ask.owner && it.offer == ask.offer } ?: true)
+    val ended: String? = when {
+        endedNote != null -> endedNote
+        source is QuestionSource.WindowClosed -> stringResource(R.string.question_window_closed)
+        !busy && source is QuestionSource.Current && !liveMatches -> stringResource(R.string.answer_ended)
+        else -> null
+    }
+    val interactive = !busy && waiting == null
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         modifier = Modifier.testTag("question")) {
@@ -109,33 +132,50 @@ fun QuestionCard(
                     val head = listOfNotNull(dev.agdroid.core.TextSymbols.plain(session), ask.message?.let { stepLabel(it, of) }, left)
                     Text(head.joinToString(" · "), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f))
-                    TextButton(onClick = onOpenSession) { Text(stringResource(R.string.open_session)) }
+                    TextButton(
+                        onClick = onOpenSession,
+                        enabled = waiting == null && source !is QuestionSource.WindowClosed,
+                        modifier = Modifier.testTag("question-open-session"),
+                    ) { Text(stringResource(R.string.open_session)) }
                 }
                 Text(ask.title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 8.dp))
                 question.context?.takeIf { it.isNotBlank() }?.let { QuestionExcerpt(it) }
-                val c = ask.choices
-                c?.choices?.forEach { o ->
-                    ChoiceRow(o.label, o.subtitle, c.multiple, o.id in draft.selected, "choice:${o.id}") { draft.toggle(o.id); tick++ }
-                }
-                if (c?.other != null) {
-                    ChoiceRow(buttonLabel(c.other), null, c.multiple, draft.otherOn, "choice:other") { draft.toggleOther(); tick++ }
-                    if (draft.otherOn) OutlinedTextField(draft.text, { draft.text = it; tick++ }, modifier = Modifier.fillMaxWidth().testTag("other-field"),
-                        placeholder = { Text(stringResource(R.string.own_option)) })
-                }
-                if (ask.input != null) OutlinedTextField(draft.text, { draft.text = it; tick++ }, modifier = Modifier.fillMaxWidth().testTag("input-field"),
-                    singleLine = ask.input.mode == "line", placeholder = { ask.input.placeholder?.let { Text(it) } })
-                val main = ask.buttons.firstOrNull { it.id != ask.cancelID }?.id
-                val why = main?.let(draft::problem)?.get(LocalContext.current)
-                val status = note ?: if (busy) stringResource(R.string.sending) else why
-                status?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.tertiary,
-                    modifier = Modifier.padding(top = 6.dp).testTag("question-note")) }
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
-                Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                    ask.buttons.forEach { b ->
-                        val enabled = !busy && draft.problem(b.id) == null
-                        val send = { draft.answer(b.id)?.let { onAnswer(b.id, it) }; Unit }
-                        if (b.id == ask.cancelID) OutlinedButton(onClick = send, enabled = enabled) { Text(buttonLabel(b.label)) }
-                        else Button(onClick = send, enabled = enabled) { Text(buttonLabel(b.label)) }
+                if (ended != null) {
+                    Text(ended, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 6.dp, bottom = 8.dp).testTag("question-ended"))
+                } else {
+                    waiting?.let {
+                        Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp, bottom = 4.dp).testTag("question-waiting"))
+                        if (source is QuestionSource.Reconnecting) LinearProgressIndicator(Modifier.fillMaxWidth().padding(bottom = 6.dp))
+                    }
+                    val c = ask.choices
+                    c?.choices?.forEach { o ->
+                        ChoiceRow(o.label, o.subtitle, c.multiple, o.id in draft.selected, interactive, "choice:${o.id}") { draft.toggle(o.id); tick++ }
+                    }
+                    if (c?.other != null) {
+                        ChoiceRow(buttonLabel(c.other), null, c.multiple, draft.otherOn, interactive, "choice:other") { draft.toggleOther(); tick++ }
+                        if (draft.otherOn) OutlinedTextField(draft.text, { draft.text = it; tick++ }, enabled = interactive,
+                            modifier = Modifier.fillMaxWidth().testTag("other-field"),
+                            placeholder = { Text(stringResource(R.string.own_option)) })
+                    }
+                    if (ask.input != null) OutlinedTextField(draft.text, { draft.text = it; tick++ }, enabled = interactive,
+                        modifier = Modifier.fillMaxWidth().testTag("input-field"),
+                        singleLine = ask.input.mode == "line", placeholder = { ask.input.placeholder?.let { Text(it) } })
+                    val main = ask.buttons.firstOrNull { it.id != ask.cancelID }?.id
+                    val why = main?.let(draft::problem)?.get(context)
+                    val status = note ?: if (busy) stringResource(R.string.sending) else why
+                    status?.let { Text(it, style = MaterialTheme.typography.bodyMedium,
+                        color = if (note != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.padding(top = 6.dp).testTag("question-note")) }
+                    if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
+                    Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                        ask.buttons.forEach { b ->
+                            val enabled = interactive && draft.problem(b.id) == null
+                            val send = { draft.answer(b.id)?.let { onAnswer(b.id, it) }; Unit }
+                            if (b.id == ask.cancelID) OutlinedButton(onClick = send, enabled = enabled, modifier = Modifier.testTag("ask-button:${b.id}")) { Text(buttonLabel(b.label)) }
+                            else Button(onClick = send, enabled = enabled, modifier = Modifier.testTag("ask-button:${b.id}")) { Text(buttonLabel(b.label)) }
+                        }
                     }
                 }
             }
@@ -144,9 +184,9 @@ fun QuestionCard(
 }
 
 @Composable
-private fun ChoiceRow(label: String, subtitle: String?, multiple: Boolean, on: Boolean, tag: String, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).testTag(tag), verticalAlignment = Alignment.CenterVertically) {
-        if (multiple) Checkbox(on, { onClick() }) else RadioButton(on, onClick)
+private fun ChoiceRow(label: String, subtitle: String?, multiple: Boolean, on: Boolean, enabled: Boolean, tag: String, onClick: () -> Unit) {
+    Row(Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = onClick).testTag(tag), verticalAlignment = Alignment.CenterVertically) {
+        if (multiple) Checkbox(on, { onClick() }, enabled = enabled) else RadioButton(on, onClick, enabled = enabled)
         Column {
             Text(label)
             subtitle?.takeIf { it.isNotBlank() }?.let { Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }

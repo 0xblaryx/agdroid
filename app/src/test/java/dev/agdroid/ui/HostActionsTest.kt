@@ -125,12 +125,12 @@ class HostActionsTest {
 
     @Test fun anAnswerGoesOnceToThePaneThatAsked() = onMac { mac, _ ->
         mac.add("Q", "asker", ""","question":{"pane":"P-Q","ask":{"id":"a1","title":"Deploy now?","buttons":[{"id":"y","label":"Ship it"},{"id":"n","label":"Wait"}]}}""")
-        mac.answerReply = "garbage" // ответ не разобрать: принят ли, неизвестно
+        mac.answerReply = "garbage" // явный код выхода 1 с нечитаемым ответом -> Failed, без автоповтора
         waitForTag("session:Q")
         rule.onAllNodesWithTag("session:Q")[0].performClick() // сессия с вопросом стоит ещё и в «Ждут вас»
         waitFor("Ship it")
         rule.onNodeWithText("Ship it").performClick()
-        waitFor(ctx.getString(R.string.answer_unknown, ctx.getString(R.string.mac_bad_answer)))
+        waitFor(ctx.getString(R.string.mac_bad_answer))
         assertEquals(1, mac.answers.size)
         assertTrue(mac.answers.single(), mac.answers.single().contains("\"a1\"") && mac.answers.single().contains("\"y\""))
         assertTrue(mac.commands.last { it.contains("question answer") }.contains("P-Q"))

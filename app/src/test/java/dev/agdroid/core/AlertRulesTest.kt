@@ -18,7 +18,45 @@ class AlertRulesTest {
     @Test fun questionAlertsAtOnceWithTitle() {
         // вопрос в каталоге уже значит «мак свободен»: agterm держит его только тогда
         val a = AlertRules().update(listOf(asked("q1")), away = false, nowMs = 0).single()
-        assertEquals(AlertRules.Alert("S", "api", "WIN", "q1", "Which database?"), a)
+        assertEquals(AlertRules.Alert("S", "api", "WIN", "q1", "Which database?", pane = "P"), a)
+    }
+
+    @Test fun activeTargetSuppressesOnlyMatchingHostWindowAndSession() {
+        val active = ActiveTarget("me@studio:22", "W1", "S1")
+        assertTrue(active.matches("me@studio:22", "W1", "S1"))
+        assertTrue(active.matches("me@studio:22", "w1", "s1"))
+        assertFalse(active.matches("me@air:22", "W1", "S1"))
+        assertFalse(active.matches("me@studio:22", "W2", "S1"))
+        assertFalse(active.matches("me@studio:22", "W1", "S2"))
+
+        val r = AlertRules()
+        val w1 = SessionRow.Item(CatalogSession("S1", "api", status = CatalogStatus("blocked"), panes = pane), "WS", "W1", 0)
+        val w2 = SessionRow.Item(CatalogSession("S1", "api", status = CatalogStatus("blocked"), panes = pane), "WS", "W2", 0)
+        // обе строки в одном update(): активное W1 подавлено, но W2 с тем же sessionId НЕ потеряно при дедупликации
+        val sameCall = r.update(listOf(w1, w2), true, 0) { w, s -> active.matches("me@studio:22", w, s) }
+        assertEquals(listOf("W2" to "S1"), sameCall.map { it.window to it.sessionId })
+        assertEquals(1, AlertRules().update(listOf(w1), true, 0) { w, s -> active.matches("me@air:22", w, s) }.size)
+    }
+
+    @Test fun notificationRouteFollowsPushAlertRules() {
+        val q1 = asked("q1", "S")
+        val q2 = asked("q2", "S")
+        val blk = blocked("S")
+        val ended = SessionRow.Item(CatalogSession("S", "api", lifecycle = "ended", panes = pane), "W", "WIN", 0)
+
+        // совпавший вопрос -> Question
+        assertEquals(NotificationRoute.Target.Question(q1), NotificationRoute("h", "S", "WIN", "P", "q1").target(q1))
+        // устаревший вопрос (Q1 -> Q2) -> остаёмся на списке, не открываем Q2
+        assertEquals(NotificationRoute.Target.List(missing = false), NotificationRoute("h", "S", "WIN", "P", "q1").target(q2))
+        // вопрос закончился (вопроса нет) -> остаёмся на списке
+        assertEquals(NotificationRoute.Target.List(missing = false), NotificationRoute("h", "S", "WIN", "P", "q1").target(blk))
+        // blocked-only уведомление без questionId может дойти до текущего вопроса
+        assertEquals(NotificationRoute.Target.Question(q2), NotificationRoute("h", "S", "WIN", "P", null).target(q2))
+        // blocked-only уведомление без вопроса открывает сессию на целевой панели
+        assertEquals(NotificationRoute.Target.Session(blk, "P2"), NotificationRoute("h", "S", "WIN", "P2", null).target(blk))
+        // завершённая или пропавшая сессия -> список
+        assertEquals(NotificationRoute.Target.List(missing = false), NotificationRoute("h", "S", "WIN", "P", null).target(ended))
+        assertEquals(NotificationRoute.Target.List(missing = true), NotificationRoute("h", "S", "WIN", "P", null).target(null))
     }
 
     @Test fun blockedWaitsUntilMacIsFree() {

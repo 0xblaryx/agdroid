@@ -54,7 +54,7 @@ class PresentStream(
     private val lock = Object()
     @Volatile private var closing = false
     @Volatile private var out: OutputStream? = null
-    @Volatile private var channel: Session? = null
+    @Volatile private var channel: HostConnection.Channel? = null
     @Volatile private var conn: HostConnection? = null
     @Volatile var gen: Int? = null
         private set
@@ -71,7 +71,7 @@ class PresentStream(
             var watchdog: Thread? = null
             try {
                 val c = synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }
-                val s = c.open(Remote.agtermctl(Presentation.cmd(session)))
+                val s = c.openChannel(Remote.agtermctl(Presentation.cmd(session)))
                 channel = s; out = s.stdin
                 synchronized(lock) { reported = null; gen = null }
                 write(Presentation.hello())
