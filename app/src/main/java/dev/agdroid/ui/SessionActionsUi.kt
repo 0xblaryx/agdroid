@@ -183,12 +183,12 @@ fun CloseDialog(group: Closing, host: String, onClose: () -> Unit, onDismiss: ()
 
 /** Пока мак выполняет действие: список не трогаем, повторно не шлём. */
 @Composable
-fun WorkingDialog(label: String) {
+fun WorkingDialog(label: String, tag: String = "working") {
     AlertDialog(
         onDismissRequest = {}, properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
         confirmButton = {},
         text = {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.testTag("working")) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.testTag(tag)) {
                 CircularProgressIndicator(Modifier.size(24.dp)); Text(label)
             }
         },

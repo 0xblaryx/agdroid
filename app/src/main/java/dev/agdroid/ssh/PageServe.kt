@@ -18,22 +18,26 @@ import kotlin.concurrent.thread
 fun HostConnection.pageAttach(session: String): PageAttach.Result = pageClaim(PageAttach.args(session))
 
 /** Захват страницы по разовой команде [args] (`page-attach` строки или `sidebar panel attach` окна). */
-fun HostConnection.pageClaim(args: String): PageAttach.Result = try {
-    val r = run(Remote.agtermctl(args))
+fun HostConnection.pageClaim(args: String, admitted: () -> Boolean = { true }): PageAttach.Result = try {
+    val r = run(Remote.agtermctl(args), admitted = admitted)
     PageAttach.parse(r.status, r.stdout)
 } catch (e: Exception) {
     PageAttach.Result.NoAnswer
 }
 
 /** Канал файлов страницы по токену: `exec agtermctl session overlay page-serve <token>`, без pty (04 §4.1). */
-fun HostConnection.pageServe(token: String, onClosed: () -> Unit = {}): PageServeClient =
-    PageServeClient(open(Remote.agtermctl("session overlay page-serve ${Remote.shQuote(token)}")), onClosed)
+fun HostConnection.pageServe(token: String, admitted: () -> Boolean = { true }, onClosed: () -> Unit = {}): PageServeClient =
+    PageServeClient(open(Remote.agtermctl("session overlay page-serve ${Remote.shQuote(token)}"), admitted = admitted), onClosed, admitted)
 
 /**
  * Клиент канала `page-serve`: [fetch] просит файл по абсолютному пути на маке и ждёт ответ целиком.
  * Не больше 8 запросов в полёте, как у мака: лишние ждут своей очереди, а не получают отказ.
  */
-class PageServeClient(private val session: Session, private val onClosed: () -> Unit) : AutoCloseable {
+class PageServeClient(
+    private val session: Session,
+    private val onClosed: () -> Unit,
+    private val admitted: () -> Boolean = { true },
+) : AutoCloseable {
     class Response(val mimeType: String, val body: ByteArray)
     class Failed(message: String) : IOException(message)
 
@@ -113,16 +117,18 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
         request(timeoutMs, bridges, cancel = false) { id -> PageServeFrame.bridge(id, request) }.reply ?: throw Failed("no reply")
 
     private fun request(timeoutMs: Long, slots: Semaphore = inFlight, cancel: Boolean = true, frame: (Int) -> String): Pending {
-        if (closed) throw Failed("channel closed")
+        if (closed || !admitted()) throw Failed("channel closed")
         if (!slots.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) throw Failed("timeout")
         try {
+            // Хост мог быть забыт, пока запрос ждал слот в семафоре: перепроверяем перед отправкой кадра.
+            if (closed || !admitted()) throw Failed("channel closed")
             val id = nextId.getAndIncrement()
             val p = Pending()
             pending[id] = p
             send(frame(id))
             if (!p.done.await(timeoutMs, TimeUnit.MILLISECONDS)) {
                 pending.remove(id)
-                if (cancel) runCatching { send(PageServeFrame.cancel(id)) }
+                if (cancel && admitted()) runCatching { send(PageServeFrame.cancel(id)) }
                 throw Failed("timeout")
             }
             p.error?.let { throw Failed(it) }
@@ -130,7 +136,10 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
         } finally { slots.release() }
     }
 
-    private fun send(line: String) = synchronized(out) { out.write((line + "\n").toByteArray()); out.flush() }
+    private fun send(line: String) = synchronized(out) {
+        if (closed || !admitted()) throw Failed("channel closed")
+        out.write((line + "\n").toByteArray()); out.flush()
+    }
 
     override fun close() { closed = true; runCatching { session.close() } }
 

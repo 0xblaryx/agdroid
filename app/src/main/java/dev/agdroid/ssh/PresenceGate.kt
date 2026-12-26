@@ -6,6 +6,7 @@ import dev.agdroid.core.UiText
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Запрос подтверждения личности для ключа телефона (iOS Keys/PresenceGate.swift). Один запрос на все подключения,
@@ -20,8 +21,28 @@ class PresenceGate(private val waitMs: Long = 180_000, private val now: () -> Lo
     @Volatile var asker: ((done: (Boolean) -> Unit) -> Boolean)? = null
 
     private class Attempt {
-        val latch = CountDownLatch(1)
+        private val lock = Any()
+        private var finished = false
         @Volatile var ok = false
+        private val waiters = ArrayList<() -> Unit>(2)
+
+        fun addWaiter(cb: () -> Unit): () -> Unit {
+            val runNow = synchronized(lock) {
+                if (finished) true else { waiters += cb; false }
+            }
+            if (runNow) cb()
+            return { synchronized(lock) { waiters.remove(cb) } }
+        }
+
+        fun complete(result: Boolean) {
+            val toRun = synchronized(lock) {
+                if (finished) return
+                finished = true
+                ok = result
+                waiters.toList().also { waiters.clear() }
+            }
+            toRun.forEach { it() }
+        }
     }
 
     private var pending: Attempt? = null
@@ -52,15 +73,38 @@ class PresenceGate(private val waitMs: Long = 180_000, private val now: () -> Lo
             if (!ok) declined = true
         }
         if (ok) grantedAt = now()
-        a.ok = ok
-        a.latch.countDown()
+        a.complete(ok)
     }
 
-    /** Ждёт ответа; false — отказались, спросить негде или ответа нет за [waitMs]. */
-    fun await(): Boolean {
+    /**
+     * Ждёт ответа; false — отказались, спросить негде, ответа нет за [waitMs] или отозвана ручка [abort].
+     * Отзыв [abort] будит только текущего ожидающего, не отменяя общий запрос для остальных слитых ожидающих.
+     */
+    fun await(abort: AbortHandle? = null): Boolean {
+        if (abort?.isAborted == true) return false
         val a = attempt() ?: return false
-        if (!a.latch.await(waitMs, TimeUnit.MILLISECONDS)) finish(a, false)
-        return a.ok
+        val waiterLatch = CountDownLatch(1)
+        val woke = AtomicBoolean(false)
+        val wake: () -> Unit = { if (woke.compareAndSet(false, true)) waiterLatch.countDown() }
+        val unregAttempt = a.addWaiter(wake)
+        val unregAbort = abort?.onAbort(wake)
+        try {
+            val signaled = try {
+                waiterLatch.await(waitMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+            if (abort?.isAborted == true) return false
+            if (!signaled) {
+                finish(a, false)
+                return false
+            }
+            return a.ok
+        } finally {
+            unregAbort?.invoke()
+            unregAttempt()
+        }
     }
 
     /** Не спрашивать, пока пользователь не вернётся в приложение: ответ уже был, а ключ не подписал. */

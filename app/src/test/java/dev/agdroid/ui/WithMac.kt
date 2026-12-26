@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.ui.test.junit4.ComposeTestRule
 import dev.agdroid.core.SessionRow
 import dev.agdroid.hosts.Host
+import dev.agdroid.hosts.HostEpochs
 import dev.agdroid.hosts.HostStore
 import dev.agdroid.ssh.CatalogHub
 import dev.agdroid.ssh.DeviceKey
@@ -29,11 +30,12 @@ fun withMac(rule: ComposeTestRule, ctx: Context, block: (FakeMac, Host) -> Unit,
         loggedInTo(mac) {
             val host = Host("Mac Studio", "127.0.0.1", mac.port, "me", mac.hostKeyLine, "mac", presence = true)
             HostStore(ctx).save(host)
-            val stream = CatalogHub.shared.acquire(host.streamKey) { HostLogin.open(host) }
+            val hubKey = CatalogHub.keyFor(host.streamKey, HostEpochs.current(ctx, host))
+            val stream = CatalogHub.shared.acquire(hubKey) { HostLogin.open(host) }
             try {
                 rule.waitUntil(10_000) { stream.state.value.fresh && stream.state.value.rows.any { it is SessionRow.Item } }
                 block(mac, host)
-            } finally { CatalogHub.shared.release(host.streamKey, stream) }
+            } finally { CatalogHub.shared.release(hubKey, stream) }
         }
     }
 }

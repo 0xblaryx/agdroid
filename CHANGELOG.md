@@ -6,6 +6,11 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Fixed
+
+- Folding a workspace now follows its identity per window rather than its name: workspaces with the same name fold independently and stay folded after a rename (as on the iPhone).
+- Forgetting a host now clears its saved folds, last-seen time, panel state, and active notifications even when background watching is turned off.
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

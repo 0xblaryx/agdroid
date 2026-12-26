@@ -49,6 +49,7 @@ class FakeMac : AutoCloseable {
     val hostKey: KeyPair = ecKeyPair()
     val allowed = CopyOnWriteArrayList<String>()
     val authAttempts = AtomicInteger()
+    private val userAuthRequests = AtomicInteger()
     val commands = CopyOnWriteArrayList<String>()
     val catalogReceived = LinkedBlockingQueue<String>()
     val subscribes = AtomicInteger()
@@ -105,11 +106,29 @@ class FakeMac : AutoCloseable {
     @Volatile var presentDrop: (() -> Unit)? = null
     @Volatile var presentHello = """{"gen":7,"hello":{"kinds":["lead.report","offer.id","ended","asks.only","page.request","page.rejected","page.close","page.closed","page.command","page.state","page.content","page.pdf","page.document"],"mode":"mirror","version":1},"kind":"hello","rev":0}"""
     val presents = AtomicInteger()
-    /** Что мак отвечает вместо `catalog.windows` и каталога окна: пустой список, отказ окна. */
+    /** Что мак отвечает вместо `catalog.windows` и каталога окна: пустой список, отказ окна или свой снимок. */
     @Volatile var windowsReply: String? = null
     @Volatile var windowRefusal: String? = null
+    @Volatile var windowReply: (() -> List<String>)? = null
+    @Volatile var windowReplyFor: ((String) -> List<String>)? = null
     /** Не отвечать вообще (для сторожа тишины). */
     @Volatile var silentCatalog = false
+    /** Удерживать SSH USERAUTH после KEX (проверка отмены до принятия соединения через AsyncAuthException). */
+    @Volatile var userAuthEntered: java.util.concurrent.CountDownLatch? = null
+    @Volatile var releaseUserAuth: java.util.concurrent.CountDownLatch? = null
+    @Volatile var holdUserAuthWhen: ((Int) -> Boolean)? = null
+    /** Удерживать SSH CHANNEL_OPEN для канала `session` (проверка неблокирующего Forget/re-pair при зависшем OPEN). */
+    @Volatile var channelOpenEntered: java.util.concurrent.CountDownLatch? = null
+    @Volatile var releaseChannelOpen: java.util.concurrent.CountDownLatch? = null
+    /** Удерживать только те открытия канала (1-based), для которых предикат вернул true; null — все. */
+    @Volatile var holdChannelOpenWhen: ((Int) -> Boolean)? = null
+    val channelOpens = AtomicInteger()
+    @Volatile var sessionClosed: java.util.concurrent.CountDownLatch? = null
+    /** Конкретная серверная сессия, пойманная на удержании (USERAUTH или CHANNEL_OPEN), и сигнал именно её закрытия. */
+    val heldSession = java.util.concurrent.atomic.AtomicReference<org.apache.sshd.common.session.Session?>(null)
+    @Volatile var heldSessionClosed: java.util.concurrent.CountDownLatch? = null
+    /** Закрыть канал каталога сразу после отправки снимка первого окна (проверка записи hello второго окна). */
+    @Volatile var closeAfterFirstWindowSnapshot = false
 
     private val fixture = File("../docs/protocol/fixtures/catalog-mac-live.ndjson").readLines()
 
@@ -123,11 +142,74 @@ class FakeMac : AutoCloseable {
             authAttempts.incrementAndGet()
             PublicKeyEntry.toString(key) in allowed
         }
+        serviceFactories = (serviceFactories ?: org.apache.sshd.server.SshServer.DEFAULT_SERVICE_FACTORIES).map { sf ->
+            if (sf.name != org.apache.sshd.server.session.ServerUserAuthServiceFactory.INSTANCE.name) sf
+            else object : org.apache.sshd.common.ServiceFactory by sf {
+                override fun create(session: org.apache.sshd.common.session.Session): org.apache.sshd.common.Service =
+                    object : org.apache.sshd.server.session.ServerUserAuthService(session) {
+                        override fun process(cmd: Int, buffer: org.apache.sshd.common.util.buffer.Buffer) {
+                            if (cmd == org.apache.sshd.common.SshConstants.SSH_MSG_USERAUTH_REQUEST.toInt()) {
+                                val n = userAuthRequests.incrementAndGet()
+                                val gate = releaseUserAuth
+                                if (gate != null && holdUserAuthWhen?.invoke(n) != false) {
+                                    // Освобождаем NIO2 read-loop на время удержания USERAUTH, чтобы TCP FIN клиента
+                                    // сразу закрывал серверную сессию до снятия задвижки.
+                                    val bytes = ByteArray(buffer.available())
+                                    buffer.getRawBytes(bytes)
+                                    val copy = org.apache.sshd.common.util.buffer.ByteArrayBuffer(bytes)
+                                    heldSession.set(session)
+                                    userAuthEntered?.countDown()
+                                    thread(name = "fake-mac-hold-auth", isDaemon = true) {
+                                        gate.await(15, TimeUnit.SECONDS)
+                                        if (session.isOpen) runCatching { super.process(cmd, copy) }
+                                    }
+                                    return
+                                }
+                            }
+                            super.process(cmd, buffer)
+                        }
+                    }
+            }
+        }
         setCommandFactory { _, command -> commands += command; FakeCommand(command) }
         // как sshd мака с permitopen: direct-tcpip только к loopback
         forwardingFilter = object : org.apache.sshd.server.forward.ForwardingFilter by org.apache.sshd.server.forward.RejectAllForwardingFilter.INSTANCE {
             override fun canConnect(type: org.apache.sshd.server.forward.TcpForwardingFilter.Type, address: org.apache.sshd.common.util.net.SshdSocketAddress, session: org.apache.sshd.common.session.Session) =
                 address.hostName in setOf("localhost", "127.0.0.1", "::1")
+        }
+        addSessionListener(object : org.apache.sshd.common.session.SessionListener {
+            override fun sessionClosed(session: org.apache.sshd.common.session.Session) {
+                sessionClosed?.countDown()
+                if (session === heldSession.get()) heldSessionClosed?.countDown()
+            }
+        })
+        channelFactories = channelFactories.map { factory ->
+            if (factory.name != "session") factory
+            else object : org.apache.sshd.common.channel.ChannelFactory by factory {
+                override fun createChannel(session: org.apache.sshd.common.session.Session): org.apache.sshd.common.channel.Channel {
+                    val n = channelOpens.incrementAndGet()
+                    val gate = releaseChannelOpen
+                    if (gate == null || holdChannelOpenWhen?.invoke(n) == false) return factory.createChannel(session)
+                    return object : org.apache.sshd.server.channel.ChannelSession() {
+                        override fun doInit(buffer: org.apache.sshd.common.util.buffer.Buffer): org.apache.sshd.client.future.OpenFuture {
+                            val future = org.apache.sshd.client.future.DefaultOpenFuture(this, futureLock)
+                            heldSession.set(session)
+                            channelOpenEntered?.countDown()
+                            thread(name = "fake-mac-hold-open", isDaemon = true) {
+                                gate.await(15, TimeUnit.SECONDS)
+                                if (!isClosing && !isClosed && session.isOpen) {
+                                    super.doInit(buffer).addListener { f ->
+                                        if (f.isOpened) future.setOpened() else future.setException(f.exception ?: java.io.IOException("closed"))
+                                    }
+                                } else {
+                                    future.setException(java.io.IOException("session closed"))
+                                }
+                            }
+                            return future
+                        }
+                    }
+                }
+            }
         }
         start()
     }
@@ -283,7 +365,17 @@ class FakeMac : AutoCloseable {
                     line.startsWith("""{"hello"""") -> { write(if (checkedClose) fixture[0].replace("\"live\":true", "\"checkedClose\":true,\"live\":true") else fixture[0]); write(windowsReply ?: fixture[1]) }
                     line.contains("\"catalog.window\"") && line.contains("\"hello\"") -> windowRefusal?.let {
                         write("""{"frame":{"kind":"refused","reason":"$it"},"kind":"catalog.window","window":"7AD05211-9E89-434B-BA33-41F431BE096D"}""")
-                    } ?: fixture.drop(2).forEach { write(it) }
+                    } ?: run {
+                        val winId = Regex("\"window\":\"([^\"]+)\"").find(line)?.groupValues?.get(1)
+                        val reply = windowReplyFor?.invoke(winId ?: "") ?: windowReply?.invoke() ?: fixture.drop(2)
+                        reply.forEach { write(it) }
+                        if (closeAfterFirstWindowSnapshot) {
+                            closeAfterFirstWindowSnapshot = false
+                            runCatching { output.close() }
+                            exit.onExit(0)
+                            return
+                        }
+                    }
                 }
             }
             exit.onExit(0)

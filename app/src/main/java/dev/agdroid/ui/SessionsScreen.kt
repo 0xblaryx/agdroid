@@ -79,6 +79,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -101,6 +102,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.agdroid.core.CatalogSession
+import dev.agdroid.core.FoldKeys
 import dev.agdroid.core.SessionRow
 import dev.agdroid.ssh.CatalogStream
 import kotlinx.serialization.json.JsonPrimitive
@@ -165,10 +167,13 @@ fun SessionRow.Item.busyOrChanged(cutoff: Double): Boolean =
  * а «Ждут вас» сужается, только если включено [flaggedNeedsYou] (iOS `SessionList.narrowed`, `FlaggedNeedsYou`).
  */
 /** Ключ в наборе свёрток: раздел «Усыплённые» раскрыт. */
-const val SNOOZED_OPEN = "\u0000snoozed-open"
+const val SNOOZED_OPEN = FoldKeys.SNOOZED_OPEN
 
 /** Ключ свёрнутого окна мака в наборе свёрток. */
-fun windowFold(id: String) = "\u0000window:$id"
+fun windowFold(id: String) = FoldKeys.window(id)
+
+/** Ключ свёрнутой папки окна в наборе свёрток. */
+fun workspaceFold(window: String?, workspaceId: String) = FoldKeys.workspace(window, workspaceId)
 
 /** Сколько ждущих сессий без флага уйдёт из «Ждут вас» под фильтром по флагу. */
 fun hiddenFromNeedsYou(rows: List<SessionRow>): Int {
@@ -192,7 +197,7 @@ fun visibleRows(rows: List<SessionRow>, query: String, folded: Set<String>, cuto
         is SessionRow.Header -> { section = r.kind; when {
             // свёрнутое окно — один заголовок, его папки и сессии скрыты; поиск и фильтр окна не сворачивают, как в iOS
             r.kind == SessionRow.Kind.WINDOW -> {
-                windowFolded = !searching && r.key != null && windowFold(r.key) in folded
+                windowFolded = !searching && FoldKeys.isFolded(r, folded)
                 if (windowFolded) { out += r; window = null } else window = r
                 header = null; hidden = false
             }
@@ -200,7 +205,7 @@ fun visibleRows(rows: List<SessionRow>, query: String, folded: Set<String>, cuto
             // «Усыплённые» свёрнуты, пока их не раскрыли (iOS `snoozedFolded`); фильтр показывает их раскрытыми
             r.kind == SessionRow.Kind.SNOOZED -> { window = null; windowFolded = false
                 if (!searching && SNOOZED_OPEN !in folded) { out += r; header = null; hidden = true } else { header = r; hidden = false } }
-            !searching && r.kind == SessionRow.Kind.WORKSPACE && r.title in folded -> {
+            !searching && r.kind == SessionRow.Kind.WORKSPACE && FoldKeys.isFolded(r, folded) -> {
                 window?.let { out += it }; window = null
                 out += r; header = null; hidden = true
             }
@@ -240,6 +245,10 @@ fun SessionsScreen(
     onOpenOtherSize: (SessionRow.Item) -> Unit = {},
     /** Свёрнутые окна и папки хоста: живут между запусками, как в iOS (`HostSessions.foldedWindows`). */
     initialFolded: Set<String> = emptySet(),
+    /** Поток свёрток из [dev.agdroid.hosts.Folds.flow], когда снимки обрабатываются напрямую в [CatalogStream]. */
+    foldedFlow: kotlinx.coroutines.flow.StateFlow<Set<String>>? = null,
+    /** Атомарное переключение заголовка против текущего состояния хранилища (не перезаписывает фон снимка). */
+    onToggleFold: ((SessionRow.Header) -> Unit)? = null,
     onFolded: (Set<String>) -> Unit = {},
     /** Страница панели окна мака (iOS #1372); null — дока панелей нет. */
     panelLink: ((dev.agdroid.core.Panels.Tab) -> dev.agdroid.ssh.PageLink)? = null,
@@ -253,7 +262,33 @@ fun SessionsScreen(
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var searching by rememberSaveable { mutableStateOf(false) }
-    var folded by rememberSaveable { mutableStateOf(initialFolded) }
+    var localFolded by rememberSaveable { mutableStateOf(initialFolded) }
+    var snoozedOpen by rememberSaveable { mutableStateOf(SNOOZED_OPEN in initialFolded) }
+    val flowFolded = foldedFlow?.collectAsState()?.value
+    val folded = if (flowFolded != null) (if (snoozedOpen) flowFolded + SNOOZED_OPEN else flowFolded) else localFolded
+    val processedGens = remember { HashMap<String, Long>() }
+    // Когда свёрток нет в внешнем потоке (автономный экран/тесты), переносим старые ключи и чистим по новым
+    // целым снимкам окон; при внешнем [foldedFlow] ту же работу сразу делает `CatalogStream.onWholeSnapshot`.
+    LaunchedEffect(foldedFlow == null, state.status, state.fresh, state.loading, state.refused.size, state.foldWindows) {
+        if (foldedFlow != null || state.status != CatalogStream.Status.Live || !state.fresh) return@LaunchedEffect
+        val freshWhole = state.foldWindows.filter { (winId, st) ->
+            st.generation > (processedGens[winId.uppercase()] ?: 0L)
+        }
+        val complete = !state.loading && state.refused.isEmpty() && state.foldWindows.isNotEmpty()
+        val hasLegacy = localFolded.any(FoldKeys::isLegacyWorkspaceKey)
+        if (freshWhole.isEmpty() && !(complete && hasLegacy)) return@LaunchedEffect
+        val reconciled = FoldKeys.reconcile(
+            folded = localFolded,
+            foldWindows = freshWhole,
+            prune = freshWhole.isNotEmpty(),
+            retireLegacy = complete,
+        )
+        for ((winId, st) in freshWhole) processedGens[winId.uppercase()] = st.generation
+        if (reconciled != localFolded) {
+            localFolded = reconciled
+            onFolded(reconciled - SNOOZED_OPEN)
+        }
+    }
     var menu by remember { mutableStateOf(false) }
     var filterMenu by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -403,16 +438,23 @@ fun SessionsScreen(
                 itemsIndexed(rows, key = { i, r -> rowKey(rows, i, r) }) { i, row ->
                     when (row) {
                         is SessionRow.Header -> {
-                            val key = when {
-                                row.kind == SessionRow.Kind.SNOOZED -> SNOOZED_OPEN
-                                row.kind == SessionRow.Kind.WINDOW && row.key != null -> windowFold(row.key)
-                                else -> row.title
-                            }
-                            val isFolded = if (row.kind == SessionRow.Kind.SNOOZED) key !in folded else key in folded
+                            val isFolded = FoldKeys.isFolded(row, folded)
                             val narrowing = query.isNotBlank() || cutoff != null || flaggedOnly
                             SectionHeader(row, isFolded, foldable = !(narrowing && row.kind != SessionRow.Kind.WORKSPACE), fresh = state.fresh) {
-                                folded = if (key in folded) folded - key else folded + key
-                                onFolded(folded - SNOOZED_OPEN)
+                                if (row.kind == SessionRow.Kind.SNOOZED && (flowFolded != null || onToggleFold != null)) {
+                                    snoozedOpen = !snoozedOpen
+                                } else if (onToggleFold != null) {
+                                    onToggleFold(row)
+                                } else if (flowFolded != null) {
+                                    val next = FoldKeys.toggle(row, flowFolded) - SNOOZED_OPEN
+                                    if (next != flowFolded) onFolded(next)
+                                } else {
+                                    val next = FoldKeys.toggle(row, localFolded)
+                                    if (next != localFolded) {
+                                        localFolded = next
+                                        onFolded(next - SNOOZED_OPEN)
+                                    }
+                                }
                             }
                         }
                         is SessionRow.Item -> {
@@ -499,7 +541,8 @@ private fun SectionHeader(h: SessionRow.Header, folded: Boolean, foldable: Boole
                 Modifier.size(20.dp).rotate(if (folded) -90f else 0f), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         SessionRow.Kind.WORKSPACE -> Row(
-            Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(start = 28.dp, end = 24.dp, top = 12.dp, bottom = 6.dp).testTag("workspace:${h.title}"),
+            Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(start = 28.dp, end = 24.dp, top = 12.dp, bottom = 6.dp)
+                .testTag("workspace:${h.key?.let { k -> h.window?.let { w -> "$w:$k" } ?: k } ?: h.title}"),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val tint = tintColor(h.tint)
@@ -720,7 +763,7 @@ private fun SessionItemRow(row: SessionRow.Item, needs: Boolean, group: Pair<Int
 private fun rowKey(rows: List<SessionRow>, index: Int, row: SessionRow): String {
     val section = rows.subList(0, index + 1).indexOfLast { it is SessionRow.Header }
     return when (row) {
-        is SessionRow.Header -> "h:${row.kind}:${row.title}:$index"
+        is SessionRow.Header -> "h:${row.kind}:${row.window ?: ""}:${row.key ?: row.title}:$index"
         is SessionRow.Item -> "s:$section:${row.window}:${row.session.id}"
     }
 }

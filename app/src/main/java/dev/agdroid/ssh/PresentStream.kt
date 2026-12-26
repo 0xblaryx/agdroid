@@ -26,6 +26,8 @@ class PresentStream(
     private val pane: String,
     private val silenceMs: Long = 30_000,
     private val backoffMs: (Int) -> Long = { n -> (1000L shl (n - 1).coerceIn(0, 5)).coerceAtMost(30_000) },
+    /** Актуален ли хост (не забыт и не пересопряжён): проверяется перед открытием каналов и отправкой кадров. */
+    private val admitted: () -> Boolean = { true },
 ) : AutoCloseable {
     enum class Link { CONNECTING, LIVE, NEEDS_UPDATE, ENDED }
 
@@ -49,7 +51,7 @@ class PresentStream(
     /** Причины `status.clear`, уже отправленные за это открытие; новый статус снова разрешает все, кроме select. */
     private val cleared = mutableSetOf<String>()
     /** Страницы панели: слоты, состояние для мака, команды мака. */
-    val pages = PanePages(connect, ::send)
+    val pages = PanePages(connect, ::send, admitted = { !closing && admitted() })
 
     private val lock = Object()
     @Volatile private var closing = false
@@ -66,12 +68,15 @@ class PresentStream(
 
     private fun run(failures: Int) {
         var fails = failures
-        while (!closing) {
+        while (!closing && admitted()) {
             val gate = Presentation.Gate()
             var watchdog: Thread? = null
             try {
-                val c = synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }
-                val s = c.open(Remote.agtermctl(Presentation.cmd(session)))
+                val c = synchronized(lock) {
+                    if (closing || !admitted()) throw java.io.InterruptedIOException("host retired")
+                    conn?.takeIf { it.isAlive { !closing && admitted() } } ?: connect().also { conn = it }
+                }
+                val s = c.open(Remote.agtermctl(Presentation.cmd(session)), admitted = { !closing && admitted() })
                 channel = s; out = s.stdin
                 synchronized(lock) { reported = null; gen = null }
                 write(Presentation.hello())
@@ -103,12 +108,12 @@ class PresentStream(
             dropAsk(refuse = false)
             _hud.value = null
             _status.value = null
-            if (closing || _link.value == Link.NEEDS_UPDATE || _link.value == Link.ENDED) return
+            if (closing || !admitted() || _link.value == Link.NEEDS_UPDATE || _link.value == Link.ENDED) return
             if (_link.value == Link.LIVE) fails = 0
             _link.value = Link.CONNECTING
             fails++
             try { Thread.sleep(backoffMs(fails)) } catch (_: InterruptedException) { return }
-            synchronized(lock) { conn?.takeIf { !it.isAlive() }?.let { runCatching { it.close() }; conn = null } }
+            synchronized(lock) { conn?.takeIf { !it.isAlive { !closing && admitted() } }?.let { runCatching { it.close() }; conn = null } }
         }
     }
 
@@ -230,8 +235,14 @@ class PresentStream(
     private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "present-write").apply { isDaemon = true } }
 
     private fun write(line: String) {
+        if (closing || !admitted()) return
         val o = out ?: return
-        runCatching { writer.execute { runCatching { synchronized(o) { o.write((line + "\n").toByteArray()); o.flush() } } } }
+        runCatching {
+            writer.execute {
+                if (closing || !admitted()) return@execute
+                runCatching { synchronized(o) { if (!closing && admitted()) { o.write((line + "\n").toByteArray()); o.flush() } } }
+            }
+        }
     }
 
     override fun close() {
@@ -242,6 +253,14 @@ class PresentStream(
             leading = false
             val g = gen
             val o = out
+            if (!admitted()) {
+                _ask.value = null
+                // Хост забыт: рвём транспорт раньше закрытия каналов.
+                runCatching { conn?.close() }
+                pages.close()
+                runCatching { channel?.close() }
+                return@thread
+            }
             if (g != null && o != null) runCatching {
                 synchronized(o) {
                     o.write((Presentation.leadReport(g, emptyList()) + "\n").toByteArray())
@@ -250,7 +269,7 @@ class PresentStream(
                 }
             }
             _ask.value = null
-            pages.takeDown()
+            pages.close()
             runCatching { channel?.close() }
             runCatching { conn?.close() }
         }
@@ -266,7 +285,11 @@ class PresentStream(
  * сразу `page.state` и канал `page-serve` по токену; закрытие — `page.closed`; команды мака применяет экран и
  * подтверждает [applied]. Уход с панели снимает страницы молча.
  */
-class PanePages(private val connect: () -> HostConnection, private val send: (String) -> Unit) {
+class PanePages(
+    private val connect: () -> HostConnection,
+    private val send: (String) -> Unit,
+    private val admitted: () -> Boolean = { true },
+) {
     data class Shown(
         val page: PresentationPage, val offer: Int?, val slot: String, val client: PageServeClient?,
         val state: Presentation.PageState,
@@ -281,8 +304,40 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
     val shown: StateFlow<List<Shown>> = _shown
     private val _commands = MutableSharedFlow<Presentation.PageCommand>(extraBufferCapacity = 16)
     val commands: SharedFlow<Presentation.PageCommand> = _commands
-    private val lock = Object()
+    // Три независимых уровня блокировки: stateLock (только список страниц на Main), connLock (только ссылка conn),
+    // dialLock (сериализует фоновый вход/проверку isAlive вне Main, чтобы параллельные запросы не рвали друг друга).
+    private val stateLock = Any()
+    private val connLock = Any()
+    private val dialLock = Any()
+    internal val dialWaiters = java.util.concurrent.atomic.AtomicInteger(0)
     private var conn: HostConnection? = null
+
+    private fun obtainConn(allowed: () -> Boolean = admitted): HostConnection {
+        dialWaiters.incrementAndGet()
+        return synchronized(dialLock) {
+            dialWaiters.decrementAndGet()
+            if (!allowed()) throw java.io.InterruptedIOException("host retired")
+            val existing = synchronized(connLock) { conn }
+            if (existing != null && existing.isAlive(allowed)) return@synchronized existing
+            if (!allowed()) throw java.io.InterruptedIOException("host retired")
+            val fresh = connect()
+            val adopted = synchronized(connLock) {
+                if (!allowed()) false
+                else {
+                    conn = fresh
+                    true
+                }
+            }
+            if (!adopted) {
+                thread(name = "pane-pages-close", isDaemon = true) { runCatching { fresh.close() } }
+                throw java.io.InterruptedIOException("host retired")
+            }
+            if (existing != null && existing !== fresh) {
+                thread(name = "pane-pages-close", isDaemon = true) { runCatching { existing.close() } }
+            }
+            fresh
+        }
+    }
 
     fun request(f: Frame.PageRequest, leading: Boolean, pane: String) {
         fun reject(reason: String) = send(Presentation.pageRejected(gen, f.pageId, f.offer, reason))
@@ -299,21 +354,31 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
             _shown.value.any { it.slot == slot } -> return reject("a page is already open there")
         }
         page!!
+        if (!admitted()) return
         val forward = (page.source as? PageSource.Forwarded)?.let { src ->
-            PhoneForward.start(src.url) { host, port ->
-                synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }.tunnel(host, port)
+            PhoneForward.startGated(src.url, admitted = admitted) { host, port, allowed ->
+                val c = obtainConn(allowed)
+                if (!allowed()) throw java.io.InterruptedIOException("page closed or host retired")
+                c.tunnel(host, port, admitted = allowed)
             } ?: return reject(if (dev.agdroid.core.ForwardedPage.of(src.url) == null) "invalid url" else "no free local port for the page's forward")
         }
         val first = Presentation.PageState(page.page, f.offer)
-        _shown.value = _shown.value + Shown(page, f.offer, slot, null, first, forward)
+        synchronized(stateLock) { _shown.value = _shown.value + Shown(page, f.offer, slot, null, first, forward) }
         send(Presentation.pageState(gen, first)) // первый page.state — сразу, ещё до загрузки (04 §3.3.3)
         if (page.source.usesChannel) thread(name = "page-serve", isDaemon = true) {
+            val pageAllowed: () -> Boolean = { admitted() && _shown.value.any { it.page.page == page.page } }
             val client = try {
-                val c = synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }
-                c.pageServe(page.token) { lost(page.page) }
+                if (!pageAllowed()) null
+                else obtainConn(pageAllowed).pageServe(page.token, admitted = pageAllowed) { lost(page.page) }
             } catch (_: Exception) { null }
             if (client == null) return@thread lost(page.page)
-            update(page.page) { it.copy(client = client) }
+            if (!admitted()) { runCatching { client.close() }; return@thread }
+            val stillShown = synchronized(stateLock) {
+                val present = _shown.value.any { it.page.page == page.page }
+                if (present) _shown.value = _shown.value.map { if (it.page.page == page.page) it.copy(client = client) else it }
+                present
+            }
+            if (!stillShown) runCatching { client.close() }
         }
     }
 
@@ -323,30 +388,38 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
      * `page.state`, ни `page.closed`. Новая ссылка сменяет прошлую. false — адрес не на loopback или порт не открылся.
      */
     fun openLink(url: String): Boolean {
-        val forward = PhoneForward.start(url) { host, port ->
-            synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }.tunnel(host, port)
+        if (!admitted()) return false
+        val forward = PhoneForward.startGated(url, admitted = admitted) { host, port, allowed ->
+            val c = obtainConn(allowed)
+            if (!allowed()) throw java.io.InterruptedIOException("page closed or host retired")
+            c.tunnel(host, port, admitted = allowed)
         } ?: return false
         val id = java.util.UUID.randomUUID().toString()
         val page = PresentationPage(id, "", url, PageSource.Forwarded(url), javascript = true, navigation = true, browse = true, persistent = true)
-        val old = synchronized(lock) {
+        val old = synchronized(stateLock) {
             val last = _shown.value.filter { it.slot == LINK }
             _shown.value = _shown.value - last.toSet() + Shown(page, null, LINK, null, Presentation.PageState(id, null), forward)
             last
         }
-        old.forEach { it.forward?.stop() }
+        old.forEach { it.forward?.stop(wait = false) }
         return true
     }
 
-    private fun update(page: String, f: (Shown) -> Shown) = synchronized(lock) {
+    private fun update(page: String, f: (Shown) -> Shown) = synchronized(stateLock) {
         _shown.value = _shown.value.map { if (it.page.page == page) f(it) else it }
     }
 
-    private fun remove(page: String): Shown? = synchronized(lock) {
-        val s = _shown.value.firstOrNull { it.page.page == page } ?: return null
-        _shown.value = _shown.value - s
-        runCatching { s.client?.close() }
-        s.forward?.stop()
-        s
+    private fun remove(page: String, waitForward: Boolean = false): Shown? {
+        val s = synchronized(stateLock) {
+            val found = _shown.value.firstOrNull { it.page.page == page } ?: return null
+            _shown.value = _shown.value - found
+            found
+        }
+        s.forward?.stop(wait = waitForward)
+        if (s.client != null) {
+            thread(name = "pane-pages-close", isDaemon = true) { runCatching { s.client.close() } }
+        }
+        return s
     }
 
     /** Файл страницы с мака; ждёт канал, пока он поднимается. */
@@ -364,6 +437,7 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
     private fun <T> withClient(page: String, timeoutMs: Long, call: (PageServeClient, Long) -> T): T {
         val until = System.currentTimeMillis() + timeoutMs
         while (true) {
+            if (!admitted()) throw PageServeClient.Failed("host retired")
             val s = _shown.value.firstOrNull { it.page.page == page } ?: throw PageServeClient.Failed("page closed")
             val c = s.client
             if (c != null && !c.closed) return call(c, (until - System.currentTimeMillis()).coerceAtLeast(1000))
@@ -398,23 +472,27 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
     /** Команда применена экраном (или проигнорирована, как resize): эхо seq в `appliedSeq`. */
     fun applied(page: String, seq: Int) = report(page) { it.copy(appliedSeq = maxOf(it.appliedSeq, seq)) }
 
-    /** Пользователь закрыл страницу «×». */
-    fun closeByUser(page: String) { remove(page)?.takeIf { it.slot != LINK }?.let { send(Presentation.pageClosed(gen, page, it.offer)) } }
+    /** Пользователь закрыл страницу «×» (вызывается на Main — не ждём сеть или acceptors.join). */
+    fun closeByUser(page: String) { remove(page, waitForward = false)?.takeIf { it.slot != LINK }?.let { send(Presentation.pageClosed(gen, page, it.offer)) } }
 
     fun closeFromOrigin(page: String, reason: String?) {
-        remove(page)?.let { send(Presentation.pageClosed(gen, page, it.offer, reason)) }
+        remove(page, waitForward = true)?.let { send(Presentation.pageClosed(gen, page, it.offer, reason)) }
     }
 
     /** Канал оборвался: мак один раз переоткроет страницу новым запросом. */
-    private fun lost(page: String) { remove(page)?.let { send(Presentation.pageClosed(gen, page, it.offer, "channel-lost")) } }
+    private fun lost(page: String) { remove(page, waitForward = false)?.let { send(Presentation.pageClosed(gen, page, it.offer, "channel-lost")) } }
 
     /** Уход с панели или конец потока: снять всё молча. */
     fun takeDown() {
-        val all = synchronized(lock) { _shown.value.also { _shown.value = emptyList() } }
-        all.forEach { s -> runCatching { s.client?.close() }; s.forward?.stop() }
+        val all = synchronized(stateLock) { _shown.value.also { _shown.value = emptyList() } }
+        all.forEach { s -> runCatching { s.forward?.stop(wait = false) }; runCatching { s.client?.close() } }
     }
 
-    fun close() { takeDown(); synchronized(lock) { runCatching { conn?.close() }; conn = null } }
+    fun close() {
+        val c = synchronized(connLock) { val old = conn; conn = null; old }
+        runCatching { c?.close() }
+        takeDown()
+    }
 
     companion object {
         /** Слот страницы, открытой ссылкой на телефоне. */

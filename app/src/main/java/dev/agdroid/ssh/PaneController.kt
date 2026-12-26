@@ -30,6 +30,8 @@ class PaneController(
     private val backoffMs: (Int) -> Long = { n -> (1000L shl (n - 1).coerceIn(0, 5)).coerceAtMost(30_000) },
     /** «Сохранять размер мака» (iOS `keepsHostSize`): читается перед каждым attach. */
     private val keepHostSize: () -> Boolean = { false },
+    /** Актуален ли хост (не забыт и не пересопряжён): проверяется перед каждым вводом, resize и командой. */
+    private val admitted: () -> Boolean = { true },
 ) : RemotePty {
 
     sealed interface Phase {
@@ -68,11 +70,12 @@ class PaneController(
     override fun start(columns: Int, rows: Int, sink: RemotePty.Sink) {
         cols = columns; this.rows = rows; this.sink = sink
         thread(name = "pane-open") {
+            if (closing || !admitted()) return@thread
             renewPresence() // сначала аренда, потом attach
             thread(name = "pane-presence", isDaemon = true) {
-                while (!closing) {
+                while (!closing && admitted()) {
                     Thread.sleep(if (presenceOk) presenceEveryMs else minOf(2000, presenceEveryMs))
-                    if (!closing) renewPresence()
+                    if (!closing && admitted()) renewPresence()
                 }
             }
             attach(claim = true, reclaim = null, failures = 0)
@@ -112,6 +115,7 @@ class PaneController(
     @Volatile var onRedraw: (() -> Unit)? = null
 
     override fun write(data: ByteArray, offset: Int, count: Int) {
+        if (closing || !admitted()) return
         if (_state.value != Phase.Live) return // ввод не-лидера демон всё равно выбросит
         if (!presenceOk) return
         val bytes = data.copyOfRange(offset, offset + count)
@@ -125,18 +129,19 @@ class PaneController(
     private fun writeRaw(bytes: ByteArray) {
         val s = session ?: return
         writer.execute {
-            runCatching { synchronized(s) { s.stdin.write(bytes); s.stdin.flush() } }
+            if (closing || !admitted()) return@execute
+            runCatching { synchronized(s) { if (!closing && admitted()) { s.stdin.write(bytes); s.stdin.flush() } } }
                 .onFailure { System.err.println("agdroid: ввод не ушёл: $it") } // без android.util.Log: класс гоняется в JVM-тестах
         }
     }
 
     override fun resize(columns: Int, rows: Int) {
         // у панели в размере хоста размер вида на хост не уходит
-        if (fixed != null) return
+        if (fixed != null || closing || !admitted()) return
         cols = columns; this.rows = rows
         if (_state.value != Phase.Live) return
         val s = session ?: return
-        writer.execute { runCatching { s.resizePTY(columns, rows, 0, 0) } }
+        writer.execute { if (!closing && admitted()) runCatching { s.resizePTY(columns, rows, 0, 0) } }
     }
 
     /** Отпустить сессию: мак вернёт себе размер; агенту на маке — Ctrl+L, чтобы перерисовался. */
@@ -145,37 +150,45 @@ class PaneController(
         closing = true
         val s = session
         thread(name = "pane-close") {
-            runCatching { s?.close() }
             val c = conn
-            if (c != null && pane.endpoint != null && agentNow(c)) {
+            if (!admitted()) {
+                // Хост уже забыт: не шлём Ctrl+L и --close и рвём транспорт раньше канала.
+                runCatching { c?.close() }
+                runCatching { s?.close() }
+                return@thread
+            }
+            runCatching { s?.close() }
+            if (c != null && pane.endpoint != null && admitted() && agentNow(c)) {
                 Thread.sleep(1500)
-                runCatching { c.run(ZmxLead.typeCommand(pane), stdin = "\u000c", timeoutMs = 5000) }
+                if (admitted()) runCatching { c.run(ZmxLead.typeCommand(pane), stdin = "\u000c", timeoutMs = 5000, admitted = admitted) }
             }
             // снять аренду и дождаться ответа до закрытия соединения (§4 п.4)
-            runCatching { c?.questionPresence(pane.identity, viewer, close = true) }
+            if (admitted()) runCatching { c?.questionPresence(pane.identity, viewer, close = true, admitted = admitted) }
             runCatching { c?.close() }
         }
     }
 
     private fun renewPresence() {
+        if (closing || !admitted()) return
         // как iOS (QuestionPresence/PaneSession.acknowledged): ввод открыт, пока последний ответ мака держит метку
-        presenceOk = runCatching { connection().questionPresence(pane.identity, viewer) }.getOrDefault(false)
+        presenceOk = runCatching { connection().questionPresence(pane.identity, viewer, admitted = { !closing && admitted() }) }.getOrDefault(false)
     }
 
     /** Агент в панели сейчас: подсказка из каталога или первая программа переднего плана на маке. */
     private fun agentNow(c: HostConnection?): Boolean {
         if (agent) return true
         c ?: return false
-        val tree = runCatching { c.run(Remote.agtermctl("zmx tree --json"), timeoutMs = 5000).stdout }.getOrNull() ?: return false
+        val tree = runCatching { c.run(Remote.agtermctl("zmx tree --json"), timeoutMs = 5000, admitted = admitted).stdout }.getOrNull() ?: return false
         return ZmxLead.agentInForeground(tree, pane.daemon)
     }
 
     private fun connection(): HostConnection = synchronized(lock) {
-        conn?.takeIf { it.isAlive() } ?: connect().also { runCatching { conn?.close() }; conn = it }
+        if (closing || !admitted()) throw java.io.InterruptedIOException("host retired")
+        conn?.takeIf { it.isAlive { !closing && admitted() } } ?: connect().also { runCatching { conn?.close() }; conn = it }
     }
 
     private fun attach(claim: Boolean, reclaim: String?, failures: Int) {
-        if (closing) return
+        if (closing || !admitted()) return
         val serial = synchronized(lock) { ++attachSerial }
         val nonce = ZmxLead.newNonce()
         val t = LeadTracker(nonce)
@@ -183,8 +196,9 @@ class PaneController(
         if (_state.value !is Phase.Reconnecting) _state.value = Phase.Opening
         if (!grid(claim, reclaim)) return
         val s = try {
-            connection().open(ZmxLead.attachCommand(pane, nonce, claim, reclaim), HostConnection.Pty(cols, rows))
+            connection().open(ZmxLead.attachCommand(pane, nonce, claim, reclaim), HostConnection.Pty(cols, rows), admitted = { !closing && admitted() })
         } catch (e: Exception) {
+            if (closing || !admitted()) return
             // attach даже не открылся: повторяем с теми же параметрами
             return retry(UiText.from(e), claim, reclaim, failures)
         }
@@ -232,7 +246,7 @@ class PaneController(
             if (fixed != null) { fixed = null; sink?.onGrid(0, 0) }
             return true
         }
-        val host = runCatching { ZmxLead.screenGrid(connection().run(ZmxLead.screenCommand(pane), timeoutMs = 5000).stdout) }.getOrNull()
+        val host = runCatching { ZmxLead.screenGrid(connection().run(ZmxLead.screenCommand(pane), timeoutMs = 5000, admitted = { !closing && admitted() }).stdout) }.getOrNull()
         if (host == null) {
             pending = claim to reclaim
             _state.value = Phase.SizeUnread
@@ -260,10 +274,11 @@ class PaneController(
     }
 
     private fun retry(reason: UiText, claim: Boolean, reclaim: String?, failures: Int) {
-        if (closing) return
+        if (closing || !admitted()) return
         _state.value = Phase.Reconnecting(reason)
         runCatching { conn?.close() }; conn = null
         Thread.sleep(backoffMs(failures + 1))
+        if (closing || !admitted()) return
         attach(claim = claim, reclaim = reclaim, failures = failures + 1)
     }
 
@@ -273,4 +288,5 @@ class PaneController(
     }
 }
 
-fun HostConnection.isAlive(): Boolean = runCatching { run(Remote.agtermctl("version --json"), timeoutMs = 3000); true }.getOrDefault(false)
+fun HostConnection.isAlive(admitted: () -> Boolean = { true }): Boolean =
+    admitted() && runCatching { run(Remote.agtermctl("version --json"), timeoutMs = 3000, admitted = admitted); true }.getOrDefault(false)

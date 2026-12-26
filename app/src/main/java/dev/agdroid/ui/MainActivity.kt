@@ -119,6 +119,7 @@ import androidx.compose.ui.unit.sp
 import dev.agdroid.core.PairingCode
 import dev.agdroid.core.Remote
 import dev.agdroid.hosts.Host
+import dev.agdroid.hosts.HostEpochs
 import dev.agdroid.hosts.HostStore
 import dev.agdroid.hosts.Pairer
 import dev.agdroid.ssh.DeviceKey
@@ -133,12 +134,13 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         data object AddHost : Screen
         data object Settings : Screen
         data object Welcome : Screen
+        /** [epoch] — поколение хоста на момент входа в маршрут; не перепривязывается при перерисовке после повторного добавления. */
         /** [focus] — сессия из уведомления: открыть её вопрос или терминал, когда придёт список. */
-        data class HostDetail(val host: Host, val focus: String? = null) : Screen
+        data class HostDetail(val host: Host, val epoch: Long?, val focus: String? = null) : Screen
         /** [window] — окно каталога сессии: его ждут команды мака (`keymap run --window`). */
         /** [keeping] — размер на это открытие из меню строки (iOS `open(keeping:)`); null — настройка «Сохранять текущий размер». */
-        data class Terminal(val host: Host, val session: CatalogSession, val window: String? = null, val keeping: Boolean? = null) : Screen
-        data class Page(val host: Host, val session: CatalogSession, val window: String? = null) : Screen
+        data class Terminal(val host: Host, val epoch: Long?, val session: CatalogSession, val window: String? = null, val keeping: Boolean? = null) : Screen
+        data class Page(val host: Host, val epoch: Long?, val session: CatalogSession, val window: String? = null) : Screen
     }
 
     /** Переход из уведомления; читает экран при каждом новом интенте. */
@@ -152,10 +154,16 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             WatchService.start(this, intent.getBooleanExtra(WatchService.EXTRA_ASSUME_AWAY, false))
     }
 
+    private fun openHostDetail(host: Host, focus: String? = null): Screen =
+        HostEpochs.current(this, host)?.let { Screen.HostDetail(host, it, focus) } ?: Screen.Hosts
+
     private fun fromNotification(i: Intent?): Screen? {
         val key = i?.getStringExtra(WatchService.EXTRA_HOST) ?: return null
-        val host = store.all().firstOrNull { "${it.user}@${it.address}:${it.port}" == key } ?: return null
-        return Screen.HostDetail(host, i.getStringExtra(WatchService.EXTRA_SESSION))
+        val host = store.all().firstOrNull { WatchService.matchesHostTag(key, it) } ?: return null
+        val pairing = i.getStringExtra(WatchService.EXTRA_PAIRING)
+        if (!HostEpochs.acceptsNotificationTap(this, host, pairing)) return null
+        val epoch = HostEpochs.current(this, host) ?: return null
+        return Screen.HostDetail(host, epoch, i.getStringExtra(WatchService.EXTRA_SESSION))
     }
 
     private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -257,7 +265,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     savedInstanceState?.getBoolean("settings") == true -> Screen.Settings
                     Welcome.due(this@MainActivity, store.all().isNotEmpty()) -> Screen.Welcome
                     // единственный хост открывается сразу, назад — к списку (iOS HostsView, a7a2b5bd)
-                    else -> store.all().singleOrNull()?.let { Screen.HostDetail(it) } ?: Screen.Hosts
+                    else -> store.all().singleOrNull()?.let { openHostDetail(it) } ?: Screen.Hosts
                 }) }
                 SideEffect { onSettings = screen == Screen.Settings }
                 // флаг окна действует, только пока окно видно: ушли из приложения — экран снова гаснет сам
@@ -270,7 +278,11 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 LaunchedEffect(Unit) { UpdateCheck.run(this@MainActivity) }
                 var hosts by remember { mutableStateOf(store.all()) }
                 val back = {
-                    screen = when (val s = screen) { is Screen.Terminal -> Screen.HostDetail(s.host); is Screen.Page -> Screen.HostDetail(s.host); else -> Screen.Hosts }
+                    screen = when (val s = screen) {
+                        is Screen.Terminal -> if (s.epoch != null && HostEpochs.isCurrent(this@MainActivity, s.host, s.epoch)) Screen.HostDetail(s.host, s.epoch) else Screen.Hosts
+                        is Screen.Page -> if (s.epoch != null && HostEpochs.isCurrent(this@MainActivity, s.host, s.epoch)) Screen.HostDetail(s.host, s.epoch) else Screen.Hosts
+                        else -> Screen.Hosts
+                    }
                     hosts = store.all()
                 }
                 BackHandler(enabled = screen != Screen.Hosts) { back() }
@@ -279,22 +291,49 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 // под замком приложение не видно и спецвозможностям: дерево семантики пустое
                 Surface(Modifier.fillMaxSize().then(if (locked) Modifier.clearAndSetSemantics {} else Modifier)) {
                     when (val s = screen) {
-                        Screen.Hosts -> HostsScreen(hosts, onAdd = { screen = Screen.AddHost }, onOpen = { screen = Screen.HostDetail(it) }, onSettings = { screen = Screen.Settings })
+                        Screen.Hosts -> HostsScreen(hosts, onAdd = { screen = Screen.AddHost }, onOpen = {
+                            val next = openHostDetail(it)
+                            if (next == Screen.Hosts) hosts = store.all()
+                            screen = next
+                        }, onSettings = { screen = Screen.Settings })
                         Screen.Settings -> SettingsScreen(onBack = back, notifications = { NotificationsRow() })
                         Screen.Welcome -> WelcomeScreen(notifications = { NotificationsRow() }, onDone = { screen = Screen.Hosts })
-                        Screen.AddHost -> AddHostScreen(onBack = back, onDone = { screen = Screen.HostDetail(it); hosts = store.all() })
-                        // свой экран на хост: окно с ответом одного хоста не остаётся над другим, открытым из уведомления
-                        is Screen.HostDetail -> key(s.host.streamKey) { HostDetailScreen(s.host, s.focus, onBack = back,
-                            onOpen = { row, keeping -> screen = if (row.session.isPage) Screen.Page(s.host, row.session, row.window) else Screen.Terminal(s.host, row.session, row.window, keeping) },
-                            onRemoved = { store.remove(s.host); hosts = store.all(); screen = Screen.Hosts },
-                            onRenamed = { renamed -> store.save(renamed); hosts = store.all(); screen = s.copy(host = renamed) }) }
-                        is Screen.Terminal -> PaneScreen(s.host, s.session, s.window, s.keeping, onBack = back)
-                        is Screen.Page -> {
-                            val link = remember(s.host, s.session.id) {
-                                PageLink({ HostLogin.open(s.host) }, s.session.id)
+                        Screen.AddHost -> AddHostScreen(onBack = back, onDone = { screen = openHostDetail(it); hosts = store.all() })
+                        // свой экран на хост и его закреплённое при входе поколение: перерисовка родителя не переносит маршрут на пересозданный хост
+                        is Screen.HostDetail -> key("${s.host.streamKey}#${s.epoch}") { HostDetailScreen(s.host, s.epoch, s.focus, onBack = back,
+                            onOpen = { row, keeping ->
+                                if (s.epoch != null && HostEpochs.isCurrent(this@MainActivity, s.host, s.epoch)) {
+                                    screen = if (row.session.isPage) Screen.Page(s.host, s.epoch, row.session, row.window)
+                                    else Screen.Terminal(s.host, s.epoch, row.session, row.window, keeping)
+                                }
+                            },
+                            onRemoved = { epoch -> if (epoch != null) store.remove(s.host, epoch); hosts = store.all(); screen = Screen.Hosts },
+                            onRenamed = { newName, epoch ->
+                                val renamed = if (epoch != null) store.rename(s.host, newName, epoch) else null
+                                hosts = store.all()
+                                screen = if (renamed != null) s.copy(host = renamed) else Screen.Hosts
+                            }) }
+                        is Screen.Terminal -> key("${s.host.streamKey}#${s.epoch}:${s.session.id}") {
+                            PaneScreen(s.host, s.epoch, s.session, s.window, s.keeping, onBack = back)
+                        }
+                        is Screen.Page -> key("${s.host.streamKey}#${s.epoch}:${s.session.id}") {
+                            val app = applicationContext
+                            val liveEpoch by remember(s.host.streamKey) { HostEpochs.epochFlow(app, s.host) }.collectAsState()
+                            val admitted = s.epoch != null && liveEpoch == s.epoch && HostEpochs.isCurrent(app, s.host, s.epoch)
+                            if (!admitted) {
+                                LaunchedEffect(Unit) { back() }
+                            } else {
+                                val pinnedEpoch = s.epoch
+                                val link = remember(s.host, pinnedEpoch, s.session.id) {
+                                    PageLink(
+                                        connectAttempt = { abort -> HostEpochs.openConnection(app, s.host, pinnedEpoch, abort) },
+                                        session = s.session.id,
+                                        admitted = { HostEpochs.isCurrent(app, s.host, pinnedEpoch) },
+                                    )
+                                }
+                                PageScreen(s.session.name, s.host.name, link, onBack = back,
+                                    actions = { live -> CustomCommandsMenu(s.host, pinnedEpoch, s.session.id, s.window, null, enabled = live) })
                             }
-                            PageScreen(s.session.name, s.host.name, link, onBack = back,
-                                actions = { live -> CustomCommandsMenu(s.host, s.session.id, s.window, null, enabled = live) })
                         }
                     }
                 }
@@ -344,7 +383,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     Text(stringResource(R.string.hosts_empty),
                         Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                itemsIndexed(hosts, key = { _, it -> "${it.user}@${it.address}:${it.port}" }) { i, h ->
+                itemsIndexed(hosts, key = { _, it -> "${it.streamKey}#${HostEpochs.current(this@MainActivity, it)}" }) { i, h ->
                     HostRow(h, Modifier.groupedItem(i, hosts.size)) { onOpen(h) }
                 }
                 if (hosts.isNotEmpty()) item {
@@ -362,12 +401,17 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
      */
     @Composable
     private fun HostRow(h: Host, modifier: Modifier, onOpen: () -> Unit) {
-        val stream = remember(h) {
-            CatalogHub.shared.acquire(h.streamKey) { HostLogin.open(h) }
+        val hostEpoch = remember(h.streamKey) { HostEpochs.current(this@MainActivity, h) }
+        val hubKey = remember(h.streamKey, hostEpoch) { hostEpoch?.let { CatalogHub.keyFor(h.streamKey, it) } }
+        val stream = remember(hubKey) {
+            if (hostEpoch == null) null
+            else CatalogHub.shared.acquireForHost(applicationContext, h, hostEpoch)
         }
-        DisposableEffect(stream) { onDispose { CatalogHub.shared.release(h.streamKey, stream) } }
-        val state by stream.state.collectAsState()
-        SeenWhileLive(h, state.status)
+        DisposableEffect(hubKey, stream) {
+            onDispose { if (hubKey != null && stream != null) CatalogHub.shared.release(hubKey, stream) }
+        }
+        val state by (stream?.state ?: remember { kotlinx.coroutines.flow.MutableStateFlow(CatalogStream.State()) }).collectAsState()
+        SeenWhileLive(h, state.status, hostEpoch)
         val unreachable = state.status is CatalogStream.Status.Retrying
         val muted = MaterialTheme.colorScheme.onSurfaceVariant
         ListItem(
@@ -427,9 +471,13 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     /** Отметка «был на связи», пока поток живой: и при входе, и раз в минуту, чтобы после обрыва время было верным. */
     @Composable
-    private fun SeenWhileLive(h: Host, status: CatalogStream.Status) {
-        LaunchedEffect(h, status == CatalogStream.Status.Live) {
-            while (status == CatalogStream.Status.Live) { LastSeen.mark(this@MainActivity, h); kotlinx.coroutines.delay(60_000) }
+    private fun SeenWhileLive(h: Host, status: CatalogStream.Status, epoch: Long? = remember(h.streamKey) { HostEpochs.current(this@MainActivity, h) }) {
+        LaunchedEffect(h.streamKey, epoch, status == CatalogStream.Status.Live) {
+            if (epoch == null) return@LaunchedEffect
+            while (status == CatalogStream.Status.Live) {
+                LastSeen.mark(this@MainActivity, h, epoch = epoch)
+                kotlinx.coroutines.delay(60_000)
+            }
         }
     }
 
@@ -530,7 +578,11 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     @Composable
-    private fun PaneScreen(host: Host, session: CatalogSession, window: String?, keeping: Boolean?, onBack: () -> Unit) {
+    private fun PaneScreen(host: Host, hostEpoch: Long?, session: CatalogSession, window: String?, keeping: Boolean?, onBack: () -> Unit) {
+        val app = applicationContext
+        val liveEpoch by remember(host.streamKey) { HostEpochs.epochFlow(app, host) }.collectAsState()
+        val admitted = hostEpoch != null && liveEpoch == hostEpoch && HostEpochs.isCurrent(app, host, hostEpoch)
+        if (!admitted) { LaunchedEffect(Unit) { onBack() }; return }
         val first = session.attachPane()
         if (first == null) { LaunchedEffect(Unit) { onBack() }; return } // список такую не открывает
         // разделённая сессия: какая половина на экране; смена отпускает одну панель и берёт другую (как iOS switchPane)
@@ -553,29 +605,35 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         // спрятанная строка половин (iOS «Hide split switch»): сторона уходит в подзаголовок, переключает свайп
         val hide = remember { ComposePrefs.hideSplitSwitch(this@MainActivity) }
         val shownSide = if (hide && session.panes.size > 1) shownSideLabel(session, pane.identity) else null
-        key(pane.identity) { PaneTerminal(host, session, window, pane, keeping, onBack, swipe, drafts, shownSide) {
+        key(pane.identity) { PaneTerminal(host, hostEpoch, session, window, pane, keeping, onBack, swipe, drafts, shownSide) {
             if (session.panes.size > 1 && !hide) PaneSwitcher(session, pane.identity, drafted = kept.keys, drafts = drafts) { shown = it } } }
     }
 
     @Composable
-    private fun PaneTerminal(host: Host, session: CatalogSession, window: String?, pane: dev.agdroid.core.CatalogPane, keeping: Boolean?, onBack: () -> Unit,
+    private fun PaneTerminal(host: Host, hostEpoch: Long?, session: CatalogSession, window: String?, pane: dev.agdroid.core.CatalogPane, keeping: Boolean?, onBack: () -> Unit,
                              switchPane: ((Int) -> Unit)?, drafts: dev.agdroid.core.ComposeDrafts, shownSide: String?, header: @Composable () -> Unit) {
-        val controller = remember(host, session.id) {
-            PaneController({ HostLogin.open(host) }, pane, session.hasAgent,
+        val app = applicationContext
+        val hostAdmitted: () -> Boolean = { hostEpoch != null && HostEpochs.isCurrent(app, host, hostEpoch) }
+        fun openAdmitted(): dev.agdroid.ssh.HostConnection = HostEpochs.openConnection(app, host, hostEpoch)
+        val controller = remember(host, hostEpoch, session.id) {
+            PaneController(::openAdmitted, pane, session.hasAgent,
                 // выбор из меню строки держится и при смене половины, пока не вернулись к списку (iOS #1301)
-                keepHostSize = { keeping ?: ComposePrefs.keepHostSize(this@MainActivity) })
+                keepHostSize = { keeping ?: ComposePrefs.keepHostSize(this@MainActivity) },
+                admitted = hostAdmitted)
         }
         DisposableEffect(session.id) { Watching.session = session.id; onDispose { if (Watching.session == session.id) Watching.session = null } }
-        val stream = remember(host, session.id) {
-            dev.agdroid.ssh.PresentStream({ HostLogin.open(host) }, session.id, pane.identity)
+        val stream = remember(host, hostEpoch, session.id) {
+            dev.agdroid.ssh.PresentStream(::openAdmitted, session.id, pane.identity, admitted = hostAdmitted)
         }
         // в разделённой сессии — половина, которую ведёт телефон: первая — primary
         val side = if (session.panes.size > 1) (if (session.panes.indexOfFirst { it.identity == pane.identity } == 0) "primary" else "split") else null
         val openOriginal: (String, (Boolean) -> Unit) -> Unit = { path, done ->
             thread {
                 val reply = runCatching {
-                    val c = HostLogin.open(host)
-                    try { c.sessionAction(SessionAction.imageArguments(session.id, window, side, path)) } finally { c.close() }
+                    val c = HostEpochs.openConnection(app, host, hostEpoch)
+                    try {
+                        c.sessionAction(SessionAction.imageArguments(session.id, window, side, path), admitted = hostAdmitted)
+                    } finally { c.close() }
                 }.getOrElse { ActionReply.Unanswered }
                 done(reply is ActionReply.Ok)
             }
@@ -583,7 +641,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         TerminalScreen(session.name, controller, subtitle = host.name, side = shownSide, onBack = onBack, stream = stream, header = header, switchPane = switchPane,
             drafts = drafts, draftPane = pane.identity, draftSession = session.id, openOriginal = openOriginal, actions = {
             // в разделённой сессии — в показанной половине (`--pane-id`, новый мак)
-            CustomCommandsMenu(host, session.id, window, pane.identity.takeIf { session.panes.size > 1 })
+            CustomCommandsMenu(host, hostEpoch, session.id, window, pane.identity.takeIf { session.panes.size > 1 })
         })
     }
 
@@ -592,8 +650,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
      * `keymap run` в окне сессии. У agterm-server своих команд нет — меню не показываем; [enabled] — канал живой.
      */
     @Composable
-    private fun CustomCommandsMenu(host: Host, session: String, window: String?, pane: String?, enabled: Boolean = true) {
+    private fun CustomCommandsMenu(host: Host, hostEpoch: Long?, session: String, window: String?, pane: String?, enabled: Boolean = true) {
         if (host.kind == "server" || window == null) return
+        val app = applicationContext
         var commands by remember { mutableStateOf(false) }
         var names by remember { mutableStateOf<List<String>?>(null) }
         var failure by remember { mutableStateOf<String?>(null) }
@@ -601,11 +660,14 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         var menu by remember { mutableStateOf(false) }
         LaunchedEffect(enabled) { if (!enabled) { commands = false; menu = false } }
         fun request(arguments: List<String>, operands: List<String> = emptyList(), done: (ActionReply) -> Unit) = thread {
+            if (hostEpoch == null || !HostEpochs.isCurrent(app, host, hostEpoch)) return@thread
             val reply = runCatching {
-                val c = HostLogin.open(host)
-                try { c.sessionAction(arguments, operands) } finally { c.close() }
+                val c = HostEpochs.openConnection(app, host, hostEpoch)
+                try {
+                    c.sessionAction(arguments, operands, admitted = { HostEpochs.isCurrent(app, host, hostEpoch) })
+                } finally { c.close() }
             }.getOrElse { ActionReply.Unanswered }
-            runOnUiThread { done(reply) }
+            runOnUiThread { if (HostEpochs.isCurrent(app, host, hostEpoch)) done(reply) }
         }
         Box {
             IconButton(onClick = { menu = true }, enabled = enabled, modifier = Modifier.testTag("terminal-more")) { Icon(Icons.Outlined.MoreVert, stringResource(R.string.more)) }
@@ -638,15 +700,24 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     @Composable
-    private fun HostDetailScreen(host: Host, focus: String?, onBack: () -> Unit, onOpen: (SessionRow.Item, Boolean?) -> Unit, onRemoved: () -> Unit,
-                                 onRenamed: (Host) -> Unit = {}) {
-        // тот же поток, что у фоновой службы: второй catalog subscribe на тот же мак не открываем
-        val stream = remember(host) {
-            CatalogHub.shared.acquire(host.streamKey) { HostLogin.open(host) }
+    private fun HostDetailScreen(host: Host, hostEpoch: Long?, focus: String?, onBack: () -> Unit, onOpen: (SessionRow.Item, Boolean?) -> Unit, onRemoved: (Long?) -> Unit,
+                                 onRenamed: (String, Long?) -> Unit = { _, _ -> }) {
+        // тот же поток, что у фоновой службы: второй catalog subscribe на тот же мак не открываем;
+        // поколение закреплено при входе на экран и никогда не подхватывает заново добавленный хост.
+        val app = applicationContext
+        val liveEpoch by remember(host.streamKey) { HostEpochs.epochFlow(app, host) }.collectAsState()
+        val hostLive = hostEpoch != null && liveEpoch == hostEpoch && HostEpochs.isCurrent(app, host, hostEpoch)
+        fun hostAdmitted(): Boolean = hostEpoch != null && HostEpochs.isCurrent(app, host, hostEpoch)
+        val hubKey = remember(host.streamKey, hostEpoch) { hostEpoch?.let { CatalogHub.keyFor(host.streamKey, it) } }
+        val stream = remember(hubKey) {
+            if (hostEpoch == null) null
+            else CatalogHub.shared.acquireForHost(app, host, hostEpoch)
         }
-        DisposableEffect(stream) { onDispose { CatalogHub.shared.release(host.streamKey, stream) } }
-        val state by stream.state.collectAsState()
-        SeenWhileLive(host, state.status)
+        DisposableEffect(hubKey, stream) {
+            onDispose { if (hubKey != null && stream != null) CatalogHub.shared.release(hubKey, stream) }
+        }
+        val state by (stream?.state ?: remember { kotlinx.coroutines.flow.MutableStateFlow(CatalogStream.State()) }).collectAsState()
+        SeenWhileLive(host, state.status, hostEpoch)
         var confirmForget by remember { mutableStateOf(false) }
         var renamingHost by remember { mutableStateOf(false) }
         val context = LocalContext.current
@@ -661,17 +732,29 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         var working by remember { mutableStateOf<String?>(null) }
         var outcome by remember { mutableStateOf<String?>(null) }
         var created by remember { mutableStateOf<String?>(null) }
-        val acting = state.status == CatalogStream.Status.Live && state.fresh && working == null
+        var focusDone by remember(focus) { mutableStateOf(focus == null) }
+        LaunchedEffect(hostLive) {
+            if (!hostLive) {
+                confirmForget = false; renamingHost = false; asking = null; creating = false
+                renaming = null; closingGroup = null; created = null; working = null; outcome = null; focusDone = true
+            }
+        }
+        val acting = hostLive && state.status == CatalogStream.Status.Live && state.fresh && working == null
         fun perform(label: String, unanswered: String, arguments: List<String>, operands: List<String> = emptyList(), onOk: (ActionReply.Ok) -> Unit = {},
                     onRefused: (ActionReply.Refused) -> Unit = { outcome = it.reason.get(this@MainActivity) }) {
+            if (!hostAdmitted()) return
             working = label
             thread {
+                if (!hostAdmitted()) { runOnUiThread { working = null }; return@thread }
                 val reply = runCatching {
-                    val c = HostLogin.open(host)
-                    try { c.sessionAction(arguments, operands) } finally { c.close() }
+                    val c = HostEpochs.openConnection(app, host, hostEpoch)
+                    try {
+                        c.sessionAction(arguments, operands, admitted = { hostAdmitted() })
+                    } finally { c.close() }
                 }.getOrElse { ActionReply.Unanswered }
                 runOnUiThread {
                     working = null
+                    if (!hostAdmitted()) return@runOnUiThread
                     when (reply) {
                         is ActionReply.Ok -> onOk(reply)
                         is ActionReply.Refused -> onRefused(reply)
@@ -689,7 +772,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             SessionAction.closeArguments(group.id, group.catalog, group.companions.map { it.id }),
             onRefused = { refused ->
                 // группа могла измениться, пока спрашивали: тогда спросить заново с новым списком компаньонов
-                val now = closing(stream.state.value.windows, group.id, group.window)
+                val now = closing(stream?.state?.value?.windows.orEmpty(), group.id, group.window)
                 if (now != null && now.companions.map { it.id } != group.companions.map { it.id }) closingGroup = now
                 else outcome = refused.reason.get(this@MainActivity)
             })
@@ -702,13 +785,15 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             dev.agdroid.core.Snooze.unsnoozeArguments(row.session.id, row.window), onOk = { then() })
         // не открылась — говорим почему, окном поверх списка, где бы он ни был прокручен (iOS #1423)
         fun open(row: SessionRow.Item, keeping: Boolean?) {
+            if (!hostAdmitted()) return
             val why = row.session.notOpening(host.name)
             when {
                 why != null -> outcome = why.get(this@MainActivity)
                 // усыплённую, чьи уведомления мак держит, сначала будим, как клик на маке (iOS `HostSessions.reach`)
                 row.snooze?.held == true && acting -> unsnooze(row) {
+                    if (!hostAdmitted()) return@unsnooze
                     // пока будили, сессия могла закончиться
-                    val now = stream.state.value.rows.firstOrNull { it is SessionRow.Item && it.session.id == row.session.id } as? SessionRow.Item
+                    val now = stream?.state?.value?.rows?.firstOrNull { it is SessionRow.Item && it.session.id == row.session.id } as? SessionRow.Item
                     val gone = if (now == null) getString(R.string.session_not_listed) else now.session.notOpening(host.name)?.get(this@MainActivity)
                     if (gone != null) outcome = gone else onOpen(now!!, keeping)
                 }
@@ -717,17 +802,17 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
         val keyChanged = (state.status as? CatalogStream.Status.Refused)?.keyChanged
         if (keyChanged != null) HostKeyMismatchScreen(host.name, pairedFingerprint(host.hostKey), keyChanged, onBack = onBack,
-            onRemove = { confirmForget = true })
+            onRemove = { if (hostAdmitted()) confirmForget = true })
         else SessionsScreen(
             title = host.name, state = state,
             onOpen = { row -> open(row, null) },
             // другой размер на одно открытие (iOS SessionsView `otherSize`): те же правила snooze, что у нажатия
             otherSize = if (ComposePrefs.keepHostSize(this@MainActivity)) R.string.open_phone_size_once else R.string.open_host_size_once,
             onOpenOtherSize = { row -> open(row, !ComposePrefs.keepHostSize(this@MainActivity)) },
-            onRetry = { stream.retryNow() },
-            onForget = { confirmForget = true },
-            onRenameHost = { renamingHost = true },
-            onQuestion = { asking = it.session.id; note = null },
+            onRetry = { if (hostAdmitted()) stream?.retryNow() },
+            onForget = { if (hostAdmitted()) confirmForget = true },
+            onRenameHost = { if (hostAdmitted()) renamingHost = true },
+            onQuestion = { if (hostAdmitted()) { asking = it.session.id; note = null } },
             onBack = onBack,
             rowActions = { row ->
                 if (!acting) emptyList()
@@ -760,20 +845,27 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 }
             },
             onNewSession = if (acting) ({ creating = true }) else null,
-            initialFolded = remember(host) { dev.agdroid.hosts.Folds.get(this@MainActivity, host) },
-            onFolded = { dev.agdroid.hosts.Folds.set(this@MainActivity, host, it) },
-            panelLink = { tab ->
-                PageLink({ HostLogin.open(host) },
-                    tab.window, claim = dev.agdroid.core.PageAttach.panelArgs(tab.window), expectPage = tab.panel.page)
-            },
+            initialFolded = remember(host.streamKey, hostEpoch) { dev.agdroid.hosts.Folds.get(app, host) },
+            foldedFlow = remember(host.streamKey, hostEpoch) { hostEpoch?.let { dev.agdroid.hosts.Folds.flow(app, host) } },
+            onToggleFold = { header -> if (hostEpoch != null) dev.agdroid.hosts.Folds.toggle(app, host, header, hostEpoch) },
+            onFolded = { if (hostEpoch != null) dev.agdroid.hosts.Folds.set(app, host, it, hostEpoch) },
+            panelLink = if (hostLive) ({ tab ->
+                PageLink(
+                    connectAttempt = { abort -> HostEpochs.openConnection(app, host, hostEpoch, abort) },
+                    session = tab.window,
+                    claim = dev.agdroid.core.PageAttach.panelArgs(tab.window),
+                    expectPage = tab.panel.page,
+                    admitted = { hostAdmitted() },
+                )
+            }) else null,
             onPanelCommand = if (acting) ({ verb, tab ->
                 perform(getString(if (verb == "close") R.string.working_panel_close else R.string.working_panel_reload),
                     getString(R.string.action_unanswered_panel, host.name), SessionAction.panelArguments(verb, tab.window, tab.panel.page))
             }) else null,
-            initialPanelFolded = remember(host) { dev.agdroid.hosts.PanelPrefs.folded(this@MainActivity, host) },
-            onPanelFolded = { dev.agdroid.hosts.PanelPrefs.setFolded(this@MainActivity, host, it) },
-            initialPanelTab = remember(host) { dev.agdroid.hosts.PanelPrefs.tab(this@MainActivity, host) },
-            onPanelTab = { dev.agdroid.hosts.PanelPrefs.setTab(this@MainActivity, host, it) },
+            initialPanelFolded = remember(host.streamKey, hostEpoch) { dev.agdroid.hosts.PanelPrefs.folded(this@MainActivity, host) },
+            onPanelFolded = { if (hostEpoch != null) dev.agdroid.hosts.PanelPrefs.setFolded(this@MainActivity, host, it, hostEpoch) },
+            initialPanelTab = remember(host.streamKey, hostEpoch) { dev.agdroid.hosts.PanelPrefs.tab(this@MainActivity, host) },
+            onPanelTab = { if (hostEpoch != null) dev.agdroid.hosts.PanelPrefs.setTab(this@MainActivity, host, it, hostEpoch) },
         )
         if (creating) NewSessionSheet(state.windows, state.refused, state.loading, onPick = { action, window -> creating = false; create(action, window) }, onDismiss = { creating = false })
         renaming?.let { row ->
@@ -785,26 +877,40 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
         closingGroup?.let { group -> CloseDialog(group, host.name, onClose = { closingGroup = null; close(group) }, onDismiss = { closingGroup = null }) }
         // созданная сессия открывается, как только каталог покажет её живой; не дождались за 10 с — говорим об этом
-        created?.let { id ->
-            WorkingDialog(stringResource(R.string.working_creating))
+        if (hostLive) created?.let { id ->
+            WorkingDialog(stringResource(R.string.working_creating), tag = "working-create-wait")
             val item = state.rows.firstOrNull { it is SessionRow.Item && it.session.id.equals(id, ignoreCase = true) && it.session.openable } as? SessionRow.Item
-            LaunchedEffect(item != null) { if (item != null) { created = null; onOpen(item, null) } }
-            LaunchedEffect(id) { kotlinx.coroutines.delay(10_000); if (created == id) { created = null; outcome = getString(R.string.action_not_yet) } }
+            LaunchedEffect(item != null, hostLive) {
+                if (item != null) {
+                    created = null
+                    if (hostAdmitted()) open(item, null)
+                }
+            }
+            LaunchedEffect(id, hostLive) {
+                kotlinx.coroutines.delay(10_000)
+                if (created == id) {
+                    created = null
+                    if (hostAdmitted()) outcome = getString(R.string.action_not_yet)
+                }
+            }
         }
-        working?.let { WorkingDialog(it) }
-        outcome?.let { OutcomeDialog(host.name, it) { outcome = null } }
+        if (hostLive) {
+            working?.let { WorkingDialog(it) }
+            outcome?.let { OutcomeDialog(host.name, it) { outcome = null } }
+        }
         // из уведомления: как только сессия появится в списке — её вопрос или терминал
-        var focusDone by remember(focus) { mutableStateOf(focus == null) }
-        if (!focusDone) {
+        if (!focusDone && hostLive) {
             val target = state.rows.firstOrNull { it is SessionRow.Item && it.session.id == focus } as? SessionRow.Item
-            if (target != null) LaunchedEffect(target.session.id) {
+            if (target != null) LaunchedEffect(target.session.id, hostLive) {
                 focusDone = true
+                if (!hostAdmitted()) return@LaunchedEffect
                 if (target.session.question != null) asking = target.session.id
-                else target.session.notOpening(host.name)?.let { outcome = it.get(this@MainActivity) } ?: onOpen(target, null)
+                else open(target, null)
             } else if (state.fresh) LaunchedEffect(Unit) {
                 // окна мака приходят по одному: сессия может быть в том, что ещё не дошло
                 kotlinx.coroutines.delay(3_000)
-                focusDone = true; outcome = getString(R.string.session_not_listed)
+                focusDone = true
+                if (hostAdmitted()) outcome = getString(R.string.session_not_listed)
             }
         }
         val row = asking?.let { id -> state.rows.firstOrNull { it is SessionRow.Item && it.session.id == id } as? SessionRow.Item }
@@ -819,17 +925,22 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         // следующий шаг AskUserQuestion — новый ask: старая подпись к нему не относится
         val askId = question?.ask?.get("id")?.toString()
         LaunchedEffect(askId) { if (!busy) note = null }
-        if (row != null && question != null) QuestionCard(
+        if (row != null && question != null && hostLive) QuestionCard(
             session = row.session.name, question = question, busy = busy, note = note,
             onAnswer = { _, answer ->
+                if (!hostAdmitted()) { asking = null; return@QuestionCard }
                 busy = true; note = null
                 thread {
+                    if (!hostAdmitted()) { runOnUiThread { busy = false; asking = null }; return@thread }
                     val outcome = runCatching {
-                        val c = HostLogin.open(host)
-                        try { c.answerQuestion(question.pane, answer) } finally { c.close() }
+                        val c = HostEpochs.openConnection(app, host, hostEpoch)
+                        try {
+                            c.answerQuestion(question.pane, answer, admitted = { hostAdmitted() })
+                        } finally { c.close() }
                     }.getOrElse { AnswerOutcome.Unknown(UiText.from(it)) }
                     runOnUiThread {
                         busy = false
+                        if (!hostAdmitted()) { asking = null; return@runOnUiThread }
                         when (outcome) {
                             AnswerOutcome.Accepted -> { note = getString(R.string.answer_sent); Toast.makeText(context, getString(R.string.answer_sent), Toast.LENGTH_SHORT).show() }
                             AnswerOutcome.Ended -> { note = getString(R.string.answer_ended) }
@@ -843,12 +954,12 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             onDismiss = { asking = null },
         )
         // имя хоста живёт только на телефоне (на iPhone оно задаётся при добавлении): мак об этом не знает
-        if (renamingHost) HostNameDialog(host.name, onDismiss = { renamingHost = false }, onSave = { renamingHost = false; onRenamed(host.copy(name = it.ifEmpty { Host.nameAt(host.address) })) })
+        if (renamingHost) HostNameDialog(host.name, onDismiss = { renamingHost = false }, onSave = { renamingHost = false; onRenamed(it.ifEmpty { Host.nameAt(host.address) }, hostEpoch) })
         if (confirmForget) AlertDialog(
             onDismissRequest = { confirmForget = false },
             title = { Text(stringResource(R.string.forget_title, host.name)) },
             text = { Text(stringResource(R.string.forget_text)) },
-            confirmButton = { TextButton(onClick = { confirmForget = false; onRemoved() }) { Text(stringResource(R.string.forget)) } },
+            confirmButton = { TextButton(onClick = { confirmForget = false; onRemoved(hostEpoch) }) { Text(stringResource(R.string.forget)) } },
             dismissButton = { TextButton(onClick = { confirmForget = false }) { Text(stringResource(R.string.cancel)) } },
         )
     }

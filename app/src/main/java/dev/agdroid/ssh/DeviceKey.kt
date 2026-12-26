@@ -95,12 +95,17 @@ object DeviceKey {
         val alias = if (presence) ALIAS else LEGACY
         return object : SignatureProxy(publicKey(alias)) {
             override fun sign(message: ByteArray, hashAlgorithm: String): ByteArray {
+                val abort = HostConnection.currentAuthAbort()
+                if (abort?.isAborted == true) throw java.io.InterruptedIOException("Connection aborted")
                 fun once() = ECDSASHA2NISTP256Verify.get().generateSignature(message, privateKey(alias), null)
                 if (!presence) return once()
                 // подключение из приложения (окно спросить есть) — как на iPhone, своё подтверждение раз в 5 минут,
                 // разблокировка экрана не в счёт; фоновое наблюдение за уведомлениями спросить не может и идёт по Keystore
                 if (gate.asker != null && !gate.fresh()) {
-                    if (Looper.myLooper() == Looper.getMainLooper() || !gate.await()) throw PresenceNeeded()
+                    if (Looper.myLooper() == Looper.getMainLooper()) throw PresenceNeeded()
+                    val ok = gate.await(abort)
+                    if (abort?.isAborted == true) throw java.io.InterruptedIOException("Connection aborted")
+                    if (!ok) throw PresenceNeeded()
                 }
                 return try { once() } catch (e: Exception) {
                     when {
@@ -108,7 +113,10 @@ object DeviceKey {
                         // экран заблокирован: Keystore отвечает «device locked», спросить сейчас всё равно негде
                         e.caused<UserNotAuthenticatedException>() || e.caused<android.security.KeyStoreException>() -> {
                             // главный поток ответа не дождётся: окно показывает он же
-                            if (Looper.myLooper() == Looper.getMainLooper() || !gate.await()) throw PresenceNeeded()
+                            if (Looper.myLooper() == Looper.getMainLooper()) throw PresenceNeeded()
+                            val ok = gate.await(abort)
+                            if (abort?.isAborted == true) throw java.io.InterruptedIOException("Connection aborted")
+                            if (!ok) throw PresenceNeeded()
                             try { once() } catch (e: Exception) {
                                 // подтвердили, а Keystore всё равно не подписывает: новое окно не поможет, не спрашивать по кругу
                                 if (e.caused<UserNotAuthenticatedException>() || e.caused<android.security.KeyStoreException>()) {

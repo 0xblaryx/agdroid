@@ -8,6 +8,6 @@ object HostLogin {
     @androidx.annotation.VisibleForTesting
     internal var auth: (Host) -> HostConnection.Auth = { DeviceKey.auth(it) }
 
-    fun open(host: Host): HostConnection =
-        HostConnection.open(host.address, host.port, host.user, HostCheck.Pinned(host.hostKey), auth(host))
+    fun open(host: Host, abort: AbortHandle? = null): HostConnection =
+        HostConnection.open(host.address, host.port, host.user, HostCheck.Pinned(host.hostKey), auth(host), abort)
 }

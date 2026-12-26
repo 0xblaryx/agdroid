@@ -19,6 +19,12 @@ class MacFeed {
     data class Result(
         val send: List<String> = emptyList(),
         val changed: Boolean = false,
+        /** Окно, которое прислало целый снимок (`snapshot`/`snapshot.commit`), а не дельту. */
+        val wholeWindow: String? = null,
+        /** Пара `(windowId, workspaceId)` из дельты `workspace.added` для учёта живого состава папок в O(1). */
+        val addedWorkspace: Pair<String, String>? = null,
+        /** Пара `(windowId, workspaceId)` из дельты `workspace.removed` (мягкое закрытие без удаления сохранённой свёртки). */
+        val removedWorkspace: Pair<String, String>? = null,
         /** Стрим надо открыть заново (через backoff). */
         val restart: Boolean = false,
         /** Хост отказал насовсем (например, выключены Live sessions). */
@@ -100,7 +106,17 @@ class MacFeed {
         val cursor = cursors[window] ?: return Result()
         return when (cursor.handle(inner)) {
             CatalogCursor.Outcome.NONE -> Result()
-            CatalogCursor.Outcome.CHANGED -> { rereads.remove(window); Result(send = advance(window), changed = true) }
+            CatalogCursor.Outcome.SNAPSHOT -> { rereads.remove(window); Result(send = advance(window), changed = true, wholeWindow = window) }
+            CatalogCursor.Outcome.CHANGED -> {
+                rereads.remove(window)
+                val added = if (kind == "workspace.added") {
+                    (inner["workspace"] as? JsonObject)?.str("id")?.let { window to it }
+                } else null
+                val removed = if (kind == "workspace.removed") {
+                    inner.str("id")?.let { window to it }
+                } else null
+                Result(send = advance(window), changed = true, addedWorkspace = added, removedWorkspace = removed)
+            }
             CatalogCursor.Outcome.RESUBSCRIBE -> {
                 val n = (rereads[window] ?: 0) + 1
                 rereads[window] = n
