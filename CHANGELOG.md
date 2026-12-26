@@ -27,6 +27,10 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ### Fixed
 
+- Pairing asks for your fingerprint or PIN before it uses the code, so declining no longer spends it: tap again with the same code.
+- When the connection drops during pairing after the Mac took the phone, pairing still completes, or the same code finishes it on the next try. A Mac that goes silent no longer leaves the screen waiting forever.
+- Leaving the pairing screen stops pairing, and the host no longer opens by itself later.
+- Pages of a dev server on the Mac open on phones paired before agterm allowed them: agdroid asks the Mac to update the permissions of its key. If the Mac still refuses, the page says why.
 - Opening a terminal could, rarely, leave the Mac thinking the phone does not hold the pane, so its questions did not come to the phone.
 - A page that lost files to a dropped connection gets them after it returns, or loads again. A page that loaded whole stays as it was, with what you typed in it.
 - The panel under the session list stays in place while the phone reconnects.

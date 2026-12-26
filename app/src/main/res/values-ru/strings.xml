@@ -58,6 +58,7 @@
     <string name="pair_already">Этот хост уже добавлен: %1$s</string>
     <string name="pair_declined">На маке сопряжение отклонили</string>
     <string name="pair_refused">Мак отказал: %1$s</string>
+    <string name="pair_code_spent">Мак больше не принимает этот код: он использован, истёк или отменён. Откройте на маке новый.</string>
     <string name="pair_no_answer">Мак не ответил на сопряжение (код уже использован или истёк?)</string>
     <string name="code_not_agterm">Это не код сопряжения agterm</string>
     <string name="code_malformed">Код повреждён: %1$s</string>
@@ -192,6 +193,7 @@
     <string name="page_unsupported">Такую страницу телефон пока показать не может (%1$s). Откройте её на маке.</string>
     <string name="page_open_browser">Открыть в браузере?</string>
     <string name="page_stopped">Страница остановилась: телефону не хватило памяти</string>
+    <string name="page_forward_refused">Этот мак не даёт телефону открывать страницы своих dev-серверов. Если agterm на нём старый, обновите его.</string>
     <string name="page_load_failed">Страница не загрузилась</string>
     <string name="page_reload">Обновить</string>
     <string name="page_back">Назад</string>

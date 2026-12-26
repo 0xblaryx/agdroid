@@ -208,6 +208,48 @@ class PresentStreamTest {
         dev.close()
     }
 
+    // телефон, сопряжённый до страниц dev-серверов: мак запрещал проброс, и страница не открывалась никогда
+    @Test fun aRefusedForwardUpgradesTheKeyOnceAndGoesThrough() {
+        mac.oldKeyOptions = true
+        val s = leading()
+        val dev = java.net.ServerSocket(0, 50, java.net.InetAddress.getByName("127.0.0.1"))
+        kotlin.concurrent.thread(isDaemon = true) { runCatching { while (true) dev.accept().use { it.getOutputStream().write("hi".toByteArray()) } } }
+        pageRequest("FT", """{"forwarded":{"_0":"http://localhost:${dev.localPort}/"}}""")
+        mac.awaitPresent { it.contains("page.state") }
+        val port = s.pages.shown.value.single().forward!!.port
+        fun load() = java.util.concurrent.CompletableFuture.supplyAsync {
+            java.net.Socket("127.0.0.1", port).use { it.soTimeout = 5000; it.getInputStream().readBytes().toString(Charsets.UTF_8) }
+        }
+        assertEquals(listOf("hi", "hi", "hi"), List(3) { load() }.map { it.get(10, java.util.concurrent.TimeUnit.SECONDS) })
+        assertTrue(mac.upgrades.toString(), mac.upgrades.single().contains(ecOpenSsh(phone)))
+        assertEquals(false, s.pages.shown.value.single().forwardRefused)
+        dev.close()
+    }
+
+    @Test fun aForwardTheMacStillRefusesSaysSoWithoutAskingAgain() {
+        mac.oldKeyOptions = true
+        mac.upgradeReply = "current"
+        val s = leading()
+        pageRequest("FT", """{"forwarded":{"_0":"http://localhost:3000/"}}""")
+        mac.awaitPresent { it.contains("page.state") }
+        val port = s.pages.shown.value.single().forward!!.port
+        repeat(2) { java.net.Socket("127.0.0.1", port).use { it.soTimeout = 5000; assertEquals(-1, it.getInputStream().read()) } }
+        assertEquals(1, mac.upgrades.size)
+        s.pages.report(pageId) { it.copy(load = "failed", error = "net::ERR_EMPTY_RESPONSE") }
+        mac.awaitPresent { it.contains("does not let this phone forward") }
+    }
+
+    // dev-сервер просто не запущен: ключ на маке ни при чём
+    @Test fun aDeadDevServerDoesNotTouchTheKey() {
+        val s = leading()
+        val free = java.net.ServerSocket(0).use { it.localPort }
+        pageRequest("FT", """{"forwarded":{"_0":"http://localhost:$free/"}}""")
+        mac.awaitPresent { it.contains("page.state") }
+        java.net.Socket("127.0.0.1", s.pages.shown.value.single().forward!!.port).use { it.soTimeout = 5000; assertEquals(-1, it.getInputStream().read()) }
+        assertEquals(0, mac.upgrades.size)
+        assertEquals(false, s.pages.shown.value.single().forwardRefused)
+    }
+
     @Test fun aLinkToTheMacsLoopbackOpensThroughSshAndTheMacNeverHearsOfIt() {
         // a phone browser would look for localhost on the phone; a page the Mac never offered must not be reported to it
         val s = leading()

@@ -60,6 +60,13 @@ class FakeMac : AutoCloseable {
     /** Ответ redeem: строки stdout. */
     var redeemReplies = listOf("""{"confirm":"123456","expires":1}""", """{"added":true,"phone":{"id":"abc","name":"x","paired":"2026-12-17"}}""")
     var redeemCalls = 0
+    /** Связь рвётся, когда ключ уже принят, а ответ не ушёл. */
+    @Volatile var redeemDrop = false
+    /** Строка ключа старше пробросов (`restrict,pty`); права sshd читает при входе. */
+    @Volatile var oldKeyOptions = false
+    private val oldLogins: MutableSet<org.apache.sshd.common.session.Session> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    val upgrades = java.util.concurrent.CopyOnWriteArrayList<String>()
+    @Volatile var upgradeReply = "changed"
     /** Подписка: что делать после ответа снапшотом (пусто — держать поток). */
     @Volatile var catalogOut: ((String) -> Unit)? = null
     @Volatile var closeCatalog: (() -> Unit)? = null
@@ -126,7 +133,8 @@ class FakeMac : AutoCloseable {
         keyPairProvider = KeyPairProvider.wrap(hostKey)
         passwordAuthenticator = null
         keyboardInteractiveAuthenticator = null
-        setPublickeyAuthenticator { _, key, _ ->
+        setPublickeyAuthenticator { _, key, session ->
+            if (oldKeyOptions) oldLogins += session
             authAttempts.incrementAndGet()
             PublicKeyEntry.toString(key) in allowed
         }
@@ -134,7 +142,7 @@ class FakeMac : AutoCloseable {
         // как sshd мака с permitopen: direct-tcpip только к loopback
         forwardingFilter = object : org.apache.sshd.server.forward.ForwardingFilter by org.apache.sshd.server.forward.RejectAllForwardingFilter.INSTANCE {
             override fun canConnect(type: org.apache.sshd.server.forward.TcpForwardingFilter.Type, address: org.apache.sshd.common.util.net.SshdSocketAddress, session: org.apache.sshd.common.session.Session) =
-                address.hostName in setOf("localhost", "127.0.0.1", "::1")
+                address.hostName in setOf("localhost", "127.0.0.1", "::1") && session !in oldLogins
         }
         start()
     }
@@ -183,7 +191,8 @@ class FakeMac : AutoCloseable {
                         command.contains("page-attach") || command.contains("sidebar panel attach") -> { pageAttaches += command; write(pageAttachReply); exit.onExit(if (pageAttachReply.contains("\"ok\":true")) 0 else 1) }
                         command.contains("page-serve") -> pageServe()
                         command.contains("zmx present") -> present()
-                        command.contains("phone redeem") -> redeem()
+                        command.contains("phone redeem") -> redeem(channel)
+                        command.contains("phone upgrade") -> { upgrades += command; if (upgradeReply == "changed") oldKeyOptions = false; write(upgradeReply); exit.onExit(0) }
                         command.contains("catalog subscribe") -> catalog()
                         command.contains("' 'attach' '") -> attach(channel, env)
                         command.contains("' 'screen' '") -> screenReply?.let { write(it); exit.onExit(0) } ?: exit.onExit(1)
@@ -204,12 +213,13 @@ class FakeMac : AutoCloseable {
 
         private fun write(line: String) { synchronized(output) { output.write((line + "\n").toByteArray()); output.flush() } }
 
-        private fun redeem() {
+        private fun redeem(channel: ChannelSession) {
             redeemCalls++
             val req = input.readBytes().toString(Charsets.UTF_8)
             val key = Regex("\"key\":\"([^\"]+)\"").find(req)!!.groupValues[1]
             val entry = AuthorizedKeyEntry.parseAuthorizedKeyEntry(key)
             allowed += entry.keyType + " " + Base64.getEncoder().encodeToString(entry.keyData)
+            if (redeemDrop) { channel.session.close(true); return }
             redeemReplies.forEach { write(it) }
             exit.onExit(if (redeemReplies.any { it.contains("\"confirmed\":false") }) 1 else 0)
         }

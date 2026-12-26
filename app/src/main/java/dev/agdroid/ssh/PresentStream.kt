@@ -319,6 +319,8 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
         val state: Presentation.PageState,
         /** Проброс dev-сервера: WebView грузит [PhoneForward.url], маку уходит адрес с его портом. */
         val forward: PhoneForward? = null,
+        /** Мак не дал проброс и после обновления ключа. */
+        val forwardRefused: Boolean = false,
     )
 
     @Volatile var enabled = false
@@ -342,6 +344,32 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
         }
     }
 
+    private val upgradeLock = Object()
+    /** Соединение, на котором мак уже ответил, что обновлять ключ нечем: второй раз не спрашиваем. */
+    @Volatile private var notUpgraded: HostConnection? = null
+    /** Соединения с прежними правами: на них ещё могут жить каналы других страниц. */
+    private val retired = java.util.concurrent.CopyOnWriteArrayList<HostConnection>()
+
+    /** Канал к dev-серверу. Отказ мака один раз обновляет ключ телефона, и канал открывается на новом соединении (iOS `PanePages.refused`). */
+    private fun tunnel(page: String, host: String, port: Int): PhoneForward.Tunnel {
+        val c = host()
+        return try { c.tunnel(host, port) } catch (e: ForwardRefused) {
+            try { if (upgraded(c)) host().tunnel(host, port) else throw e } catch (e: ForwardRefused) {
+                update(page) { it.copy(forwardRefused = true) }
+                throw e
+            }
+        }
+    }
+
+    /** Страница открывает несколько соединений сразу, и отказ получает каждое: мак просим один раз. */
+    private fun upgraded(refused: HostConnection): Boolean = synchronized(upgradeLock) {
+        if (notUpgraded === refused) return false
+        if (conn !== refused) return true
+        val ok = runCatching { refused.upgradeKey() }.getOrDefault(false)
+        if (ok) { retired += refused; synchronized(connLock) { if (conn === refused) conn = null } } else notUpgraded = refused
+        ok
+    }
+
     fun request(f: Frame.PageRequest, leading: Boolean, pane: String) {
         fun reject(reason: String) = send(Presentation.pageRejected(gen, f.pageId, f.offer, reason))
         val page = f.page
@@ -359,7 +387,7 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
         page!!
         val forward = (page.source as? PageSource.Forwarded)?.let { src ->
             PhoneForward.start(src.url) { host, port ->
-                host().tunnel(host, port)
+                tunnel(page.page, host, port)
             } ?: return reject(if (dev.agdroid.core.ForwardedPage.of(src.url) == null) "invalid url" else "no free local port for the page's forward")
         }
         val first = Presentation.PageState(page.page, f.offer)
@@ -394,10 +422,10 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
     fun dropLink() { link = null }
 
     private fun showLink(url: String, hidden: Boolean): Boolean {
-        val forward = PhoneForward.start(url) { host, port ->
-            host().tunnel(host, port)
-        } ?: return false
         val id = java.util.UUID.randomUUID().toString()
+        val forward = PhoneForward.start(url) { host, port ->
+            tunnel(id, host, port)
+        } ?: return false
         val page = PresentationPage(id, "", url, PageSource.Forwarded(url), javascript = true, navigation = true, browse = true, persistent = true)
         val old = synchronized(lock) {
             val last = _shown.value.filter { it.slot == LINK }
@@ -457,7 +485,10 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
     fun report(page: String, change: (Presentation.PageState) -> Presentation.PageState) {
         var out: Presentation.PageState? = null
         var own = false
-        update(page) { s -> val n = change(s.state); if (n != s.state) out = n; own = s.slot == LINK; s.copy(state = n) }
+        update(page) { s ->
+            val n = change(s.state).let { if (s.forwardRefused && it.load == "failed") it.copy(error = "the host does not let this phone forward to the page") else it }
+            if (n != s.state) out = n; own = s.slot == LINK; s.copy(state = n)
+        }
         if (own) out?.let { n -> link = link?.copy(hidden = n.hidden) } else out?.let { send(Presentation.pageState(gen, it)) }
     }
 
@@ -493,10 +524,15 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
     }
 
     /** Приложение в фоне: соединение отпускаем, следующая страница откроет своё. */
-    fun rest() { runCatching { conn?.close() } }
+    fun rest() { dropConnections() }
+
+    private fun dropConnections() {
+        runCatching { conn?.close() }
+        retired.forEach { c -> runCatching { c.close() }; retired -= c }
+    }
 
     /** Без [connLock]: закрытый сокет и прерывает того, кто под ним ждёт. */
-    fun close() { closed = true; takeDown(); runCatching { conn?.close() } }
+    fun close() { closed = true; takeDown(); dropConnections() }
 
     companion object {
         /** Слот страницы, открытой ссылкой на телефоне. */

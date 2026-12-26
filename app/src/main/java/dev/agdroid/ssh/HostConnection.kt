@@ -26,6 +26,9 @@ sealed interface HostCheck {
 class HostKeyMismatch(override val text: UiText, val presented: String = "") : IOException(text.toString()), HasUiText
 class KeyRefused : IOException("phone key refused"), HasUiText { override val text = UiText.of(R.string.key_refused) }
 
+/** Мак запрещает пробросы этому входу: строка ключа телефона на нём старше страниц dev-серверов. */
+class ForwardRefused(cause: Throwable) : IOException(cause)
+
 /** Мак принял соединение и замолчал: команда не ответила в срок. */
 class NoAnswer : IOException("no answer in time"), HasUiText { override val text = UiText.of(R.string.mac_no_answer) }
 
@@ -36,7 +39,8 @@ val Throwable.waitsForUser get() = this is KeyRefused || this is HostKeyMismatch
  * Одно ssh-соединение с маком; на каждую команду свой канал (docs/protocol/01 §1).
  * Ключ предлагается ровно один раз и только publickey: повторные отказы OpenSSH наказывает блокировкой.
  */
-class HostConnection private constructor(private val conn: Connection, private val socket: java.net.Socket?, val hostKey: String) : AutoCloseable {
+class HostConnection private constructor(private val conn: Connection, private val socket: java.net.Socket?, val hostKey: String,
+    private val phoneKey: java.security.PublicKey?) : AutoCloseable {
 
     companion object {
         private const val CONNECT_TIMEOUT_MS = 10_000
@@ -82,7 +86,7 @@ class HostConnection private constructor(private val conn: Connection, private v
                 throw e
             }
             if (!ok) { conn.close(); throw KeyRefused() }
-            return HostConnection(conn, socket, presented)
+            return HostConnection(conn, socket, presented, when (auth) { is Auth.Signer -> auth.proxy.publicKey; is Auth.Key -> auth.keyPair.public })
         }
     }
 
@@ -155,9 +159,24 @@ class HostConnection private constructor(private val conn: Connection, private v
      */
     private fun wire(command: String) = String(command.toByteArray(Charsets.UTF_8), Charsets.ISO_8859_1)
 
+    /**
+     * Просит мак дать строке ключа, которым вошли, нынешние права (iOS `HostLink.upgradeKey`); true — строка изменилась.
+     * sshd читает их при входе: действуют они только на новом соединении.
+     */
+    fun upgradeKey(): Boolean {
+        val key = phoneKey as? java.security.interfaces.ECPublicKey ?: return false
+        val line = "ecdsa-sha2-nistp256 " + Base64.getEncoder().encodeToString(
+            com.trilead.ssh2.signature.ECDSASHA2Verify.ECDSASHA2NISTP256Verify.get().encodePublicKey(key))
+        val r = run(Remote.agtermctl("phone upgrade --key " + Remote.shQuote(line)))
+        return r.status == 0 && r.stdout.trim() == "changed"
+    }
+
     /** Канал `direct-tcpip` к [host]:[port] на стороне мака (проброс dev-сервера, 04 §6). */
     fun tunnel(host: String, port: Int): PhoneForward.Tunnel {
-        val f = conn.createLocalStreamForwarder(host, port)
+        val f = try { conn.createLocalStreamForwarder(host, port) } catch (e: IOException) {
+            // причину отказа sshlib отдаёт только текстом
+            throw if ("SSH_OPEN_ADMINISTRATIVELY_PROHIBITED" in e.message.orEmpty()) ForwardRefused(e) else e
+        }
         return object : PhoneForward.Tunnel {
             override val input = f.inputStream
             override val output = f.outputStream

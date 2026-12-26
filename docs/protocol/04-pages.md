@@ -676,6 +676,7 @@ Android: WebView PDF не показывает. Варианты: `android.graph
 - Пробрасывается только loopback-назначение (`PhoneForward.binds`); слушатель только на loopback телефона.
 - На маке разрешает sshd через опции ключа телефона: `restrict,pty,port-forwarding,permitopen="localhost:*",permitopen="127.0.0.1:*",permitopen="[::1]:*",permitlisten=…`
   (`Core/AuthorizedPhones.swift:105-111`). Старые ключи с `restrict,pty` (legacy) проброс не дают.
+  agdroid на отказ `administratively prohibited` один раз шлёт `phone upgrade --key` и повторяет канал на новом соединении (`PanePages.tunnel`).
 - Отказ sshd (`SSH_OPEN_ADMINISTRATIVELY_PROHIBITED`, код 1) → iPhone один раз делает `agtermctl phone upgrade --key <своя строка ключа>`
   (one-shot, `Core/RemoteSession.swift:116-118`; `iOS/Connection/HostLink.swift:206-225`). Ответ `changed` → переподключение
   (sshd применяет опции только при новом входе); `current`/ошибка → страница с закреплённой ошибкой «the host does not let

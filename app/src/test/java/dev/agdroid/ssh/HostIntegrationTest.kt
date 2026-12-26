@@ -38,7 +38,9 @@ class HostIntegrationTest {
 
     private inner class TestPhoneKey(val kp: KeyPair) : PhoneKey {
         val prepared = mutableListOf<Boolean>()
+        var locked = false
         override fun prepare(fresh: Boolean) { prepared += fresh }
+        override fun unlock() { if (locked) throw PresenceNeeded() }
         override fun publicLine(comment: String) = ecOpenSsh(kp) + " " + comment
         override fun auth() = HostConnection.Auth.Key(kp)
     }
@@ -100,6 +102,51 @@ class HostIntegrationTest {
         } catch (e: HostKeyMismatch) { assertEquals(dev.agdroid.R.string.pair_other_server, e.text.id) } // не «ключ мака сменился»
         assertEquals(0, mac.redeemCalls)
         assertEquals(0, mac.authAttempts.get()) // до ключа телефона дело не дошло
+    }
+
+    // код одноразовый: отказ от отпечатка тратил его, и на маке приходилось делать новый
+    @Test fun aDeclinedFingerprintLeavesTheCodeUnspent() {
+        val key = TestPhoneKey(phone).apply { locked = true }
+        val last = Pairer.Last()
+        try { Pairer(MemoryHosts(), "Test Phone", key, last).pair(inviteCode()) {}; fail() } catch (e: PresenceNeeded) {}
+        assertEquals(0, mac.authAttempts.get())
+        key.locked = false
+        Pairer(MemoryHosts(), "Test Phone", key, last).pair(inviteCode()) {}
+        assertEquals(listOf(true, false), key.prepared)
+    }
+
+    // мак принял ключ, а ответ потерялся: код потрачен, и сопряжение с новым ключом не удалось бы уже никогда
+    @Test fun aLostAnswerIsSettledByThePhonesOwnKey() {
+        mac.redeemDrop = true
+        mac.mute = { "version" in it } // и вид хоста узнать не вышло: хост всё равно сопряжён
+        val hosts = MemoryHosts()
+        val host = Pairer(hosts, "Test Phone", TestPhoneKey(phone), answerMs = 500).pair(inviteCode()) {}
+        assertEquals(listOf(host), hosts.all())
+        assertEquals("unknown", host.kind)
+    }
+
+    @Test fun aSpentCodePairsAgainWithTheKeyTheMacAlreadyTook() {
+        val code = inviteCode()
+        val invite = mac.allowed.single()
+        val key = TestPhoneKey(phone)
+        val last = Pairer.Last()
+        val left = MemoryHosts()
+        val first = Pairer(left, "Test Phone", key, last)
+        // ушли с экрана, пока на маке подтверждали: хост не появляется
+        try { first.pair(code) { if (it is Pairer.Step.Confirm) first.cancel() }; fail() } catch (e: java.util.concurrent.CancellationException) {}
+        assertTrue(left.all().isEmpty())
+        mac.allowed -= invite
+        val hosts = MemoryHosts()
+        Pairer(hosts, "Test Phone", key, last).pair(code) {}
+        assertEquals(1, hosts.all().size)
+        assertEquals(listOf(true, false), key.prepared)
+    }
+
+    // мак замолчал: экран крутил ожидание без конца
+    @Test(timeout = 15_000) fun aSilentMacEndsThePairing() {
+        mac.mute = { "redeem" in it }
+        try { Pairer(MemoryHosts(), "Test Phone", TestPhoneKey(phone), answerMs = 300).pair(inviteCode()) {}; fail() }
+        catch (e: Pairer.Failed) { assertEquals(UiText.of(R.string.pair_no_answer), e.text) }
     }
 
     @Test fun declinedPairingIsReported() {

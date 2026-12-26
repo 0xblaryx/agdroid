@@ -313,6 +313,8 @@ fun PageWeb(
     again: Int = 0,
     /** Канал страницы жив. Без него «назад» и «обновить» заменили бы страницу ошибкой. */
     online: Boolean = true,
+    /** Причина понятнее той, что скажет WebView. */
+    failure: String? = null,
 ) {
     if (page.source is PageSource.Pdf) return key(again) { PdfPages(page.source.path, fetch, modifier, control, onLoad) }
     if (page.source is PageSource.Text) {
@@ -486,7 +488,7 @@ fun PageWeb(
                             // у документа из loadData WebView подставляет в заголовок адрес («about:blank»): это не заголовок
                             // без <title> WebView отдаёт адрес (у своего хоста — без схемы): это не заголовок.
                             // Markdown со ссылками называем текущим файлом, как строку в полосе.
-                            val title = view.title?.takeIf { it.isNotBlank() && it != "about:blank" && it != url && !it.startsWith("https://$origin") && !it.startsWith(origin) }
+                            val title = view.title?.takeIf { it.isNotBlank() && it != "about:blank" && it != url && it.trimEnd('/') != url.orEmpty().substringAfter("://").trimEnd('/') && !it.startsWith("https://$origin") && !it.startsWith(origin) }
                                 ?: if (links != null) address(url)?.substringAfterLast('/') else null
                             if (error == null) onLoad(WebLoad("loaded", title, canGoBack = canBack, canGoForward = canForward), address(url))
                         }
@@ -541,7 +543,7 @@ fun PageWeb(
                 Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(24.dp).testTag("page-error"),
                     verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(stringResource(R.string.page_load_failed), style = MaterialTheme.typography.titleMedium)
-                    Text(error.orEmpty(), Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(failure ?: error.orEmpty(), Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Button(onClick = { error = null; control.reloadOriginal() }, Modifier.padding(top = 16.dp)) { Text(stringResource(R.string.page_reload)) }
                 }
             } else if (loading) {

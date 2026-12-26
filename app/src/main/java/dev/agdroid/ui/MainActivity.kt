@@ -483,6 +483,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
     }
 
+    /** Переживает уход с экрана: тем же кодом пробуют ещё раз. */
+    private val lastPairing = Pairer.Last()
+
     @Composable
     private fun AddHostContent(onDone: (Host) -> Unit) {
         var code by remember { mutableStateOf("") }
@@ -499,14 +502,19 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false,
                 capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.None))
 
+        // ушли с экрана — сопряжение не должно открыть хост поверх того, куда ушли
+        var pairer by remember { mutableStateOf<Pairer?>(null) }
+        DisposableEffect(Unit) { onDispose { pairer?.cancel() } }
         val focus = androidx.compose.ui.platform.LocalFocusManager.current
         fun start(text: String) {
             focus.clearFocus() // ответ — под полем, клавиатура закрыла бы его
             val parsed = try { PairingCode.parse(text) } catch (e: PairingCode.Error) { status = e.text.get(this@MainActivity); return }
             busy = true
+            status = ""
+            val attempt = Pairer(store, name.ifEmpty { pairingName() }.ifEmpty { "android" }, last = lastPairing).also { pairer = it }
             thread {
                 try {
-                    val host = Pairer(store, name.ifEmpty { pairingName() }.ifEmpty { "android" }).pair(parsed) { step ->
+                    val host = attempt.pair(parsed) { step ->
                         runOnUiThread {
                             status = when (step) {
                                 Pairer.Step.Connecting -> getString(R.string.pair_connecting, parsed.host)
@@ -515,7 +523,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                             }
                         }
                     }
-                    runOnUiThread { busy = false; onDone(host) }
+                    runOnUiThread { busy = false; if (!attempt.cancelled) onDone(host) }
                 } catch (e: Exception) {
                     runOnUiThread { busy = false; status = getString(R.string.failed_with, UiText.from(e).get(this@MainActivity)) }
                 }

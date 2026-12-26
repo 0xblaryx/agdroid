@@ -91,6 +91,12 @@ object DeviceKey {
     /** Подпись для SSH: sshlib упакует подпись Keystore в формат `ecdsa-sha2-nistp256`. */
     fun auth(presence: Boolean = true) = HostConnection.Auth.Signer(signatureProxy(presence))
 
+    /** Подтверждение личности и пробная подпись: ключ готов войти на хост ещё до того, как потрачен код сопряжения. */
+    fun unlock() {
+        gate.reset() // человек сам нажал «подключить»: прошлый отказ не в счёт
+        signatureProxy(presence = true).sign(ByteArray(32), "SHA-256")
+    }
+
     private fun signatureProxy(presence: Boolean): SignatureProxy {
         val alias = if (presence) ALIAS else LEGACY
         return object : SignatureProxy(publicKey(alias)) {

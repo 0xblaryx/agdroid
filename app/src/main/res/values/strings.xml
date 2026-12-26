@@ -59,6 +59,7 @@
     <string name="pair_already">This host is already added: %1$s</string>
     <string name="pair_declined">Pairing was declined on the Mac</string>
     <string name="pair_refused">The Mac refused: %1$s</string>
+    <string name="pair_code_spent">The Mac no longer takes this code: it was used, expired or cancelled. Show a new one on the Mac.</string>
     <string name="pair_no_answer">The Mac did not answer the pairing (code used or expired?)</string>
     <string name="code_not_agterm">This is not an agterm pairing code</string>
     <string name="code_malformed">The code is damaged: %1$s</string>
@@ -193,6 +194,7 @@
     <string name="page_unsupported">The phone cannot show this kind of page yet (%1$s). Open it on the Mac.</string>
     <string name="page_open_browser">Open in browser?</string>
     <string name="page_stopped">The page stopped: the phone ran low on memory</string>
+    <string name="page_forward_refused">This Mac does not let the phone open pages of its dev servers. If agterm on it is older than this app needs, update it.</string>
     <string name="page_load_failed">The page could not be loaded</string>
     <string name="page_reload">Reload</string>
     <string name="page_back">Back</string>
