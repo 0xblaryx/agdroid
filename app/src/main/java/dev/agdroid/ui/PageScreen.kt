@@ -64,6 +64,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -216,10 +217,11 @@ data class WebLoad(val load: String, val title: String? = null, val error: Strin
 class PageControl {
     internal var web: WebView? = null
     internal var reloadOriginal: (() -> Unit)? = null
-    fun back() = web?.goBack()
-    fun forward() = web?.goForward()
-    fun reload() { web?.reload() ?: reloadOriginal?.invoke() }
-    fun reloadOriginal() = reloadOriginal?.invoke()
+    internal var pinned: Boolean = false
+    fun back() { if (!pinned) web?.goBack() }
+    fun forward() { if (!pinned) web?.goForward() }
+    fun reload() { if (!pinned) web?.reload() ?: reloadOriginal?.invoke() }
+    fun reloadOriginal() { if (!pinned) reloadOriginal?.invoke() }
 }
 
 /** Текстовая страница: экранированный текст, строки с якорями, прокрутка к [line]. */
@@ -276,6 +278,12 @@ fun PageWeb(
     barsHidden: Boolean = false,
     /** Системное «назад» сначала листает историю страницы (iOS #1399); у страницы панели и скрытой — нет: список и терминал над ней. */
     takesBack: Boolean = true,
+    /** Счётчик повторного открытия исходного адреса (например, после `phone upgrade` → `changed`). */
+    reloadTrigger: Int = 0,
+    /** Закреплённая ошибка страницы (iOS `pinFailure`): скрывает WebView и не даёт перезагружать. */
+    pinnedError: String? = null,
+    /** Ключ временного WebView-профиля (по открытию в PaneOverlay, по UUID для одиночного экрана). */
+    profileKey: String = page.page,
 ) {
     if (page.source is PageSource.Pdf) return PdfPages(page.source.path, fetch, modifier, onLoad)
     if (page.source is PageSource.Text) {
@@ -290,8 +298,8 @@ fun PageWeb(
     var outside by remember { mutableStateOf<Uri?>(null) }
     var canBack by remember { mutableStateOf(false) }
     var canForward by remember { mutableStateOf(false) }
-    // включён только пока есть куда листать: иначе predictive back показал бы уход со страницы, а не случилось бы ничего
-    androidx.activity.compose.BackHandler(enabled = takesBack && canBack) { web?.goBack() }
+    // включён только пока есть куда листать и ошибка не закреплена: под закреплённым отказом WebView снят
+    androidx.activity.compose.BackHandler(enabled = takesBack && canBack && pinnedError == null) { web?.goBack() }
     val origin = PageOrigin.host(page.page)
     val firstHost = (page.source as? PageSource.Url)?.let { Uri.parse(it.url).host }
     val assets = remember { { name: String -> ctx.assets.open(name).bufferedReader().use { it.readText() } } }
@@ -322,39 +330,154 @@ fun PageWeb(
     }
 
     val bars = rememberUpdatedState(onBars)
+    val isPinned = rememberUpdatedState(pinnedError != null)
+    val isStillOpen = rememberUpdatedState(stillOpen)
+    val isTop = rememberUpdatedState(takesBack)
+    var resetBarSignal by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var releaseBarSignal by remember { mutableStateOf<(() -> Unit)?>(null) }
+    control.pinned = pinnedError != null
+    // Очистка временного профиля привязана к конкретному открытию (profileKey), а не к AndroidView: при закреплённом
+    // отказе WebView снимается раньше закрытия, пока stillOpen() ещё true
+    DisposableEffect(profileKey, page.persistent) {
+        onDispose {
+            if (!page.persistent && !isStillOpen.value()) PageProfiles.drop(profileKey)
+        }
+    }
+    LaunchedEffect(web, takesBack) {
+        resetBarSignal?.invoke()
+        if (!takesBack) web?.clearFocus()
+    }
+    LaunchedEffect(pinnedError) {
+        if (pinnedError != null) {
+            outside = null
+            canBack = false
+            canForward = false
+            // Снимаем фокус только со своего уходящего WebView и возвращаем панели только если этот слот верхний
+            web?.clearFocus()
+            if (isTop.value) bars.value?.invoke(false)
+        }
+    }
     Column(modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth().background(Color(android.graphics.Color.parseColor(colors.background)))) {
+            if (pinnedError != null) {
+                // Поглощаем касания только на верхнем видимом слоте, чтобы скрытый слот не перехватывал касания
+                Column(
+                    Modifier.fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                        .then(if (takesBack) Modifier.pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                            }
+                        } else Modifier)
+                        .padding(24.dp)
+                        .testTag("page-error"),
+                    verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(stringResource(R.string.page_load_failed), style = MaterialTheme.typography.titleMedium)
+                    Text(pinnedError, Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            } else {
             AndroidView(modifier = Modifier.fillMaxSize().testTag("page-web"), factory = { c ->
                 WebView(c).apply {
-                    PageProfiles.attach(this, page.page, page.persistent)
+                    layoutParams = android.view.ViewGroup.LayoutParams(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    PageProfiles.attach(this, profileKey, page.persistent)
                     val scroll = dev.agdroid.core.ScrollBars((24 * c.resources.displayMetrics.density).toInt())
-                    var told = false
-                    fun tell(hidden: Boolean) { if (hidden != told) { told = hidden; bars.value?.invoke(hidden) } }
+                    var told: Boolean? = null
+                    fun tell(hidden: Boolean) {
+                        if (!isTop.value) return
+                        if (hidden != told) { told = hidden; bars.value?.invoke(hidden) }
+                    }
                     // считается только прокрутка пальцем и её инерция: загрузка, якорь и смена размера страницы тоже двигают её.
                     // Панели меняются, когда палец отпущен: WebView, которому меняют размер под пальцем, сбрасывает прокрутку,
                     // и панели прыгали бы туда-сюда
                     var touching = false
                     var lifted = Long.MIN_VALUE / 2
                     var lastHeight = -1
+                    var gestureEpoch = 0
+                    var downEpoch = -1
+                    var tapEpoch = -1
+                    var released = false
+                    // картинку обычно не прокрутить: панели прячет и возвращает нажатие; при смене владения слотом,
+                    // ACTION_CANCEL или закрытии страницы сбрасываем детектор, чтобы mPreviousUpEvent или отложенный
+                    // single-tap не задели следующую страницу
+                    fun makeTaps(): android.view.GestureDetector? = if (page.source !is PageSource.Image) null else
+                        android.view.GestureDetector(c, object : android.view.GestureDetector.SimpleOnGestureListener() {
+                            override fun onDown(e: android.view.MotionEvent): Boolean {
+                                tapEpoch = if (!released && isTop.value) gestureEpoch else -1
+                                return false
+                            }
+                            override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean {
+                                if (!released && isTop.value && tapEpoch == gestureEpoch && bars.value != null) tell(scroll.toggle())
+                                return false
+                            }
+                        })
+                    var taps = makeTaps()
+                    fun resetTaps(recreate: Boolean = true) {
+                        val old = taps ?: return
+                        val now = android.os.SystemClock.uptimeMillis()
+                        val cancel = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+                        old.onTouchEvent(cancel)
+                        cancel.recycle()
+                        taps = if (recreate && !released) makeTaps() else null
+                    }
+                    resetBarSignal = {
+                        gestureEpoch++
+                        downEpoch = -1
+                        tapEpoch = -1
+                        told = null
+                        scroll.show()
+                        touching = false
+                        lifted = Long.MIN_VALUE / 2
+                        resetTaps(recreate = true)
+                    }
+                    releaseBarSignal = {
+                        released = true
+                        gestureEpoch++
+                        downEpoch = -1
+                        tapEpoch = -1
+                        resetTaps(recreate = false)
+                    }
                     fun byUser() = touching || android.os.SystemClock.uptimeMillis() - lifted < 1500
                     setOnScrollChangeListener { v, _, y, _, oldY ->
                         val resized = v.height != lastHeight
                         lastHeight = v.height
-                        if (bars.value != null && byUser() && !resized) scroll.scrolled(y, y - oldY).let { if (!touching) tell(it) }
+                        if (isTop.value && bars.value != null && byUser() && !resized) scroll.scrolled(y, y - oldY).let { if (!touching) tell(it) }
                     }
-                    // картинку обычно не прокрутить: панели прячет и возвращает нажатие
-                    val taps = if (page.source !is PageSource.Image) null else android.view.GestureDetector(c, object : android.view.GestureDetector.SimpleOnGestureListener() {
-                        override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean { if (bars.value != null) tell(scroll.toggle()); return false }
-                    })
                     setOnTouchListener { _, e ->
-                        when (e.actionMasked) {
-                            android.view.MotionEvent.ACTION_DOWN -> touching = true
-                            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
-                                touching = false; lifted = android.os.SystemClock.uptimeMillis()
-                                if (bars.value != null) tell(scroll.hidden)
-                            }
+                        if (!isTop.value) {
+                            touching = false
+                            downEpoch = -1
+                            return@setOnTouchListener false
                         }
-                        taps?.onTouchEvent(e); false
+                        val ownedGesture: Boolean
+                        when (e.actionMasked) {
+                            android.view.MotionEvent.ACTION_DOWN -> {
+                                touching = true
+                                downEpoch = gestureEpoch
+                                ownedGesture = true
+                            }
+                            android.view.MotionEvent.ACTION_UP -> {
+                                ownedGesture = downEpoch == gestureEpoch
+                                touching = false
+                                downEpoch = -1
+                                if (ownedGesture) {
+                                    lifted = android.os.SystemClock.uptimeMillis()
+                                    if (bars.value != null) tell(scroll.hidden)
+                                }
+                            }
+                            android.view.MotionEvent.ACTION_CANCEL -> {
+                                ownedGesture = false
+                                touching = false
+                                downEpoch = -1
+                                resetTaps()
+                            }
+                            else -> ownedGesture = downEpoch == gestureEpoch
+                        }
+                        if (ownedGesture) taps?.onTouchEvent(e)
+                        false
                     }
                     // свой JS у markdown и текста (рендер и прокрутка), у HTML и ссылки — по флагу страницы, у документа — никогда
                     // мосту нужен JavaScript и у страницы без --js: её собственные скрипты держит политика (PageBridge.noScriptPolicy)
@@ -394,6 +517,7 @@ fun PageWeb(
                         }
 
                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                            if (isPinned.value) return true
                             val u = request.url
                             if (u.host == origin && links != null) {
                                 // чужая или не-.md ссылка под своим хостом: не переходим вовсе
@@ -409,6 +533,7 @@ fun PageWeb(
                         }
 
                         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                            if (isPinned.value) return
                             loading = true; error = null
                             onLoad(WebLoad("loading", canGoBack = view.canGoBack(), canGoForward = view.canGoForward()), address(url))
                         }
@@ -417,6 +542,7 @@ fun PageWeb(
                             canBack = view.canGoBack(); canForward = view.canGoForward()
                         }
                         override fun onPageFinished(view: WebView, url: String?) {
+                            if (isPinned.value) return
                             loading = false; canBack = view.canGoBack(); canForward = view.canGoForward()
                             // у документа из loadData WebView подставляет в заголовок адрес («about:blank»): это не заголовок
                             // без <title> WebView отдаёт адрес (у своего хоста — без схемы): это не заголовок.
@@ -426,12 +552,14 @@ fun PageWeb(
                             if (error == null) onLoad(WebLoad("loaded", title, canGoBack = canBack, canGoForward = canForward), address(url))
                         }
                         override fun onReceivedError(view: WebView, request: WebResourceRequest, e: WebResourceError) {
+                            if (isPinned.value) return
                             if (request.isForMainFrame) {
                                 error = e.description?.toString(); loading = false
                                 onLoad(WebLoad("failed", error = error, canGoBack = view.canGoBack(), canGoForward = view.canGoForward()), address(request.url.toString()))
                             }
                         }
                         override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, r: WebResourceResponse) {
+                            if (isPinned.value) return
                             if (request.isForMainFrame && request.url.host == origin) {
                                 error = "${r.statusCode} ${r.reasonPhrase}"; loading = false
                                 onLoad(WebLoad("failed", error = error), address(request.url.toString()))
@@ -470,19 +598,40 @@ fun PageWeb(
                     web = this
                     control.web = this
                 }
-            }, onRelease = { it.destroy(); if (!page.persistent && !stillOpen()) PageProfiles.drop(page.page) })
+            }, onRelease = {
+                releaseBarSignal?.invoke()
+                releaseBarSignal = null
+                if (web === it) web = null
+                if (control.web === it) control.web = null
+                it.destroy()
+            })
             if (error != null) {
-                Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(24.dp).testTag("page-error"),
-                    verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(stringResource(R.string.page_load_failed), style = MaterialTheme.typography.titleMedium)
-                    Text(error.orEmpty(), Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Button(onClick = { error = null; control.reloadOriginal() }, Modifier.padding(top = 16.dp)) { Text(stringResource(R.string.page_reload)) }
+                // Щит касаний лежит соседним слоем позади кнопки Reload, чтобы 1 px MOVE не отменял её клик в Compose
+                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).testTag("page-error")) {
+                    if (takesBack) {
+                        Box(Modifier.matchParentSize().pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) awaitPointerEvent().changes.forEach { it.consume() }
+                            }
+                        })
+                    }
+                    Column(
+                        Modifier.fillMaxSize().padding(24.dp),
+                        verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(stringResource(R.string.page_load_failed), style = MaterialTheme.typography.titleMedium)
+                        Text(error.orEmpty(), Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Button(onClick = { error = null; control.reloadOriginal() }, Modifier.padding(top = 16.dp).testTag("page-error-reload")) {
+                            Text(stringResource(R.string.page_reload))
+                        }
+                    }
                 }
             } else if (loading) {
                 CircularProgressIndicator(Modifier.align(Alignment.Center).testTag("page-loading"))
             }
+            }
         }
-        if (showNavigation && (page.source !is PageSource.Markdown || links != null) && !barsHidden) {
+        if (showNavigation && pinnedError == null && (page.source !is PageSource.Markdown || links != null) && !barsHidden) {
             BottomAppBar(Modifier.testTag("page-nav")) {
                 IconButton(onClick = { web?.goBack() }, enabled = canBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.page_back)) }
                 IconButton(onClick = { web?.goForward() }, enabled = canForward) { Icon(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.page_forward)) }
@@ -494,13 +643,17 @@ fun PageWeb(
     // Загрузка: заново только при смене страницы или темы. WebView — только из главного потока:
     // после IO корутина не обязана на него вернуться (E2E это поймал).
     var generation by remember { mutableStateOf(0) }
-    control.reloadOriginal = { error = null; generation++ }
-    LaunchedEffect(web, page.source, colors, generation) {
+    control.reloadOriginal = { if (!isPinned.value) { error = null; generation++ } }
+    LaunchedEffect(web, page.source, colors, generation, reloadTrigger) {
         val w = web ?: return@LaunchedEffect
+        if (pinnedError != null) return@LaunchedEffect
         val base = "https://$origin/"
         try {
             when (val s = page.source) {
-                is PageSource.Url -> withContext(Dispatchers.Main) { w.loadUrl(s.url) }
+                is PageSource.Url -> withContext(Dispatchers.Main) {
+                    if (reloadTrigger > 0) { error = null; loading = true; w.stopLoading() }
+                    w.loadUrl(s.url)
+                }
                 is PageSource.File -> withContext(Dispatchers.Main) { w.loadUrl(PageOrigin.url(page.page, s.path)) }
                 is PageSource.Markdown -> if (links != null) {
                     // со ссылками — настоящая навигация: каждый .md собирает перехват, история и «назад» у WebView
@@ -543,7 +696,7 @@ fun PageWeb(
         }
     }
 
-    outside?.let { u ->
+    if (pinnedError == null) outside?.let { u ->
         AlertDialog(onDismissRequest = { outside = null },
             title = { Text(stringResource(R.string.page_open_browser)) }, text = { Text(u.toString()) },
             confirmButton = { TextButton(onClick = { outside = null; runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, u)) } }) { Text(stringResource(R.string.open)) } },

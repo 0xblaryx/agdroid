@@ -9,7 +9,6 @@ import java.io.IOException
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -26,8 +25,8 @@ fun HostConnection.pageClaim(args: String): PageAttach.Result = try {
 }
 
 /** Канал файлов страницы по токену: `exec agtermctl session overlay page-serve <token>`, без pty (04 §4.1). */
-fun HostConnection.pageServe(token: String, onClosed: () -> Unit = {}): PageServeClient =
-    PageServeClient(open(Remote.agtermctl("session overlay page-serve ${Remote.shQuote(token)}")), onClosed)
+fun HostConnection.pageServe(token: String, beforeExec: () -> Boolean = { true }, onClosed: () -> Unit = {}): PageServeClient =
+    PageServeClient(open(Remote.agtermctl("session overlay page-serve ${Remote.shQuote(token)}"), beforeExec = beforeExec), onClosed)
 
 /**
  * Клиент канала `page-serve`: [fetch] просит файл по абсолютному пути на маке и ждёт ответ целиком.
@@ -51,14 +50,23 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
     /** Ответ на `log.tail`: null — файл не менялся с [stamp]. */
     class LogRead(val stamp: kotlinx.serialization.json.JsonObject, val offset: Long, val bytes: ByteArray)
 
+    private class SlotPool(val max: Int) {
+        val lock = Object()
+        var used = 0
+    }
+
     private val out: OutputStream = session.stdin
+    private val stateLock = Any()
+    private val writeLock = Any()
     private val nextId = AtomicInteger(1)
     private val pending = ConcurrentHashMap<Int, Pending>()
-    private val inFlight = Semaphore(MAX_IN_FLIGHT)
+    private val inFlight = SlotPool(MAX_IN_FLIGHT)
     // у мака у bridge свои 8 мест: запрос, который ждёт человека на маке, не держит загрузку файлов
-    private val bridges = Semaphore(MAX_IN_FLIGHT)
+    private val bridges = SlotPool(MAX_IN_FLIGHT)
     @Volatile var closed = false
         private set
+    /** Тестовый хук внутри `writeLock` прямо перед сетевой записью (проверка неблокирующего `retire()`). */
+    @Volatile internal var onBeforeWrite: (() -> Unit)? = null
 
     init {
         thread(name = "page-serve", isDaemon = true) {
@@ -82,8 +90,7 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
                 }
             } catch (_: Exception) {
             } finally {
-                closed = true
-                pending.keys.toList().forEach { id -> pending[id]?.error = "channel closed"; finish(id) }
+                retire()
                 runCatching { session.close() }
                 onClosed()
             }
@@ -91,6 +98,21 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
     }
 
     private fun finish(id: Int) { pending.remove(id)?.done?.countDown() }
+
+    /**
+     * Логически закрывает клиент синхронно под коротким [stateLock] (без ожидания сетевого вывода [writeLock]):
+     * будит ожидающие слоты, проваливает все активные запросы и запрещает новые записи.
+     */
+    fun retire() {
+        val toFail = synchronized(stateLock) {
+            if (closed) return
+            closed = true
+            pending.entries.toList().also { pending.clear() }
+        }
+        synchronized(inFlight.lock) { inFlight.lock.notifyAll() }
+        synchronized(bridges.lock) { bridges.lock.notifyAll() }
+        toFail.forEach { (_, p) -> p.error = "channel closed"; p.done.countDown() }
+    }
 
     /** Хвост лог-файла страницы (`log.tail`); null — не менялся с [stamp]. [Failed] — файла нет, отказ или обрыв. */
     fun tail(stamp: kotlinx.serialization.json.JsonObject?, timeoutMs: Long = 30_000): LogRead? {
@@ -112,27 +134,69 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
     fun bridge(request: String, timeoutMs: Long = BRIDGE_TIMEOUT_MS): String =
         request(timeoutMs, bridges, cancel = false) { id -> PageServeFrame.bridge(id, request) }.reply ?: throw Failed("no reply")
 
-    private fun request(timeoutMs: Long, slots: Semaphore = inFlight, cancel: Boolean = true, frame: (Int) -> String): Pending {
-        if (closed) throw Failed("channel closed")
-        if (!slots.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) throw Failed("timeout")
+    private fun request(timeoutMs: Long, slots: SlotPool = inFlight, cancel: Boolean = true, frame: (Int) -> String): Pending {
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1))
+        synchronized(slots.lock) {
+            while (!closed && slots.used >= slots.max) {
+                val leftMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+                if (leftMs <= 0) throw Failed("timeout")
+                try {
+                    slots.lock.wait(leftMs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw Failed("channel closed")
+                }
+            }
+            if (closed) throw Failed("channel closed")
+            slots.used++
+        }
         try {
             val id = nextId.getAndIncrement()
             val p = Pending()
-            pending[id] = p
-            send(frame(id))
-            if (!p.done.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+            val wire = frame(id)
+            // writeLock сериализует вывод, а короткий stateLock (никогда не держится поверх I/O)
+            // атомарно проверяет closed и регистрирует pending до записи: retire() не блокируется на I/O.
+            synchronized(writeLock) {
+                synchronized(stateLock) {
+                    if (closed) throw Failed("channel closed")
+                    pending[id] = p
+                }
+                try {
+                    onBeforeWrite?.invoke()
+                    if (closed) {
+                        synchronized(stateLock) { pending.remove(id) }
+                        throw Failed("channel closed")
+                    }
+                    out.write((wire + "\n").toByteArray())
+                    out.flush()
+                } catch (e: Throwable) {
+                    synchronized(stateLock) { pending.remove(id) }
+                    throw e
+                }
+            }
+            val waitMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()).coerceAtLeast(1)
+            if (!p.done.await(waitMs, TimeUnit.MILLISECONDS)) {
                 pending.remove(id)
                 if (cancel) runCatching { send(PageServeFrame.cancel(id)) }
                 throw Failed("timeout")
             }
             p.error?.let { throw Failed(it) }
             return p
-        } finally { slots.release() }
+        } finally {
+            synchronized(slots.lock) {
+                slots.used--
+                slots.lock.notifyAll()
+            }
+        }
     }
 
-    private fun send(line: String) = synchronized(out) { out.write((line + "\n").toByteArray()); out.flush() }
+    private fun send(line: String) = synchronized(writeLock) {
+        synchronized(stateLock) { if (closed) throw Failed("channel closed") }
+        out.write((line + "\n").toByteArray())
+        out.flush()
+    }
 
-    override fun close() { closed = true; runCatching { session.close() } }
+    override fun close() { retire(); runCatching { session.close() } }
 
     companion object {
         const val MAX_IN_FLIGHT = 8

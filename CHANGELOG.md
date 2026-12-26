@@ -6,6 +6,10 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Fixed
+
+- When a host refuses a forwarded page because this phone's key was paired with older ssh options, the phone upgrades its key line once, reconnects and loads the page; if the host still does not allow forwarding, the page shows a clear refusal instead of failing silently (as on the iPhone).
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

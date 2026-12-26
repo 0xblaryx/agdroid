@@ -686,9 +686,11 @@ Android: WebView PDF не показывает. Варианты: `android.graph
   отдельной защиты нет **[неточно]**).
 - Page-строки каталога не пробрасываются вообще (мак отказывает, §2.2).
 
-Для Android (ConnectBot sshlib): нужна поддержка `direct-tcpip` (локальный проброс). У sshlib есть
-`Connection.createLocalPortForwarder` — подходит, если отдаёт хост/порт назначения как есть (проверить спайком).
-`*.localhost` в Chromium WebView резолвится в loopback — проверить на телефоне.
+На Android (ConnectBot sshlib): `PhoneForward` держит loopback-слушатель на телефоне (`127.0.0.1`, а для `localhost`/`::1`
+ещё и `::1`, если IPv6 loopback свободен), а на каждое принятое соединение `HostConnection.tunnel` открывает `direct-tcpip`
+через `Connection.createLocalStreamForwarder`. Отказ `SSH_OPEN_ADMINISTRATIVELY_PROHIBITED` (код 1) вызывает одноразовый
+`agtermctl phone upgrade --key` с фактическим ключом соединения (таймаут 15 с), переподключает кешированный линк при
+`changed` и закрепляет отказ при `current`/ошибке.
 
 ---
 
@@ -775,7 +777,7 @@ Android: WebView PDF не показывает. Варианты: `android.graph
    `page.rejected`): у URL нет дедлайна захвата; вероятно, только при уходе владельца из потока. По коду до конца не
    прослежено.
 2. Влияет ли `chromeless` на вид у iPhone: передаётся в модель `HtmlOverlay`, в `PageLayer` не используется **[неточно]**.
-3. Поддерживает ли ConnectBot sshlib `direct-tcpip` с произвольным `host:port` назначения и originator — проверить спайком.
+3. ~~Поддерживает ли ConnectBot sshlib `direct-tcpip` с произвольным `host:port` назначения и originator — проверить спайком.~~ Назначение `host:port` передаётся как есть через `Connection.createLocalStreamForwarder`, originator в `LocalStreamForwarder` зафиксирован как `127.0.0.1:0` (хост лишь логирует его).
 4. ~~Резолвит ли Android WebView localhost?~~ Да: проверено 17.12 на эмуляторе планшета, `http://localhost:<порт телефона>/` грузится через проброс (`PhoneForward`). Нужен network security config с cleartext для localhost/127.0.0.1.
 5. Нужен ли `--accept-files` Android-у в `page-attach`: без него страница с `acceptFiles` получит отказ; iPhone шлёт флаг
    всегда и гасит файлы скриптом — повторить так же.

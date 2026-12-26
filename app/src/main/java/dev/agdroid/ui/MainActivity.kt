@@ -192,30 +192,15 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        UpdateInstall.resume(this) // вернулись из настройки «Установка приложений»
-        DeviceKey.gate.reset()
-        DeviceKey.gate.asker = ::askPresence
-        DeviceKey.dropLegacyUnless(store.all())
-        // после onResume: окно отпечатка показывается только экрану в состоянии RESUMED, а оно наступает после возврата отсюда
-        if (lockAsk) { lockAsk = false; window.decorView.post { unlock() } }
-    }
-
-    override fun onPause() {
-        if (DeviceKey.gate.asker == ::askPresence) DeviceKey.gate.asker = null
-        super.onPause()
-    }
-
-    /** Окно отпечатка или PIN (iOS PresenceGate.authorizeSigning): ключ телефона подпишет следующие 5 минут. */
-    private fun askPresence(done: (Boolean) -> Unit): Boolean {
-        if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return false
-        runOnUiThread {
-            runCatching {
+    private val presencePromptOwner by lazy {
+        dev.agdroid.ssh.PresenceGate.NativePromptOwner(
+            canShowNow = { lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) },
+            postMain = { runOnUiThread(it) },
+            showNative = { onSuccess, onError ->
                 val prompt = androidx.biometric.BiometricPrompt(this, androidx.core.content.ContextCompat.getMainExecutor(this),
                     object : androidx.biometric.BiometricPrompt.AuthenticationCallback() {
-                        override fun onAuthenticationSucceeded(result: androidx.biometric.BiometricPrompt.AuthenticationResult) = done(true)
-                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) = done(false)
+                        override fun onAuthenticationSucceeded(result: androidx.biometric.BiometricPrompt.AuthenticationResult) = onSuccess()
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) = onError()
                     })
                 val info = androidx.biometric.BiometricPrompt.PromptInfo.Builder()
                     .apply {
@@ -233,10 +218,37 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     }
                     .build()
                 prompt.authenticate(info)
-            }.onFailure { done(false) }
-        }
-        return true
+                dev.agdroid.ssh.PresenceGate.CancelHandle { prompt.cancelAuthentication() }
+            },
+        )
     }
+
+    override fun onResume() {
+        super.onResume()
+        UpdateInstall.resume(this) // вернулись из настройки «Установка приложений»
+        DeviceKey.gate.reset()
+        DeviceKey.gate.bindAsker(this, ::askPresence)
+        DeviceKey.dropLegacyUnless(store.all())
+        // после onResume: окно отпечатка показывается только экрану в состоянии RESUMED, а оно наступает после возврата отсюда
+        if (lockAsk) { lockAsk = false; window.decorView.post { unlock() } }
+    }
+
+    override fun onPause() {
+        // Не сбрасываем presencePromptOwner в onPause(): на Android 10 BiometricPrompt запускает отдельную
+        // Activity подтверждения PIN/пароля, что переводит MainActivity в onPause до возврата результата.
+        DeviceKey.gate.unbindAsker(this)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        DeviceKey.gate.unbindAsker(this)
+        presencePromptOwner.abandon()
+        super.onDestroy()
+    }
+
+    /** Окно отпечатка или PIN (iOS PresenceGate.authorizeSigning): ключ телефона подпишет следующие 5 минут. */
+    private fun askPresence(isLive: () -> Boolean, done: (Boolean) -> Unit): dev.agdroid.ssh.PresenceGate.CancelHandle? =
+        presencePromptOwner.launch(isLive, done)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

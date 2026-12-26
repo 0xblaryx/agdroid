@@ -126,9 +126,9 @@ PATH-префикс (`core/RemoteSession.swift:171-173`, `core/CommandPath.swift
 `phone upgrade --key <line>` (`HostLink.swift:213-225`, `core/RemoteSession.swift:116-118`). Presence и прочие
 см. в спеках других областей.
 
-Справка по ключу телефона: в `authorized_keys` он стоит строкой с опциями `restrict,pty`, а `phone upgrade`
-обновляет опции. Подробнее `rules:2685-2688`. **НЕ ТОЧНО**: полный набор опций лежит в `AuthorizedPhones.options`,
-я его не читал.
+Справка по ключу телефона: актуальные опции `authorized_keys` (`AuthorizedPhones.options`, с
+`port-forwarding` и `permitopen` на loopback) описаны в [03-pairing-keys-push.md](03-pairing-keys-push.md)
+(§1.4, `restrict,pty` — прежний формат, который обновляет `agtermctl phone upgrade --key`).
 
 ---
 
@@ -598,9 +598,8 @@ ESC ] 2 ; zmx-role;<nonce>:<unowned|leader|follower>:<generation> ESC \
    только оболочка.
 2. Scratch (`CatalogScratch.pane`, демон `agterm-scratch-…` на agterm-server): открывает ли iPhone его как
    панель? В `PaneSession`/`HostSessions` я этого пути не нашёл. **НЕ ТОЧНО**, похоже, что нет.
-3. Тип ключа телефона и опции `authorized_keys` (`restrict,pty`, `AuthorizedPhones.options`), а также как
-   pairing кладёт ключ — вне этой спеки. Нужно, чтобы Android-ключ проходил те же опции (exec + pty-req
-   разрешены, `env`/port-forward нет).
+3. Тип ключа телефона и актуальные опции `authorized_keys` (`AuthorizedPhones.options`, а также прежний формат
+   `restrict,pty` и `phone upgrade`) описаны в [03-pairing-keys-push.md](03-pairing-keys-push.md).
 4. Строгий порядок «pty-req, success, exec» (§1.3): нужно убедиться, что выбранная Android SSH-библиотека
    (sshj/JSch/Apache MINA) даёт дождаться reply на pty-req до exec. Иначе возможна гонка, которой iPhone
    избегает намеренно.

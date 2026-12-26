@@ -97,6 +97,10 @@ class FakeMac : AutoCloseable {
     val pageTokens = CopyOnWriteArrayList<String>()
     val pageRequests = CopyOnWriteArrayList<String>()
     @Volatile var pageServeDrop: (() -> Unit)? = null
+    val pageServeDrops = java.util.concurrent.ConcurrentHashMap<String, () -> Unit>()
+    val pageServeRequestsByToken = java.util.concurrent.ConcurrentHashMap<String, CopyOnWriteArrayList<String>>()
+    @Volatile var onPageServeOpen: ((String) -> Unit)? = null
+    @Volatile var onPageServeClosed: ((String) -> Unit)? = null
     /** bridge: ответ мака на запрос страницы (строка JSON) или отказ `!причина`; отвечает в своём потоке, может ждать. */
     @Volatile var pageBridge: (String) -> String = { """{"ok":true}""" }
     /** zmx present: что прислал телефон, ручки «написать телефону» и «оборвать», hello мака, число подключений. */
@@ -111,6 +115,37 @@ class FakeMac : AutoCloseable {
     /** Не отвечать вообще (для сторожа тишины). */
     @Volatile var silentCatalog = false
 
+    /** Ключи с устаревшими опциями: sshd запрещает им `direct-tcpip` (`SSH_OPEN_ADMINISTRATIVELY_PROHIBITED`), правило фиксируется при входе. */
+    val forwardProhibitedKeys: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    val phoneUpgradeCommands = CopyOnWriteArrayList<String>()
+    val phoneUpgradeKeys = CopyOnWriteArrayList<String>()
+    @Volatile var phoneUpgradeStderr: (String) -> ByteArray = { ByteArray(0) }
+    @Volatile var onPhoneUpgradeFinished: (() -> Unit)? = null
+    /** Удерживать `SSH_MSG_CHANNEL_OPEN` ("session") без ответа, пока не снято: проверка зависшего OPEN. */
+    @Volatile var holdSessionOpen: Boolean = false
+    @Volatile var holdSessionOpenWhen: ((org.apache.sshd.common.session.Session) -> Boolean)? = null
+    @Volatile var onSessionOpenHeld: (() -> Unit)? = null
+    @Volatile var onSessionOpenRelease: ((org.apache.sshd.common.session.Session, () -> Unit) -> Unit)? = null
+    @Volatile var onHeldSessionClosed: (() -> Unit)? = null
+    /** Удерживать SSH publickey userauth на сервере без блокировки NIO-потока: вернуть true, чтобы отложить до вызова release(). */
+    @Volatile var holdUserAuth: ((org.apache.sshd.common.session.Session, () -> Unit) -> Boolean)? = null
+    @Volatile var onSessionClosed: ((org.apache.sshd.common.session.Session) -> Unit)? = null
+    @Volatile var onKexStart: ((org.apache.sshd.common.session.Session) -> Unit)? = null
+    /** Удерживать `direct-tcpip` OPEN прямо перед отправкой `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` (без блокировки NIO). */
+    @Volatile var holdDirectTcpipOpen: ((Int, () -> Unit) -> Boolean)? = null
+    val forwardConnectAttempts = CopyOnWriteArrayList<String>()
+    /** Ответ `agtermctl phone upgrade --key <key>`: код выхода и stdout. По умолчанию — как настоящий agterm. */
+    @Volatile var phoneUpgradeReply: (String) -> Pair<Int, String> = { key ->
+        val entry = runCatching { AuthorizedKeyEntry.parseAuthorizedKeyEntry(key) }.getOrNull()
+        val normalized = entry?.let { it.keyType + " " + Base64.getEncoder().encodeToString(it.keyData) }
+        when {
+            normalized == null -> 1 to ""
+            forwardProhibitedKeys.remove(normalized) -> 0 to "changed\n"
+            normalized in allowed -> 0 to "current\n"
+            else -> 1 to ""
+        }
+    }
+
     private val fixture = File("../docs/protocol/fixtures/catalog-mac-live.ndjson").readLines()
 
     private val server: SshServer = SshServer.setUpDefaultServer().apply {
@@ -119,15 +154,90 @@ class FakeMac : AutoCloseable {
         keyPairProvider = KeyPairProvider.wrap(hostKey)
         passwordAuthenticator = null
         keyboardInteractiveAuthenticator = null
-        setPublickeyAuthenticator { _, key, _ ->
+        setPublickeyAuthenticator { _, key, session ->
             authAttempts.incrementAndGet()
-            PublicKeyEntry.toString(key) in allowed
+            session.addCloseFutureListener { onSessionClosed?.invoke(session) }
+            val keyStr = PublicKeyEntry.toString(key)
+            val accepted = keyStr in allowed
+            if (accepted) session.setAttribute(FORWARD_ALLOWED, keyStr !in forwardProhibitedKeys)
+            accepted
         }
+        serviceFactories = listOf(
+            object : org.apache.sshd.server.session.ServerUserAuthServiceFactory() {
+                override fun create(session: org.apache.sshd.common.session.Session): org.apache.sshd.common.Service =
+                    object : org.apache.sshd.server.session.ServerUserAuthService(session) {
+                        override fun process(cmd: Int, buffer: org.apache.sshd.common.util.buffer.Buffer) {
+                            val hold = holdUserAuth
+                            if (hold != null && cmd == org.apache.sshd.common.SshConstants.SSH_MSG_USERAUTH_REQUEST.toInt()) {
+                                val bytes = buffer.compactData
+                                val peek = org.apache.sshd.common.util.buffer.ByteArrayBuffer(bytes)
+                                runCatching { peek.string; peek.string; peek.string }.getOrNull().let { method ->
+                                    if (method == "publickey") {
+                                        val copy = org.apache.sshd.common.util.buffer.ByteArrayBuffer(bytes)
+                                        if (hold(serverSession) { runCatching { super.process(cmd, copy) } }) return
+                                    }
+                                }
+                                super.process(cmd, org.apache.sshd.common.util.buffer.ByteArrayBuffer(bytes))
+                                return
+                            }
+                            super.process(cmd, buffer)
+                        }
+                    }
+            },
+            org.apache.sshd.server.session.ServerConnectionServiceFactory.INSTANCE,
+        )
+        addSessionListener(object : org.apache.sshd.common.session.SessionListener {
+            override fun sessionNegotiationStart(
+                session: org.apache.sshd.common.session.Session,
+                clientProposal: Map<org.apache.sshd.common.kex.KexProposalOption, String>,
+                serverProposal: Map<org.apache.sshd.common.kex.KexProposalOption, String>,
+            ) {
+                onKexStart?.invoke(session)
+            }
+        })
         setCommandFactory { _, command -> commands += command; FakeCommand(command) }
-        // как sshd мака с permitopen: direct-tcpip только к loopback
+        channelFactories = listOf(
+            object : org.apache.sshd.server.channel.ChannelSessionFactory() {
+                override fun createChannel(session: org.apache.sshd.common.session.Session): org.apache.sshd.common.channel.Channel =
+                    object : org.apache.sshd.server.channel.ChannelSession() {
+                        override fun doInit(buffer: org.apache.sshd.common.util.buffer.Buffer): org.apache.sshd.client.future.OpenFuture {
+                            val shouldHold = holdSessionOpen || holdSessionOpenWhen?.invoke(session) == true
+                            if (shouldHold) {
+                                session.addCloseFutureListener { onHeldSessionClosed?.invoke() }
+                                val f = org.apache.sshd.client.future.DefaultOpenFuture(this, this)
+                                onSessionOpenRelease?.invoke(session) {
+                                    signalChannelOpenSuccess()
+                                    f.setOpened()
+                                    notifyStateChanged("doInit")
+                                }
+                                onSessionOpenHeld?.invoke()
+                                return f
+                            }
+                            return super.doInit(buffer)
+                        }
+                    }
+            },
+            object : org.apache.sshd.server.forward.DirectTcpipFactory() {
+                override fun createChannel(session: org.apache.sshd.common.session.Session): org.apache.sshd.common.channel.Channel =
+                    object : org.apache.sshd.server.forward.TcpipServerChannel(type, executorService) {
+                        override fun handleChannelOpenSuccess(
+                            f: org.apache.sshd.client.future.OpenFuture,
+                            ioSession: org.apache.sshd.common.io.IoSession,
+                        ) {
+                            val hold = holdDirectTcpipOpen
+                            val targetPort = tunnelEntrance?.port ?: 0
+                            if (hold != null && hold(targetPort) { super.handleChannelOpenSuccess(f, ioSession) }) return
+                            super.handleChannelOpenSuccess(f, ioSession)
+                        }
+                    }
+            },
+        )
+        // как sshd мака с permitopen: direct-tcpip только к loopback и только если опции ключа на входе это разрешали
         forwardingFilter = object : org.apache.sshd.server.forward.ForwardingFilter by org.apache.sshd.server.forward.RejectAllForwardingFilter.INSTANCE {
-            override fun canConnect(type: org.apache.sshd.server.forward.TcpForwardingFilter.Type, address: org.apache.sshd.common.util.net.SshdSocketAddress, session: org.apache.sshd.common.session.Session) =
-                address.hostName in setOf("localhost", "127.0.0.1", "::1")
+            override fun canConnect(type: org.apache.sshd.server.forward.TcpForwardingFilter.Type, address: org.apache.sshd.common.util.net.SshdSocketAddress, session: org.apache.sshd.common.session.Session): Boolean {
+                forwardConnectAttempts += "${address.hostName}:${address.port}"
+                return session.getAttribute(FORWARD_ALLOWED) != false && address.hostName in setOf("localhost", "127.0.0.1", "::1")
+            }
         }
         start()
     }
@@ -166,6 +276,7 @@ class FakeMac : AutoCloseable {
                         command.contains("page-serve") -> pageServe()
                         command.contains("zmx present") -> present()
                         command.contains("phone redeem") -> redeem()
+                        command.contains("phone upgrade") -> phoneUpgrade()
                         command.contains("catalog subscribe") -> catalog()
                         command.contains("' 'attach' '") -> attach(channel, env)
                         command.contains("' 'screen' '") -> screenReply?.let { write(it); exit.onExit(0) } ?: exit.onExit(1)
@@ -196,6 +307,21 @@ class FakeMac : AutoCloseable {
             exit.onExit(if (redeemReplies.any { it.contains("\"confirmed\":false") }) 1 else 0)
         }
 
+        private fun phoneUpgrade() {
+            try {
+                phoneUpgradeCommands += command
+                val key = Regex("""phone upgrade --key '\\''([^']*)'\\''""").find(command)?.groupValues?.get(1).orEmpty()
+                phoneUpgradeKeys += key
+                val errBytes = phoneUpgradeStderr(key)
+                if (errBytes.isNotEmpty()) synchronized(error) { error.write(errBytes); error.flush() }
+                val (code, out) = phoneUpgradeReply(key)
+                if (out.isNotEmpty()) synchronized(output) { output.write(out.toByteArray()); output.flush() }
+                exit.onExit(code)
+            } finally {
+                onPhoneUpgradeFinished?.invoke()
+            }
+        }
+
         private fun attach(channel: ChannelSession, env: Environment) {
             attaches += command
             attachSizes += "${env.env["COLUMNS"]}x${env.env["LINES"]}"
@@ -217,43 +343,52 @@ class FakeMac : AutoCloseable {
             if (token == null || !pageTokens.remove(token)) {
                 error.write("error: page not claimable\n".toByteArray()); error.flush(); exit.onExit(1); return
             }
-            pageServeDrop = { exit.onExit(0) }
-            val reader = input.bufferedReader()
-            while (true) {
-                val line = reader.readLine() ?: break
-                pageRequests += line
-                val id = Regex("\"id\":(\\d+)").find(line)!!.groupValues[1]
-                if (line.contains("\"kind\":\"bridge\"")) {
-                    val request = kotlinx.serialization.json.Json.parseToJsonElement(line).let { (it as kotlinx.serialization.json.JsonObject)["request"]!! }
-                        .let { (it as kotlinx.serialization.json.JsonPrimitive).content }
-                    Thread {
-                        val r = pageBridge(request)
-                        write(if (r.startsWith("!")) kotlinx.serialization.json.buildJsonObject { put("error", r.drop(1)); put("id", id.toInt()); put("kind", "failure") }.toString()
-                            else kotlinx.serialization.json.buildJsonObject { put("id", id.toInt()); put("kind", "reply"); put("response", r) }.toString())
-                    }.start()
-                    continue
-                }
-                if (line.contains("\"log.tail\"")) {
-                    val log = pageLog
-                    if (log == null) { write("""{"error":"no such file","id":$id,"kind":"failure"}"""); continue }
-                    val size = log.first + log.second.size
-                    if (line.contains("\"size\":$size}")) { write("""{"id":$id,"kind":"log.unchanged"}"""); continue }
-                    write("""{"id":$id,"kind":"log.head","offset":${log.first},"stamp":{"size":$size}}""")
-                    write("""{"data":"${Base64.getEncoder().encodeToString(log.second)}","id":$id,"kind":"chunk"}""")
+            val tokenReqs = pageServeRequestsByToken.computeIfAbsent(token) { CopyOnWriteArrayList() }
+            val drop = { exit.onExit(0) }
+            pageServeDrop = drop
+            pageServeDrops[token] = drop
+            try {
+                onPageServeOpen?.invoke(token)
+                val reader = input.bufferedReader()
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    pageRequests += line
+                    tokenReqs += line
+                    val id = Regex("\"id\":(\\d+)").find(line)!!.groupValues[1]
+                    if (line.contains("\"kind\":\"bridge\"")) {
+                        val request = kotlinx.serialization.json.Json.parseToJsonElement(line).let { (it as kotlinx.serialization.json.JsonObject)["request"]!! }
+                            .let { (it as kotlinx.serialization.json.JsonPrimitive).content }
+                        Thread {
+                            val r = pageBridge(request)
+                            write(if (r.startsWith("!")) kotlinx.serialization.json.buildJsonObject { put("error", r.drop(1)); put("id", id.toInt()); put("kind", "failure") }.toString()
+                                else kotlinx.serialization.json.buildJsonObject { put("id", id.toInt()); put("kind", "reply"); put("response", r) }.toString())
+                        }.start()
+                        continue
+                    }
+                    if (line.contains("\"log.tail\"")) {
+                        val log = pageLog
+                        if (log == null) { write("""{"error":"no such file","id":$id,"kind":"failure"}"""); continue }
+                        val size = log.first + log.second.size
+                        if (line.contains("\"size\":$size}")) { write("""{"id":$id,"kind":"log.unchanged"}"""); continue }
+                        write("""{"id":$id,"kind":"log.head","offset":${log.first},"stamp":{"size":$size}}""")
+                        write("""{"data":"${Base64.getEncoder().encodeToString(log.second)}","id":$id,"kind":"chunk"}""")
+                        write("""{"id":$id,"kind":"end"}""")
+                        continue
+                    }
+                    val path = Regex("\"path\":\"([^\"]+)\"").find(line)?.groupValues?.get(1) ?: continue
+                    if (path in pageSilent) continue
+                    val file = pageFiles[path]
+                    if (file == null) { write("""{"error":"file is outside the page's folder","id":$id,"kind":"failure"}"""); continue }
+                    write("""{"id":$id,"kind":"head","mimeType":"${file.first}"}""")
+                    file.second.toList().chunked(64 * 1024).forEach {
+                        write("""{"data":"${Base64.getEncoder().encodeToString(it.toByteArray())}","id":$id,"kind":"chunk"}""")
+                    }
                     write("""{"id":$id,"kind":"end"}""")
-                    continue
                 }
-                val path = Regex("\"path\":\"([^\"]+)\"").find(line)?.groupValues?.get(1) ?: continue
-                if (path in pageSilent) continue
-                val file = pageFiles[path]
-                if (file == null) { write("""{"error":"file is outside the page's folder","id":$id,"kind":"failure"}"""); continue }
-                write("""{"id":$id,"kind":"head","mimeType":"${file.first}"}""")
-                file.second.toList().chunked(64 * 1024).forEach {
-                    write("""{"data":"${Base64.getEncoder().encodeToString(it.toByteArray())}","id":$id,"kind":"chunk"}""")
-                }
-                write("""{"id":$id,"kind":"end"}""")
+                exit.onExit(0)
+            } finally {
+                onPageServeClosed?.invoke(token)
             }
-            exit.onExit(0)
         }
 
         /** Поток презентации: ждёт hello телефона, отвечает своим hello и снапшотом; дальше пишет тест (02 §1). */
@@ -306,5 +441,9 @@ class FakeMac : AutoCloseable {
             if (pred(l)) return l
         }
         throw AssertionError("телефон не прислал ожидаемый кадр")
+    }
+
+    companion object {
+        private val FORWARD_ALLOWED = org.apache.sshd.common.AttributeRepository.AttributeKey<Boolean>()
     }
 }

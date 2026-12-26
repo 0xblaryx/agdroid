@@ -80,6 +80,10 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+/** WebView текстовой страницы был заменён при Reload: завершает ожидание старой команды без остановки очереди открытия. */
+internal class TextViewReplaced : Exception("text view replaced")
 
 /**
  * Текстовая и лог-страница (04 §5.7): поиск, перенос строк, у лога — слежение за концом файла.
@@ -103,17 +107,132 @@ class TextController(log: Boolean, follow: Boolean, seed: dev.agdroid.core.TextS
     private var sections: List<DiffPage.Section> = emptyList()
     internal var web: WebView? = null
     internal var ready = CompletableDeferred<Unit>()
+    /** Тестовый перехватчик JS-вызова: по умолчанию вызывает `web.evaluateJavascript`. */
+    internal var evalJs: ((WebView, String, (String?) -> Unit) -> Unit)? = null
+    private val waitersLock = Any()
+    private var disposed = false
+    private var webGen = 0L
+    private val jsWaiters = mutableMapOf<kotlinx.coroutines.CancellableContinuation<String?>, Long>()
     /** Пользователь или мак сменил состояние — экран сообщает маку `page.state`. */
     var onChange: (TextState) -> Unit = {}
     /** Мак открыл поиск — экрану показать поле. */
     val searchOpen = MutableStateFlow(_state.value.query != null)
 
+    init { onCreated?.invoke(this) }
+
+    companion object {
+        @Volatile internal var onCreated: ((TextController) -> Unit)? = null
+    }
+
     private fun set(f: (TextState) -> TextState) { val n = f(_state.value); if (n != _state.value) { _state.value = n; onChange(n) } }
 
-    internal suspend fun js(expr: String): String? {
-        ready.await()
-        val w = web ?: return null
-        return suspendCancellableCoroutine { c -> w.evaluateJavascript(expr) { c.resume(it) } }
+    /** Повторная проверка поколения WebView при публикации состояния после resume корутины. */
+    private fun checkGen(gen: Long) {
+        synchronized(waitersLock) {
+            if (disposed) throw kotlinx.coroutines.CancellationException("text controller disposed")
+            if (webGen != gen) throw TextViewReplaced()
+        }
+    }
+
+    private fun setIfGen(gen: Long, f: (TextState) -> TextState) {
+        checkGen(gen)
+        set(f)
+    }
+
+    internal fun currentWebGen(): Long = synchronized(waitersLock) { webGen }
+
+    internal fun attachWeb(view: WebView): Long {
+        val oldWaiters: List<kotlinx.coroutines.CancellableContinuation<String?>>
+        val oldReady: CompletableDeferred<Unit>?
+        val gen: Long
+        synchronized(waitersLock) {
+            webGen++
+            gen = webGen
+            oldWaiters = jsWaiters.keys.toList()
+            jsWaiters.clear()
+            oldReady = if (web != null || ready.isCompleted) ready.also { ready = CompletableDeferred() } else null
+            web = view
+        }
+        oldReady?.completeExceptionally(TextViewReplaced())
+        oldWaiters.forEach { if (it.isActive) it.resumeWithException(TextViewReplaced()) }
+        return gen
+    }
+
+    internal fun detachWeb(view: WebView) {
+        val oldWaiters: List<kotlinx.coroutines.CancellableContinuation<String?>>
+        val oldReady: CompletableDeferred<Unit>
+        synchronized(waitersLock) {
+            if (web !== view) return
+            web = null
+            webGen++
+            oldWaiters = jsWaiters.keys.toList()
+            jsWaiters.clear()
+            oldReady = ready
+            ready = CompletableDeferred()
+        }
+        oldReady.completeExceptionally(TextViewReplaced())
+        oldWaiters.forEach { if (it.isActive) it.resumeWithException(TextViewReplaced()) }
+    }
+
+    internal fun markReady(gen: Long) {
+        val r = synchronized(waitersLock) { if (!disposed && webGen == gen) ready else null }
+        r?.complete(Unit)
+    }
+
+    fun dispose() {
+        val pending = synchronized(waitersLock) {
+            disposed = true
+            webGen++
+            jsWaiters.keys.toList().also { jsWaiters.clear() }
+        }
+        web = null
+        ready.cancel()
+        pending.forEach { it.cancel() }
+    }
+
+    internal suspend fun js(expr: String): String? = jsWithGen(expr).second
+
+    internal suspend fun jsWithGen(expr: String): Pair<Long, String?> {
+        val curReady = synchronized(waitersLock) {
+            if (disposed) throw kotlinx.coroutines.CancellationException("text controller disposed")
+            ready
+        }
+        curReady.await()
+        val (gen, w) = synchronized(waitersLock) {
+            if (disposed) throw kotlinx.coroutines.CancellationException("text controller disposed")
+            if (ready !== curReady) throw TextViewReplaced()
+            webGen to web
+        }
+        if (w == null) return gen to null
+        val res = suspendCancellableCoroutine<String?> { c ->
+            val reject = synchronized(waitersLock) {
+                when {
+                    disposed -> 1
+                    webGen != gen -> 2
+                    else -> { jsWaiters[c] = gen; 0 }
+                }
+            }
+            when (reject) {
+                1 -> { c.cancel(); return@suspendCancellableCoroutine }
+                2 -> { c.resumeWithException(TextViewReplaced()); return@suspendCancellableCoroutine }
+            }
+            c.invokeOnCancellation { synchronized(waitersLock) { jsWaiters.remove(c) } }
+            val deliver: (String?) -> Unit = { res ->
+                val valid = synchronized(waitersLock) {
+                    jsWaiters.remove(c)
+                    !disposed && webGen == gen
+                }
+                if (c.isActive) {
+                    if (valid) c.resume(res) else c.resumeWithException(TextViewReplaced())
+                }
+            }
+            val custom = evalJs
+            if (custom != null) custom(w, expr, deliver)
+            else w.evaluateJavascript(expr) { deliver(it) }
+        }
+        // Повторная проверка уже после resume (на случай замены WebView между deliver() и возобновлением корутины)
+        checkGen(gen)
+        return gen to res
     }
 
     private fun pair(r: String?): Pair<Int, Int> {
@@ -125,25 +244,27 @@ class TextController(log: Boolean, follow: Boolean, seed: dev.agdroid.core.TextS
         val q = query.take(TextState.MAX_QUERY)
         if (q.isEmpty()) { closeSearch(); return }
         searchOpen.value = true
-        val (cur, n) = pair(js("agSearch(${Json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(q))})"))
-        set { it.copy(query = q, revision = if (it.query == q) it.revision else it.revision + 1, matches = n, current = cur.takeIf { n > 0 }) }
+        val (gen, rawRes) = jsWithGen("agSearch(${Json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(q))})")
+        val (cur, n) = pair(rawRes)
+        setIfGen(gen) { it.copy(query = q, revision = if (it.query == q) it.revision else it.revision + 1, matches = n, current = cur.takeIf { n > 0 }) }
     }
 
     suspend fun closeSearch() {
         searchOpen.value = false
-        js("agSearch('')")
-        set { if (it.query == null) it else it.copy(query = null, revision = it.revision + 1, matches = null, current = null) }
+        val (gen, _) = jsWithGen("agSearch('')")
+        setIfGen(gen) { if (it.query == null) it else it.copy(query = null, revision = it.revision + 1, matches = null, current = null) }
     }
 
     /** Следующее/предыдущее совпадение; null — запроса нет. */
     suspend fun step(forward: Boolean): Pair<Int, Int>? {
         if (_state.value.query == null) return null
-        val (cur, n) = pair(js("agStep($forward)"))
-        set { it.copy(matches = n, current = cur.takeIf { n > 0 }) }
+        val (gen, rawRes) = jsWithGen("agStep($forward)")
+        val (cur, n) = pair(rawRes)
+        setIfGen(gen) { it.copy(matches = n, current = cur.takeIf { n > 0 }) }
         return cur to n
     }
 
-    suspend fun setWrap(value: Boolean) { js("agWrap($value)"); set { it.copy(wrap = value) } }
+    suspend fun setWrap(value: Boolean) { val (gen, _) = jsWithGen("agWrap($value)"); setIfGen(gen) { it.copy(wrap = value) } }
 
     suspend fun setFollowing(value: Boolean) {
         if (!isLog) return
@@ -151,7 +272,13 @@ class TextController(log: Boolean, follow: Boolean, seed: dev.agdroid.core.TextS
         js("agFollow($value)")
     }
 
-    internal fun scrolled(atBottom: Boolean) { if (isLog && _state.value.following != atBottom) set { it.copy(following = atBottom) } }
+    internal fun scrolled(atBottom: Boolean, gen: Long? = null) {
+        if (!isLog) return
+        synchronized(waitersLock) {
+            if (disposed || (gen != null && webGen != gen)) return
+        }
+        if (_state.value.following != atBottom) set { it.copy(following = atBottom) }
+    }
     internal fun report(r: LogReport) = set { it.copy(log = r) }
 
     /** Текст после замены (новый хвост): совпадения пересчитаны страницей. */
@@ -168,12 +295,13 @@ class TextController(log: Boolean, follow: Boolean, seed: dev.agdroid.core.TextS
             val kinds = DiffPage.kinds(lines)
             val blocks = DiffPage.blocks(kinds)
             sections = DiffPage.sections(shown)
-            js("agDiff(${str(String(kinds))},${Json.encodeToString(blocks.map { listOf(it[0], it[1]) })},${Json.encodeToString(sections.map { it.line })})")
-            set { st -> st.copy(changes = TextState.Changes(blocks.size, 0),
+            val (genDiff, _) = jsWithGen("agDiff(${str(String(kinds))},${Json.encodeToString(blocks.map { listOf(it[0], it[1]) })},${Json.encodeToString(sections.map { it.line })})")
+            setIfGen(genDiff) { st -> st.copy(changes = TextState.Changes(blocks.size, 0),
                 files = sections.firstOrNull()?.let { TextState.Files(sections.size, 1, it.path) }) }
         }
-        val (cur, n) = pair(js("agUpdate(${str(shown)})"))
-        if (_state.value.query != null) set { it.copy(matches = n, current = cur.takeIf { n > 0 }) }
+        val (gen, rawRes) = jsWithGen("agUpdate(${str(shown)})")
+        val (cur, n) = pair(rawRes)
+        if (_state.value.query != null) setIfGen(gen) { it.copy(matches = n, current = cur.takeIf { n > 0 }) }
     }
 
     private fun str(v: String) = Json.encodeToString(JsonPrimitive.serializer(), JsonPrimitive(v))
@@ -190,12 +318,12 @@ class TextController(log: Boolean, follow: Boolean, seed: dev.agdroid.core.TextS
     suspend fun stepChange(forward: Boolean): TextState.Changes? {
         val total = _state.value.changes?.count ?: 0
         if (!isDiff || total == 0) return null
-        val r = js("agChange($forward)")
+        val (gen, r) = jsWithGen("agChange($forward)")
         val a = r?.let { runCatching { Json.parseToJsonElement(it) as JsonArray }.getOrNull() }
         val cur = (a?.getOrNull(0) as? JsonPrimitive)?.intOrNull ?: return null
         val file = (a.getOrNull(1) as? JsonPrimitive)?.intOrNull ?: 0
         val ch = TextState.Changes(total, cur)
-        set { it.copy(changes = ch, files = fileState(file) ?: it.files) }
+        setIfGen(gen) { it.copy(changes = ch, files = fileState(file) ?: it.files) }
         return ch
     }
 
@@ -204,9 +332,9 @@ class TextController(log: Boolean, follow: Boolean, seed: dev.agdroid.core.TextS
         val index = if (target.isNotEmpty() && target.all { it.isDigit() }) target.toIntOrNull()?.minus(1) ?: -1
             else sections.indexOfFirst { it.path == target }
         if (index !in sections.indices) return null
-        js("agFile($index)")
+        val (gen, _) = jsWithGen("agFile($index)")
         val f = fileState(index + 1)
-        set { it.copy(files = f) }
+        setIfGen(gen) { it.copy(files = f) }
         return f
     }
 
@@ -290,7 +418,7 @@ fun TextPageView(
     var error by remember { mutableStateOf<String?>(null) }
 
     Column(modifier.fillMaxSize()) {
-        TextTools(controller, state, searchOpen, onSearch = { scope.launch { controller.search(it) } },
+        TextTools(controller, state, searchOpen, onSearch = { scope.launch { try { controller.search(it) } catch (_: TextViewReplaced) {} } },
             onOpenSearch = { controller.searchOpen.value = true })
         Box(Modifier.weight(1f).fillMaxWidth().background(Color(android.graphics.Color.parseColor(colors.background)))) {
             AndroidView(modifier = Modifier.fillMaxSize().testTag("page-text"), factory = { c ->
@@ -301,29 +429,34 @@ fun TextPageView(
                     settings.allowContentAccess = false
                     runCatching { settings.isAlgorithmicDarkeningAllowed = false }
                     setBackgroundColor(android.graphics.Color.parseColor(colors.background))
+                    val gen = controller.attachWeb(this)
                     val main = Handler(Looper.getMainLooper())
                     addJavascriptInterface(object {
-                        @JavascriptInterface fun scrolled(at: Boolean) { main.post { controller.scrolled(at) } }
+                        @JavascriptInterface fun scrolled(at: Boolean) { main.post { controller.scrolled(at, gen) } }
                     }, "Agdroid")
                     webViewClient = object : WebViewClient() {
-                        override fun onPageFinished(view: WebView, url: String?) { controller.ready.complete(Unit) }
+                        override fun onPageFinished(view: WebView, url: String?) { controller.markReady(gen) }
                     }
-                    controller.ready = CompletableDeferred()
-                    controller.web = this
                     loadDataWithBaseURL("https://text.agterm-page.invalid/", textPageHtml(colors.css(styled = true)), "text/html", "utf-8", null)
                 }
-            }, onRelease = { controller.web = null; it.destroy() })
+            }, onRelease = { controller.detachWeb(it); it.destroy() })
             error?.let { Text(it, Modifier.align(Alignment.Center).padding(24.dp), color = MaterialTheme.colorScheme.error) }
         }
     }
 
     // начальные перенос и слежение
     LaunchedEffect(controller) {
-        controller.js("agWrap(${state.wrap})")
-        if (controller.isLog) controller.js("agFollow(${state.following == true})")
+        try {
+            controller.js("agWrap(${state.wrap})")
+            if (controller.isLog) controller.js("agFollow(${state.following == true})")
+        } catch (_: TextViewReplaced) {}
     }
     // после перезагрузки страница новая: вернуть поиск
-    LaunchedEffect(controller, loadedOnce) { state.query?.let { if (loadedOnce || tail == null) controller.search(it) } }
+    LaunchedEffect(controller, loadedOnce) {
+        state.query?.let {
+            if (loadedOnce || tail == null) try { controller.search(it) } catch (_: TextViewReplaced) {}
+        }
+    }
 
     if (tail == null) LaunchedEffect(page.page) {
         try {
@@ -332,7 +465,8 @@ fun TextPageView(
             controller.show(body.toString(Charsets.UTF_8))
             src.line?.let { controller.js("agLine($it)") }
             onLoad(WebLoad("loaded", title = null), src.path)
-        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: TextViewReplaced) {
+        } catch (e: Exception) {
             error = e.message ?: e.toString(); onLoad(WebLoad("failed", error = error), src.path)
         }
     } else {
@@ -354,7 +488,9 @@ fun TextPageView(
                         controller.report(report)
                     }
                     if (!loadedOnce) { loadedOnce = true; onLoad(WebLoad("loaded", title = null), src.path) }
-                } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) {
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: TextViewReplaced) {
+                    break
+                } catch (_: Exception) {
                     stamp = null
                     report = report.copy(waiting = true, unreadable = false); controller.report(report)
                     if (!loadedOnce) { loadedOnce = true; onLoad(WebLoad("loaded", title = null), src.path) }
@@ -369,6 +505,7 @@ fun TextPageView(
 @Composable
 internal fun TextTools(c: TextController, s: TextState, searchOpen: Boolean, onSearch: (String) -> Unit, onOpenSearch: () -> Unit) {
     val scope = rememberCoroutineScope()
+    fun runUi(block: suspend () -> Unit) { scope.launch { try { block() } catch (_: TextViewReplaced) {} } }
     var query by remember { mutableStateOf(s.query.orEmpty()) }
     // эхо своих же запросов приходит с опозданием и затирало бы набранное: из состояния берём только чужой запрос (мака)
     val sent = remember { mutableSetOf<String>() }
@@ -376,12 +513,12 @@ internal fun TextTools(c: TextController, s: TextState, searchOpen: Boolean, onS
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerLow)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onOpenSearch, Modifier.testTag("text-search")) { Icon(Icons.Filled.Search, stringResource(R.string.text_search)) }
-            IconToggleButton(s.wrap, { v -> scope.launch { c.setWrap(v) } }, Modifier.testTag("text-wrap")) {
+            IconToggleButton(s.wrap, { v -> runUi { c.setWrap(v) } }, Modifier.testTag("text-wrap")) {
                 Icon(Icons.AutoMirrored.Filled.WrapText, stringResource(R.string.text_wrap),
                     tint = if (s.wrap) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (c.expandable) {
-                IconToggleButton(s.expand == true, { v -> scope.launch { c.setExpand(v) } }, Modifier.testTag("text-expand")) {
+                IconToggleButton(s.expand == true, { v -> runUi { c.setExpand(v) } }, Modifier.testTag("text-expand")) {
                     Icon(when { c.isTable -> Icons.Filled.ViewColumn; s.expand == true -> Icons.Filled.UnfoldLess; else -> Icons.Filled.UnfoldMore },
                         stringResource(if (c.isTable) R.string.text_columns else R.string.text_expand),
                         tint = if (s.expand == true) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
@@ -389,9 +526,9 @@ internal fun TextTools(c: TextController, s: TextState, searchOpen: Boolean, onS
             }
             val ch = s.changes
             if (c.isDiff && ch != null && ch.count > 0) {
-                IconButton(onClick = { scope.launch { c.stepChange(false) } }, Modifier.testTag("text-change-prev")) {
+                IconButton(onClick = { runUi { c.stepChange(false) } }, Modifier.testTag("text-change-prev")) {
                     Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.text_change_prev)) }
-                IconButton(onClick = { scope.launch { c.stepChange(true) } }, Modifier.testTag("text-change-next")) {
+                IconButton(onClick = { runUi { c.stepChange(true) } }, Modifier.testTag("text-change-next")) {
                     Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.text_change_next)) }
                 Text(if (ch.current == 0) pluralStringResource(R.plurals.text_changes, ch.count, ch.count)
                     else stringResource(R.string.text_change_of, ch.current, ch.count),
@@ -419,13 +556,13 @@ internal fun TextTools(c: TextController, s: TextState, searchOpen: Boolean, onS
                         c.fileList.forEachIndexed { i, path ->
                             DropdownMenuItem(text = { Text("${i + 1}. $path", maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                 fontWeight = if (i + 1 == files.current) androidx.compose.ui.text.font.FontWeight.Bold else null) },
-                                onClick = { menu = false; scope.launch { c.goFile("${i + 1}") } })
+                                onClick = { menu = false; runUi { c.goFile("${i + 1}") } })
                         }
                     }
                 }
             }
             if (c.isLog) {
-                FilledTonalIconToggleButton(s.following == true, { v -> scope.launch { c.setFollowing(v) } }, Modifier.testTag("text-follow")) {
+                FilledTonalIconToggleButton(s.following == true, { v -> runUi { c.setFollowing(v) } }, Modifier.testTag("text-follow")) {
                     Icon(Icons.Filled.VerticalAlignBottom, stringResource(if (s.following == true) R.string.log_following else R.string.log_paused))
                 }
             }
@@ -439,11 +576,11 @@ internal fun TextTools(c: TextController, s: TextState, searchOpen: Boolean, onS
             OutlinedTextField(query, { query = it; sent += it; onSearch(it) }, Modifier.weight(1f).focusRequester(focus).testTag("text-query"), singleLine = true,
                 placeholder = { Text(stringResource(R.string.text_search)) },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
-                keyboardActions = KeyboardActions(onSearch = { scope.launch { c.step(true) } }),
+                keyboardActions = KeyboardActions(onSearch = { runUi { c.step(true) } }),
                 suffix = { s.matches?.let { m -> Text(if (m == 0) "0" else "${s.current ?: 0}/$m", Modifier.testTag("text-matches")) } })
-            IconButton(onClick = { scope.launch { c.step(false) } }, enabled = (s.matches ?: 0) > 0) { Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.text_prev)) }
-            IconButton(onClick = { scope.launch { c.step(true) } }, enabled = (s.matches ?: 0) > 0) { Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.text_next)) }
-            IconButton(onClick = { query = ""; scope.launch { c.closeSearch() } }) { Icon(Icons.Filled.Close, stringResource(R.string.text_search_close)) }
+            IconButton(onClick = { runUi { c.step(false) } }, enabled = (s.matches ?: 0) > 0) { Icon(Icons.Filled.KeyboardArrowUp, stringResource(R.string.text_prev)) }
+            IconButton(onClick = { runUi { c.step(true) } }, enabled = (s.matches ?: 0) > 0) { Icon(Icons.Filled.KeyboardArrowDown, stringResource(R.string.text_next)) }
+            IconButton(onClick = { query = ""; runUi { c.closeSearch() } }) { Icon(Icons.Filled.Close, stringResource(R.string.text_search_close)) }
         }
     }
 }

@@ -197,6 +197,7 @@
     <string name="sidebar_panels_sub">Показывать под списком сессий панели из боковой колонки окон мака.</string>
     <string name="filter_nothing">Ничего: %1$s</string>
     <string name="page_loopback">Эта страница на localhost мака: открывается только там</string>
+    <string name="page_forward_refused">Хост не разрешает этому телефону проброс к странице</string>
     <string name="page_unsupported">Такую страницу телефон пока показать не может (%1$s). Откройте её на маке.</string>
     <string name="page_open_browser">Открыть в браузере?</string>
     <string name="page_load_failed">Страница не загрузилась</string>

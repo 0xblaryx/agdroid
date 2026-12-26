@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,6 +28,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -37,9 +39,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.agdroid.R
@@ -60,84 +65,142 @@ import kotlinx.coroutines.delay
 @Composable
 fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars() }) {
     val shown by pages.shown.collectAsState()
-    val hidden = remember { mutableStateMapOf<String, Boolean>() }
-    val controls = remember { mutableMapOf<String, PageControl>() }
+    val hidden = remember { mutableStateMapOf<Long, Boolean>() }
+    val controls = remember { mutableMapOf<Long, PageControl>() }
 
-    val texts = remember { mutableMapOf<String, TextController>() }
-    val reloads = remember { mutableStateMapOf<String, Int>() }
+    val texts = remember { mutableMapOf<Long, TextController>() }
+    val reloads = remember { mutableStateMapOf<Long, Int>() }
 
+    // Управляющие команды (hide/show/reload/back/forward) применяются напрямую, как в iOS PanePages.swift:375-399:
+    // протокольный reloadOriginal немедленно меняет WebView и освобождает зависшую текстовую JS-оценку.
     LaunchedEffect(pages) {
-        pages.commands.collect { c ->
-            if (c.isText) {
-                val s = pages.shown.value.firstOrNull { it.page.page == c.page }
-                val t = texts[c.page]
-                val (ok, text, error) = t.run(c, s?.page?.source is PageSource.Text)
-                pages.result(c.page, c.seq, ok, text, error, t?.state?.value)
-                return@collect
-            }
-            val ctl = controls[c.page]
+        for (bound in pages.controlCommands) {
+            val id = bound.instanceId
+            val cur = pages.shown.value.firstOrNull { it.instanceId == id }
+            if (cur == null || !pages.isCurrentAdmission(id, bound.gen)) continue
+            val c = bound.command
+            val ctl = controls[id]
+            val pinned = cur.pinnedError != null
             when (c.action) {
-                "hide" -> hidden[c.page] = true
-                "show" -> hidden[c.page] = false
-                "reloadOriginal" -> ctl?.reloadOriginal()
-                "reloadCurrent" -> ctl?.reload()
-                "back" -> ctl?.back()
-                "forward" -> ctl?.forward()
+                "hide" -> hidden[id] = true
+                "show" -> hidden[id] = false
+                "reloadOriginal" -> if (!pinned) {
+                    if (cur.page.source is PageSource.Text) reloads[id] = (reloads[id] ?: 0) + 1
+                    else ctl?.reloadOriginal()
+                }
+                "reloadCurrent" -> if (!pinned) {
+                    if (cur.page.source is PageSource.Text) reloads[id] = (reloads[id] ?: 0) + 1
+                    else ctl?.reload()
+                }
+                "back" -> if (!pinned) ctl?.back()
+                "forward" -> if (!pinned) ctl?.forward()
                 else -> {} // resize — у телефона всё во весь экран; browser — только по кнопке человека
             }
-            pages.report(c.page) { it.copy(hidden = hidden[c.page] == true) }
-            pages.applied(c.page, c.seq)
+            if (!pages.isCurrentAdmission(id, bound.gen)) continue
+            pages.report(id) { it.copy(hidden = hidden[id] == true) }
+            pages.applied(id, c.seq)
         }
     }
 
-    // видимая страница сменилась или все скрыты: панели снова на месте
-    val visible = shown.filter { hidden[it.page.page] != true }.map { it.page.page }
-    LaunchedEffect(visible) { bars.hidden = false }
+    // Панели возвращаются только при смене верхнего видимого открытия (instanceId) или закреплении отказа на нём
+    val visiblePages = shown.filter { hidden[it.instanceId] != true }
+    val topVisible = visiblePages.lastOrNull()
+    val topVisibleId = topVisible?.instanceId
+    LaunchedEffect(topVisibleId, topVisible?.pinnedError != null) { bars.hidden = false }
     shown.forEach { s ->
-        key(s.page.page) {
-            val isHidden = hidden[s.page.page] == true
-            val ctl = controls.getOrPut(s.page.page) { PageControl() }
-            // скрытая страница остаётся в композиции, но не видна и не ловит касания
-            Column(Modifier.fillMaxSize().alpha(if (isHidden) 0f else 1f).then(if (isHidden) Modifier.size(1.dp) else Modifier).testTag("pane-page")) {
-                if (!bars.hidden) {
+        key(s.instanceId) {
+            val id = s.instanceId
+            if (!s.page.persistent) {
+                // Очистка временного профиля привязана к снятию открытия в PanePages, а не к жизни PaneOverlay:
+                // при выходе с экрана терминала композиция снимается раньше асинхронного PresentStream.close().
+                val profileKey = PageProfiles.key(s.page.page, id)
+                remember(id) {
+                    pages.registerCleanup(id) {
+                        val main = android.os.Looper.getMainLooper()
+                        if (android.os.Looper.myLooper() == main) PageProfiles.drop(profileKey)
+                        else android.os.Handler(main).post { PageProfiles.drop(profileKey) }
+                    }
+                    true
+                }
+            }
+            val textQueue = remember(id) { pages.textQueueFor(id) }
+            LaunchedEffect(id, textQueue) {
+                for (bound in textQueue) {
+                    val c = bound.command
+                    val cur = pages.shown.value.firstOrNull { it.instanceId == id }
+                    if (cur == null || !pages.isCurrentAdmission(id, bound.gen)) continue
+                    val t = texts[id]
+                    try {
+                        val (ok, text, error) = t.run(c, cur.page.source is PageSource.Text)
+                        pages.result(bound, ok, text, error, t?.state?.value)
+                    } catch (_: TextViewReplaced) {
+                        // WebView сменился по Reload: завершаем старую команду без срыва очереди открытия
+                        pages.result(bound, ok = false, error = "reloaded", state = t?.state?.value)
+                    }
+                }
+            }
+            DisposableEffect(id) {
+                onDispose {
+                    controls.remove(id)
+                    texts.remove(id)?.dispose()
+                    hidden.remove(id)
+                    reloads.remove(id)
+                }
+            }
+            val isHidden = hidden[id] == true
+            val isTopVisible = !isHidden && id == topVisibleId
+            val ctl = controls.getOrPut(id) { PageControl() }
+            // Скрытый слот сжат в 0×0 и обрезан (без предшествующего fillMaxSize), чтобы его полоса и экран отказа
+            // вообще не участвовали в hit-testing над нижней страницей или терминалом, сохраняя композицию WebView
+            Column(
+                (if (isHidden) Modifier.requiredSize(0.dp).clipToBounds().alpha(0f) else Modifier.fillMaxSize())
+                    .then(if (!isTopVisible) Modifier.clearAndSetSemantics {} else Modifier)
+                    .testTag("pane-page")
+            ) {
+                if (!isHidden && !bars.hidden) {
                     PageBar(s, ctl,
-                        onClose = { pages.closeByUser(s.page.page); controls.remove(s.page.page); texts.remove(s.page.page); hidden.remove(s.page.page) },
-                        onHide = { hidden[s.page.page] = true; pages.report(s.page.page) { it.copy(hidden = true) } })
+                        onClose = { pages.closeByUser(id) },
+                        onHide = { hidden[id] = true; pages.report(id) { it.copy(hidden = true) } })
                 }
                 val fw = s.forward
                 val onLoad = { l: WebLoad, raw: String? ->
                     // маку — адрес его dev-сервера, а не порт телефона
                     val address = if (fw != null && raw != null) fw.page.origin(raw, fw.port) else raw
-                    pages.report(s.page.page) {
+                    pages.report(id) {
                         it.copy(load = l.load, title = l.title ?: it.title, error = l.error, address = address ?: it.address,
                             canGoBack = l.canGoBack, canGoForward = l.canGoForward)
                     }
                 }
                 if (s.page.source is PageSource.Text) {
-                    val t = texts.getOrPut(s.page.page) {
+                    val t = texts.getOrPut(id) {
                         TextController(s.page.textLog != null, s.page.textLog?.follow == true, s.page.textSeed, (s.page.source as PageSource.Text).path).also { t ->
-                            t.onChange = { st -> pages.report(s.page.page) { it.copy(text = st) } }
-                            pages.report(s.page.page) { it.copy(text = t.state.value) }
+                            t.onChange = { st -> pages.report(id) { it.copy(text = st) } }
+                            pages.report(id) { it.copy(text = t.state.value) }
                         }
                     }
-                    ctl.reloadOriginal = { reloads[s.page.page] = (reloads[s.page.page] ?: 0) + 1 }
-                    key(reloads[s.page.page]) { TextPageView(s.page, { path -> pages.fetch(s.page.page, path) },
-                        s.page.textLog?.let { { stamp -> pages.tail(s.page.page, stamp) } }, t, Modifier.weight(1f), active = !isHidden, onLoad = onLoad) }
+                    ctl.reloadOriginal = { reloads[id] = (reloads[id] ?: 0) + 1 }
+                    key(reloads[id]) { TextPageView(s.page, { path -> pages.fetch(id, path) },
+                        s.page.textLog?.let { { stamp -> pages.tail(id, stamp) } }, t, Modifier.weight(1f), active = isTopVisible, onLoad = onLoad) }
                 } else {
                     // проброс: WebView видит ту же ссылку с портом телефона
                     val shownPage = if (fw != null) s.page.copy(source = PageSource.Url(fw.url)) else s.page
-                    PageWeb(shownPage, { path -> pages.fetch(s.page.page, path) }, Modifier.weight(1f), showNavigation = false, control = ctl, onLoad = onLoad,
-                        bridge = { request -> pages.bridge(s.page.page, request) },
-                        stillOpen = { pages.shown.value.any { it.page.page == s.page.page } }, onBars = { bars.hidden = it }, takesBack = !isHidden)
+                    PageWeb(shownPage, { path -> pages.fetch(id, path) }, Modifier.weight(1f), showNavigation = false, control = ctl, onLoad = onLoad,
+                        bridge = { request -> pages.bridge(id, request) },
+                        stillOpen = { pages.shown.value.any { it.instanceId == id } },
+                        onBars = { hiddenBars -> if (isTopVisible) bars.hidden = hiddenBars },
+                        takesBack = isTopVisible,
+                        reloadTrigger = s.forwardReload,
+                        pinnedError = s.pinnedError?.get(LocalContext.current),
+                        profileKey = PageProfiles.key(s.page.page, id))
                 }
             }
         }
     }
     // все страницы скрыты — кнопка вернуть верхнюю; две скрытые — меню, иначе нижняя осталась бы недоступна (iOS PageLayer `pageButton`)
-    val top = shown.lastOrNull()?.takeIf { shown.all { s -> hidden[s.page.page] == true } }
+    val top = shown.lastOrNull()?.takeIf { shown.all { s -> hidden[s.instanceId] == true } }
     if (top != null) {
         var pick by remember { mutableStateOf(false) }
-        fun show(s: PanePages.Shown) { hidden[s.page.page] = false; pages.report(s.page.page) { it.copy(hidden = false) } }
+        fun show(s: PanePages.Shown) { hidden[s.instanceId] = false; pages.report(s.instanceId) { it.copy(hidden = false) } }
         Box(Modifier.align(Alignment.TopEnd).padding(8.dp)) {
         Surface(Modifier.testTag("page-show").clickable { if (shown.size > 1) pick = true else show(top) },
             shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
@@ -168,12 +231,13 @@ private fun PageBar(s: PanePages.Shown, ctl: PageControl, onClose: () -> Unit, o
         IconButton(onClick = onHide) { Icon(Icons.Outlined.Terminal, stringResource(R.string.page_hide)) }
         Text(s.state.title?.takeIf { it.isNotBlank() } ?: s.page.identity, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.titleSmall)
+        val pinned = s.pinnedError != null
         val web = s.page.source is PageSource.Url || s.page.source is PageSource.File || s.page.source is PageSource.Forwarded || s.page.markdownLinks != null
         if (web && s.page.navigation) {
-            IconButton(onClick = { ctl.back() }, enabled = s.state.canGoBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.page_back)) }
-            IconButton(onClick = { ctl.forward() }, enabled = s.state.canGoForward) { Icon(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.page_forward)) }
+            IconButton(onClick = { ctl.back() }, enabled = !pinned && s.state.canGoBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.page_back)) }
+            IconButton(onClick = { ctl.forward() }, enabled = !pinned && s.state.canGoForward) { Icon(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.page_forward)) }
         }
-        IconButton(onClick = { ctl.reload() }) { Icon(Icons.Filled.Refresh, stringResource(R.string.page_reload)) }
+        IconButton(onClick = { ctl.reload() }, enabled = !pinned) { Icon(Icons.Filled.Refresh, stringResource(R.string.page_reload)) }
     }
 }
 

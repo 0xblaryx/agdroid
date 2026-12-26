@@ -16,6 +16,14 @@ object PageProfiles {
     private var swept = false
 
     private val supported by lazy { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) }
+    /** Хук для тестов: позволяет перехватить и придержать очистку временного профиля до проверки изоляции. */
+    @Volatile internal var dropScheduler: ((String, () -> Unit) -> Unit)? = null
+
+    /** Ключ временного профиля для конкретного открытия (admission): только `[a-zA-Z0-9-]` без `:` для ProfileStore. */
+    fun key(page: String, instanceId: Long): String = "$page-$instanceId"
+
+    /** Имя WebView-профиля для обычной (не `--persistent`) страницы. */
+    internal fun temporaryName(key: String): String = PAGE + key
 
     /** Вызывать сразу после создания [view], до любой загрузки. */
     fun attach(view: WebView, page: String, persistent: Boolean) {
@@ -33,9 +41,15 @@ object PageProfiles {
      * («in-use» и после destroy), поэтому чистим его, а сам профиль удаляет следующий запуск.
      */
     fun drop(page: String) {
-        if (!supported) return
-        val profile = ProfileStore.getInstance().getProfile(PAGE + page) ?: return
-        profile.cookieManager.removeAllCookies(null)
-        profile.webStorage.deleteAllData()
+        val run = {
+            if (supported) {
+                ProfileStore.getInstance().getProfile(PAGE + page)?.let { profile ->
+                    profile.cookieManager.removeAllCookies(null)
+                    profile.webStorage.deleteAllData()
+                }
+            }
+        }
+        val scheduler = dropScheduler
+        if (scheduler != null) scheduler(page, run) else run()
     }
 }
