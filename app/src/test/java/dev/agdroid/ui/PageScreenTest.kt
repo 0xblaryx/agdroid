@@ -74,6 +74,35 @@ class PageScreenTest {
         assertTrue(web() !== first)
     }
 
+    // форма со страницы уходила на чужой сервер мимо проверки ссылок, а скрипт мог без конца спрашивать «открыть в браузере?»
+    @Test fun aPageCannotPostElsewhereAndAsksToLeaveOnlyAfterATap() {
+        mac.pageAttachReply = page("""{"url":{"_0":"https://example.com/"}}""")
+        val link = PageLink({ HostConnection.open("127.0.0.1", mac.port, "me", HostCheck.Pinned(mac.hostKeyLine), HostConnection.Auth.Key(phone)) }, "S", retryBaseMs = 50)
+        lateinit var root: android.view.View
+        rule.setContent { root = androidx.compose.ui.platform.LocalView.current; MaterialTheme(colorScheme = darkColorScheme()) { PageScreen("Отчёт", "mac", link, onBack = {}) } }
+        fun web(v: android.view.View = root): android.webkit.WebView? = v as? android.webkit.WebView
+            ?: (v as? android.view.ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { web(g.getChildAt(it)) } }
+        fun request(url: String, main: Boolean = true, tap: Boolean = false) = object : android.webkit.WebResourceRequest {
+            override fun getUrl() = android.net.Uri.parse(url)
+            override fun isForMainFrame() = main
+            override fun isRedirect() = false
+            override fun hasGesture() = tap
+            override fun getMethod() = "POST"
+            override fun getRequestHeaders() = emptyMap<String, String>()
+        }
+        waitTag("page-web")
+        val w = web()!!
+        val client = org.robolectric.Shadows.shadowOf(w).webViewClient
+        assertEquals(204, client.shouldInterceptRequest(w, request("https://evil.example/collect"))?.statusCode)
+        assertEquals(null, client.shouldInterceptRequest(w, request("https://example.com/form")))
+        assertEquals(null, client.shouldInterceptRequest(w, request("https://cdn.example/lib.js", main = false)))
+        rule.runOnUiThread { assertTrue(client.shouldOverrideUrlLoading(w, request("https://other.example/"))) }
+        rule.waitForIdle()
+        rule.onNodeWithText("https://other.example/").assertDoesNotExist()
+        rule.runOnUiThread { assertTrue(client.shouldOverrideUrlLoading(w, request("https://other.example/", tap = true))) }
+        rule.onNodeWithText("https://other.example/").assertExists()
+    }
+
     @Test fun noNavigationBarWhenPageHasNone() {
         mac.pageAttachReply = page("""{"url":{"_0":"https://example.com/"}}""", nav = false)
         show()

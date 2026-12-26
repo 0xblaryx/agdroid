@@ -64,12 +64,28 @@ class PhoneForward private constructor(val page: ForwardedPage, private val list
         /** null — не loopback-адрес или порт телефона не открылся. Слушатель только на loopback телефона. */
         fun start(url: String, tunnel: (String, Int) -> Tunnel): PhoneForward? {
             val page = ForwardedPage.of(url) ?: return null
-            val v4 = runCatching { ServerSocket().apply { reuseAddress = false; bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 50) } }.getOrNull() ?: return null
-            // «localhost» WebView может искать и по ::1 — тот же порт там, если свободен
-            val v6 = if (page.host == "127.0.0.1") null else runCatching {
-                ServerSocket().apply { bind(InetSocketAddress(InetAddress.getByName("::1"), v4.localPort), 50) }
-            }.getOrNull()
-            return PhoneForward(page, listOfNotNull(v4, v6), tunnel).also { f -> f.listeners.forEach { f.acceptors += f.accept(it) } }
+            // слушаем там, где WebView будет искать хост страницы (iOS `PhoneForward.binds`)
+            val hosts = when (page.host) { "::1" -> listOf("::1"); "127.0.0.1" -> listOf("127.0.0.1"); else -> listOf("127.0.0.1", "::1") }
+            repeat(5) {
+                val open = mutableListOf<ServerSocket>()
+                try {
+                    for (host in hosts) open += bind(host, open.firstOrNull()?.localPort ?: 0) ?: continue
+                    return PhoneForward(page, open, tunnel).also { f -> f.listeners.forEach { f.acceptors += f.accept(it) } }
+                } catch (_: java.io.IOException) {
+                    // порт на ::1 занят другим приложением: страница попала бы к нему — берём другой порт
+                    open.forEach { runCatching { it.close() } }
+                }
+            }
+            return null
+        }
+
+        /** null — на телефоне нет IPv6: до localhost дойдут и по 127.0.0.1. */
+        private fun bind(host: String, port: Int): ServerSocket? {
+            val address = InetAddress.getByName(host)
+            if (port != 0 && java.net.NetworkInterface.getByInetAddress(address) == null) return null
+            val s = ServerSocket()
+            try { s.reuseAddress = false; s.bind(InetSocketAddress(address, port), 50) } catch (e: java.io.IOException) { s.close(); throw e }
+            return s
         }
     }
 }

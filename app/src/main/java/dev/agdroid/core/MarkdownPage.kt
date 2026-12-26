@@ -99,15 +99,32 @@ object MarkdownPage {
 
 /**
  * Тема страницы (04 §5.1): `<style id="agterm-theme">` с цветами телефона. color-scheme и color — только у
- * «оформленных» страниц (markdown и HTML-файл), у ссылок только переменные.
+ * «оформленных» страниц (markdown и HTML-файл), у ссылок только переменные. Фон рисует сам WebView: заданный на html,
+ * он не дал бы фону body страницы закрыть всё окно (как `HtmlOverlayTheme` в agterm).
  */
 object PageTheme {
+    private val HEX = Regex("#[0-9a-fA-F]{6}")
+
+    /** Цвет из `backgroundColor` страницы; остальное (имя, мусор) не берём. */
+    fun hex(color: String?): String? = color?.takeIf { HEX.matches(it) }
+
+    /** Тёмный ли фон (agtermCore `ThemeBrightness.isDark`): от этого зависит цвет текста на нём. */
+    fun isDark(hex: String): Boolean {
+        val (r, g, b) = listOf(1, 3, 5).map { hex.substring(it, it + 2).toInt(16) }
+        return 0.299 * r + 0.587 * g + 0.114 * b < 127.5
+    }
+
+    /** Переменные темы для страницы-ссылки со своим JavaScript: стиль ставится до её скриптов. */
+    fun script(css: String) = "if(window===window.top){const put=()=>{const r=document.documentElement;if(!r)return false;" +
+        "const s=document.createElement('style');s.id='agterm-theme';s.textContent=${kotlinx.serialization.json.JsonPrimitive(css)};r.prepend(s);return true};" +
+        "if(!put())new MutationObserver((_,o)=>{if(put())o.disconnect()}).observe(document,{childList:true})}"
+
     fun css(background: String, foreground: String, dark: Boolean, palette: List<String>, styled: Boolean): String {
         val vars = buildString {
             append("--agterm-background: $background; --agterm-foreground: $foreground;")
             palette.forEachIndexed { i, c -> append(" --agterm-color-$i: $c;") }
         }
-        val scheme = if (styled) "color-scheme: ${if (dark) "dark" else "light"}; color: $foreground; background-color: $background; " else ""
+        val scheme = if (styled) "color-scheme: ${if (dark) "dark" else "light"}; color: $foreground; " else ""
         return ":where(html) { $scheme$vars }"
     }
 

@@ -94,8 +94,13 @@ data class PageColors(val background: String, val foreground: String, val dark: 
 private fun Color.hex() = "#%06x".format(toArgb() and 0xffffff)
 
 @Composable
-fun pageColors(): PageColors {
+fun pageColors(backgroundColor: String? = null): PageColors {
     val mode by Appearance.theme
+    // фон, заданный странице (`--background-color`), и читаемый на нём текст
+    PageTheme.hex(backgroundColor)?.let { bg ->
+        val dark = PageTheme.isDark(bg)
+        return PageColors(bg, (if (dark) Palettes.dark else Palettes.light).onBackground.hex(), dark)
+    }
     val dark = resolveTheme(mode, isSystemInDarkTheme()) != ThemeMode.LIGHT
     return PageColors(MaterialTheme.colorScheme.background.hex(), MaterialTheme.colorScheme.onBackground.hex(), dark)
 }
@@ -239,6 +244,8 @@ fun imageHtml(src: String, css: String) =
         "<script>function c(){var i=document.images[0];document.body.style.paddingTop=Math.max(0,(innerHeight-i.offsetHeight)/2)+'px'}" +
         "addEventListener('resize',c);document.images[0].addEventListener('load',c);c()</script></body></html>"
 
+private fun forbidden() = WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+
 /** Своя команда page-строки (iOS `PanePages.ownCommand`): null — выполнена, иначе отказ, как его дал бы мак. */
 private fun ownCommand(view: WebView, control: PageControl, own: PageBridge.Own): String? = when (own) {
     is PageBridge.Own.Reload -> { if (own.current) view.reload() else control.reloadOriginal(); null }
@@ -278,13 +285,13 @@ fun PageWeb(
     /** Системное «назад» сначала листает историю страницы (iOS #1399); у страницы панели и скрытой — нет: список и терминал над ней. */
     takesBack: Boolean = true,
 ) {
-    if (page.source is PageSource.Pdf) return PdfPages(page.source.path, fetch, modifier, onLoad)
+    if (page.source is PageSource.Pdf) return PdfPages(page.source.path, fetch, modifier, control, onLoad)
     if (page.source is PageSource.Text) {
         val t = remember(page.page) { TextController(log = false, follow = false, path = page.source.path) }
         return TextPageView(page, fetch, null, t, modifier, onLoad = onLoad)
     }
     val ctx = LocalContext.current
-    val colors = pageColors()
+    val colors = pageColors(page.backgroundColor)
     var web by remember { mutableStateOf<WebView?>(null) }
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -297,7 +304,8 @@ fun PageWeb(
     // включён только пока есть куда листать: иначе predictive back показал бы уход со страницы, а не случилось бы ничего
     androidx.activity.compose.BackHandler(enabled = takesBack && canBack) { web?.goBack() }
     val origin = PageOrigin.host(page.page)
-    val firstHost = (page.source as? PageSource.Url)?.let { Uri.parse(it.url).host }
+    val home = (page.source as? PageSource.Url)?.url
+    fun allowed(url: String) = home != null && (page.browse || dev.agdroid.core.PageRules.staysHome(url, home))
     val assets = remember { { name: String -> ctx.assets.open(name).bufferedReader().use { it.readText() } } }
     val document = page.source is PageSource.Document
     val links = page.markdownLinks?.takeIf { page.source is PageSource.Markdown }
@@ -368,7 +376,11 @@ fun PageWeb(
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    settings.builtInZoomControls = true // щипок; кнопок «+ −» нет
+                    settings.displayZoomControls = false
                     runCatching { settings.isAlgorithmicDarkeningAllowed = false }
+                    if (home != null && page.javascript && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
+                        WebViewCompat.addDocumentStartJavaScript(this, PageTheme.script(colors.css(styled = false)), setOf("*"))
                     setBackgroundColor(android.graphics.Color.parseColor(colors.background))
                     // снаружи в страницу тащат только текст: файл (uri, картинка) не принимаем
                     setOnDragListener { _, e ->
@@ -384,8 +396,10 @@ fun PageWeb(
                         }
 
                         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                            if (document) return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
-                            if (request.url.host != origin) return null
+                            if (document) return forbidden()
+                            // отправку формы (POST) shouldOverrideUrlLoading не видит: чужой адрес останавливаем здесь, а по 204 WebView остаётся на странице
+                            if (request.url.host != origin) return if (request.isForMainFrame && !allowed(request.url.toString()))
+                                WebResourceResponse("text/plain", "utf-8", 204, "No Content", emptyMap(), ByteArrayInputStream(ByteArray(0))) else null
                             val path = request.url.path ?: return null
                             if (links != null) return linkedMarkdown(path, request.isForMainFrame)
                             return try {
@@ -413,8 +427,10 @@ fun PageWeb(
                             }
                             if (u.host == origin && !document) return false
                             val isWeb = u.scheme == "http" || u.scheme == "https"
-                            if (page.source is PageSource.Url && isWeb && (page.browse || u.host == firstHost)) return false
-                            if (isWeb) outside = u
+                            // встроенный кадр (карта, видео) может быть с другого сайта, как в iOS
+                            if (home != null && isWeb && (!request.isForMainFrame || allowed(u.toString()))) return false
+                            // спрашиваем только по нажатию: скрипт страницы мог бы показывать диалог без конца
+                            if (isWeb && (request.hasGesture() || request.isRedirect)) outside = u
                             return true
                         }
 
@@ -507,6 +523,7 @@ fun PageWeb(
     control.reloadOriginal = { error = null; gone = false; generation++ }
     LaunchedEffect(web, page.source, colors, generation) {
         val w = web ?: return@LaunchedEffect
+        w.setBackgroundColor(android.graphics.Color.parseColor(colors.background)) // тема сменилась при открытой странице
         val base = "https://$origin/"
         try {
             when (val s = page.source) {
@@ -558,69 +575,5 @@ fun PageWeb(
             title = { Text(stringResource(R.string.page_open_browser)) }, text = { Text(u.toString()) },
             confirmButton = { TextButton(onClick = { outside = null; runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, u)) } }) { Text(stringResource(R.string.open)) } },
             dismissButton = { TextButton(onClick = { outside = null }) { Text(stringResource(android.R.string.cancel)) } })
-    }
-}
-
-/** Открытый PDF: рендерер не потокобезопасен и держит одну страницу — доступ под замком. */
-class PdfDoc(private val file: java.io.File) : AutoCloseable {
-    private val fd = android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY)
-    private val renderer = android.graphics.pdf.PdfRenderer(fd)
-    private val lock = kotlinx.coroutines.sync.Mutex()
-    val count get() = renderer.pageCount
-
-    /** Страница [i] шириной [width] пикселей, на белом листе. */
-    suspend fun render(i: Int, width: Int): android.graphics.Bitmap = lock.withLock {
-        withContext(Dispatchers.IO) {
-            renderer.openPage(i).use { p ->
-                val h = (p.height.toFloat() * width / p.width).toInt().coerceIn(1, 8192)
-                android.graphics.Bitmap.createBitmap(width, h, android.graphics.Bitmap.Config.ARGB_8888).also { b ->
-                    b.eraseColor(android.graphics.Color.WHITE)
-                    p.render(b, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                }
-            }
-        }
-    }
-
-    override fun close() { runCatching { renderer.close() }; runCatching { fd.close() }; file.delete() }
-}
-
-/** PDF без WebView (он PDF не показывает): байты по каналу → PdfRenderer; страницы рисуются по мере прокрутки. */
-@Composable
-private fun PdfPages(path: String, fetch: (String) -> PageServeClient.Response, modifier: Modifier, onLoad: (WebLoad, String?) -> Unit) {
-    val ctx = LocalContext.current
-    var doc by remember { mutableStateOf<PdfDoc?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
-    DisposableEffect(path) { onDispose { doc?.close(); doc = null } }
-    LaunchedEffect(path) {
-        onLoad(WebLoad("loading"), path)
-        try {
-            doc = withContext(Dispatchers.IO) {
-                val bytes = fetch(path).body
-                require(bytes.size >= 4 && String(bytes, 0, 4, Charsets.ISO_8859_1) == "%PDF") { "not a PDF" }
-                PdfDoc(java.io.File.createTempFile("page", ".pdf", ctx.cacheDir).apply { writeBytes(bytes) })
-            }
-            onLoad(WebLoad("loaded", path.substringAfterLast('/')), path)
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = e.message ?: e.toString()
-            onLoad(WebLoad("failed", error = error), path)
-        }
-    }
-    val width = ctx.resources.displayMetrics.widthPixels
-    Box(modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer).testTag("page-pdf")) {
-        val d = doc
-        when {
-            error != null -> Text(stringResource(R.string.page_load_failed) + "\n" + error, Modifier.align(Alignment.Center).padding(24.dp))
-            d == null -> CircularProgressIndicator(Modifier.align(Alignment.Center))
-            else -> androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(d.count) { i ->
-                    val bmp by androidx.compose.runtime.produceState<android.graphics.Bitmap?>(null, d, i) { value = runCatching { d.render(i, width) }.getOrNull() }
-                    val b = bmp
-                    if (b == null) Box(Modifier.fillMaxWidth().aspectRatio(0.707f).background(Color.White))
-                    else androidx.compose.foundation.Image(b.asImageBitmap(), null, Modifier.fillMaxWidth(), contentScale = androidx.compose.ui.layout.ContentScale.FillWidth)
-                }
-            }
-        }
     }
 }

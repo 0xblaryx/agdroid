@@ -182,3 +182,23 @@ object PageOrigin {
     fun url(page: String, path: String) = "https://" + host(page) + encodePath(path)
     private fun encodePath(path: String) = path.split('/').joinToString("/") { java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
 }
+
+/**
+ * Куда страница-ссылка без `browse` ходит сама (iOS `HtmlNavigationPolicy`): только свой адрес целиком — схема, хост и порт.
+ * Один хост с другим портом — уже другой сервер. Переход http → https того же сайта пускаем: так отвечает обычный сервер.
+ */
+object PageRules {
+    fun staysHome(url: String, first: String): Boolean {
+        val to = parts(url) ?: return false
+        val home = parts(first) ?: return false
+        return to == home || (home.first == "http" && to.first == "https" && to.second == home.second && home.third == 80 && to.third == 443)
+    }
+
+    private fun parts(url: String): Triple<String, String, Int>? {
+        // путь и запрос WebView отдаёт и с символами, которых java.net.URI не терпит
+        val u = runCatching { java.net.URI(url.substringBefore('#').substringBefore('?').split("/").take(3).joinToString("/")) }.getOrNull() ?: return null
+        val scheme = u.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        return Triple(scheme, u.host?.lowercase() ?: return null, if (u.port != -1) u.port else if (scheme == "https") 443 else 80)
+    }
+}

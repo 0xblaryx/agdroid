@@ -72,6 +72,16 @@ class PagesTest {
         assertNull(PageServeFrame.parse("""{"id":1,"kind":"chunk","data":"!!!"}"""))
     }
 
+    // страница без browse уходила на другой порт того же хоста: это уже другой сервер
+    @Test fun aPageStaysAtItsOwnAddress() {
+        fun stays(url: String, first: String = "http://localhost:3000/app") = PageRules.staysHome(url, first)
+        assertTrue(stays("http://LOCALHOST:3000/other?q=a b|c#x"))
+        for (away in listOf("http://localhost:4000/app", "https://localhost:3000/app", "http://localhost.evil.com:3000/", "http://localhost:3000@evil.com/", "file:///etc/hosts"))
+            assertFalse(away, stays(away))
+        assertTrue(stays("https://example.com/login", "http://example.com/"))
+        assertFalse(stays("http://example.com/", "https://example.com/"))
+    }
+
     @Test fun originIsPerPageAndEncodesPath() {
         assertEquals("aaaa-1.agterm-page.invalid", PageOrigin.host("AAAA-1"))
         assertEquals("https://aaaa-1.agterm-page.invalid/Users/u/my%20dir/i.html", PageOrigin.url("AAAA-1", "/Users/u/my dir/i.html"))
