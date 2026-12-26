@@ -6,6 +6,19 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Added
+
+- Long-press or tap the menu on a host in the Hosts list to rename or remove it (as on the iPhone), with a Material 3 confirmation dialog before removing.
+
+### Changed
+
+- The Hosts list now tells apart a host that was never reached (dimmed, tap to retry) from one that lost a live connection (spinner with the reason, tap to open), and shows distinct orange messages when a host is stopped because its key changed (tap for details), it refused this phone's key, or the key is locked (as on the iPhone).
+
+### Fixed
+
+- A refused phone key, a cancelled fingerprint or PIN prompt, or a changed host key now stops background reconnects, away checks, and page/terminal retries instead of redialing in a loop, and stays stopped when leaving and returning to the host: only locked hosts rearm on a genuine return to the app, a refused key waits for an explicit retry, and a changed host key opens details without redialing.
+- Tapping Retry, Refresh, or a stopped host asks for your fingerprint or PIN again right away after cancelling, Add a host permits the next required prompt, concurrent hosts share a single prompt, a late prompt answer after timeout or cancellation is ignored, and a stale key grant is cleared if signing fails.
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

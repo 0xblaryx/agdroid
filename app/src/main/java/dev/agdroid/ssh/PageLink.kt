@@ -28,7 +28,7 @@ class PageLink(
         data class Live(val page: PresentationPage) : Phase
         /** [page] — что уже на экране (null, если ещё ничего не открывали). */
         data class Reconnecting(val page: PresentationPage?, val reason: UiText) : Phase
-        data class Failed(val reason: UiText) : Phase
+        data class Failed(val reason: UiText, val stop: CatalogStream.StopReason? = null) : Phase
         /** Строки на маке больше нет (закрыли там). */
         data object Gone : Phase
     }
@@ -38,32 +38,79 @@ class PageLink(
     private val lock = Object()
     @Volatile private var closing = false
     private var conn: HostConnection? = null
+    private var activeAbort: HostConnection.DialAbort? = null
     @Volatile private var client: PageServeClient? = null
     private var shown: PresentationPage? = null
 
     fun start() { thread(name = "page-link", isDaemon = true) { open(0) } }
 
+    private fun getConnection(): HostConnection {
+        synchronized(lock) {
+            if (closing) throw java.io.IOException("page link closed")
+            conn?.let { return it }
+        }
+        val abort = HostConnection.DialAbort()
+        synchronized(lock) {
+            if (closing) throw java.io.IOException("page link closed")
+            conn?.let { return it }
+            activeAbort = abort
+        }
+        val fresh = try {
+            HostConnection.withAbort(abort) { connect() }
+        } finally {
+            synchronized(lock) { if (activeAbort === abort) activeAbort = null }
+        }
+        val adopted = synchronized(lock) {
+            if (closing || abort.isAborted) null
+            else conn ?: fresh.also { conn = it }
+        }
+        if (adopted !== fresh) runCatching { fresh.close() }
+        return adopted ?: throw java.io.IOException("page link closed")
+    }
+
     private fun open(failures: Int) {
         if (closing) return
         val result = try {
-            val c = synchronized(lock) { conn ?: connect().also { conn = it } }
+            val c = getConnection()
+            if (closing) return
             PageAttach.expect(c.pageClaim(claim), expectPage)
         } catch (e: Exception) {
             dropConnection()
+            if (closing) return
+            if (e.waitsForUser()) {
+                _state.value = Phase.Failed(UiText.from(e), stop = stopReasonOf(e))
+                return
+            }
             PageAttach.Result.NoAnswer
         }
+        if (closing) return
         when (result) {
             is PageAttach.Result.Ok -> {
                 val page = result.page
                 shown = page
                 if (page.source.usesChannel) {
                     try {
-                        client = synchronized(lock) { conn!! }.pageServe(page.token) { onChannelLost() }
+                        val c = getConnection()
+                        if (closing) return
+                        val cl = c.pageServe(page.token, { onChannelLost() }, guard = { !closing })
+                        val kept = synchronized(lock) {
+                            if (closing) false else { client = cl; true }
+                        }
+                        if (!kept) {
+                            runCatching { cl.close() }
+                            return
+                        }
                     } catch (e: Exception) {
-                        dropConnection(); return retry(failures + 1, UiText.from(e))
+                        dropConnection()
+                        if (closing) return
+                        if (e.waitsForUser()) {
+                            _state.value = Phase.Failed(UiText.from(e), stop = stopReasonOf(e))
+                            return
+                        }
+                        return retry(failures + 1, UiText.from(e))
                     }
                 }
-                _state.value = Phase.Live(page)
+                if (!closing) _state.value = Phase.Live(page)
             }
             PageAttach.Result.NoAnswer -> { dropConnection(); retry(failures + 1, UiText.of(R.string.mac_no_answer)) }
             is PageAttach.Result.Refused -> _state.value = if (result.reason.startsWith("no such session")) Phase.Gone else Phase.Failed(
@@ -71,24 +118,43 @@ class PageLink(
         }
     }
 
+    private fun waitDelay(ms: Long): Boolean = synchronized(lock) {
+        val deadline = System.nanoTime() + ms * 1_000_000L
+        while (!closing) {
+            val left = (deadline - System.nanoTime()) / 1_000_000L
+            if (left <= 0) break
+            try { lock.wait(left) } catch (_: InterruptedException) { return false }
+        }
+        !closing
+    }
+
     private fun retry(failures: Int, reason: UiText) {
         if (closing) return
         _state.value = Phase.Reconnecting(shown, reason)
         val delay = (retryBaseMs shl (failures - 1).coerceIn(0, 5)).coerceAtMost(30 * retryBaseMs)
-        Thread.sleep(delay)
-        open(failures)
+        if (waitDelay(delay)) open(failures)
     }
 
     private fun onChannelLost() {
         if (closing) return
         thread(name = "page-link", isDaemon = true) {
+            if (closing) return@thread
             _state.value = Phase.Reconnecting(shown, UiText.of(R.string.link_dropped))
-            Thread.sleep(retryBaseMs)
-            open(0)
+            if (waitDelay(retryBaseMs)) open(0)
         }
     }
 
-    private fun dropConnection() = synchronized(lock) { runCatching { conn?.close() }; conn = null }
+    private fun stopReasonOf(e: Throwable): CatalogStream.StopReason = when (e) {
+        is HostKeyMismatch -> CatalogStream.StopReason.HOST_KEY_CHANGED
+        is KeyRefused -> CatalogStream.StopReason.KEY_REFUSED
+        is PresenceNeeded -> e.stopReason()
+        else -> CatalogStream.StopReason.OTHER
+    }
+
+    private fun dropConnection() {
+        val old = synchronized(lock) { conn.also { conn = null } }
+        runCatching { old?.close() }
+    }
 
     /** Файл страницы по абсолютному пути на маке; во время переподключения ждёт новый канал до [timeoutMs]. */
     fun fetch(path: String, timeoutMs: Long = 30_000): PageServeClient.Response {
@@ -112,11 +178,26 @@ class PageLink(
         }
     }
 
-    /** Уход с экрана: снимаем каналы, страница на маке остаётся. */
+    /** Уход с экрана: мгновенно отцепляем и закрываем каналы и pre-adoption вход в фоне (не блокируя Main). */
     override fun close() {
-        closing = true
-        runCatching { client?.close() }
-        dropConnection()
+        val oldAbort: HostConnection.DialAbort?
+        val oldClient: PageServeClient?
+        val oldConn: HostConnection?
+        synchronized(lock) {
+            if (closing) return
+            closing = true
+            oldAbort = activeAbort.also { activeAbort = null }
+            oldClient = client.also { client = null }
+            oldConn = conn.also { conn = null }
+            lock.notifyAll()
+        }
+        if (oldAbort != null || oldClient != null || oldConn != null) {
+            thread(name = "page-link-close", isDaemon = true) {
+                runCatching { oldAbort?.abort() }
+                runCatching { oldClient?.close() }
+                runCatching { oldConn?.close() }
+            }
+        }
     }
 
     companion object {

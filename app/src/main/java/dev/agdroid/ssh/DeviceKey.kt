@@ -97,29 +97,14 @@ object DeviceKey {
             override fun sign(message: ByteArray, hashAlgorithm: String): ByteArray {
                 fun once() = ECDSASHA2NISTP256Verify.get().generateSignature(message, privateKey(alias), null)
                 if (!presence) return once()
-                // подключение из приложения (окно спросить есть) — как на iPhone, своё подтверждение раз в 5 минут,
-                // разблокировка экрана не в счёт; фоновое наблюдение за уведомлениями спросить не может и идёт по Keystore
-                if (gate.asker != null && !gate.fresh()) {
-                    if (Looper.myLooper() == Looper.getMainLooper() || !gate.await()) throw PresenceNeeded()
-                }
-                return try { once() } catch (e: Exception) {
-                    when {
-                        e.caused<KeyPermanentlyInvalidatedException>() -> throw PresenceNeeded(invalidated = true)
-                        // экран заблокирован: Keystore отвечает «device locked», спросить сейчас всё равно негде
-                        e.caused<UserNotAuthenticatedException>() || e.caused<android.security.KeyStoreException>() -> {
-                            // главный поток ответа не дождётся: окно показывает он же
-                            if (Looper.myLooper() == Looper.getMainLooper() || !gate.await()) throw PresenceNeeded()
-                            try { once() } catch (e: Exception) {
-                                // подтвердили, а Keystore всё равно не подписывает: новое окно не поможет, не спрашивать по кругу
-                                if (e.caused<UserNotAuthenticatedException>() || e.caused<android.security.KeyStoreException>()) {
-                                    gate.quiet()
-                                    throw PresenceNeeded(refused = true)
-                                } else throw e
-                            }
-                        }
-                        else -> throw e
-                    }
-                }
+                return signWithGate(
+                    gate = gate,
+                    onMainThread = Looper.myLooper() == Looper.getMainLooper(),
+                    sign = ::once,
+                    isInvalidated = { it.caused<KeyPermanentlyInvalidatedException>() },
+                    // экран заблокирован или ключ просит новое подтверждение; главный поток ответа не дождётся
+                    isAuthFailure = { it.caused<UserNotAuthenticatedException>() || it.caused<android.security.KeyStoreException>() },
+                )
             }
         }
     }

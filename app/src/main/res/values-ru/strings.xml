@@ -349,7 +349,11 @@
     <string name="action_unanswered_snooze">%1$s не ответил. Snooze мог измениться: проверьте список.</string>
     <string name="action_unanswered_unsnooze">%1$s не ответил. «%2$s», возможно, ещё спит: проверьте список.</string>
     <string name="host_unreachable">недоступен</string>
-    <string name="host_unreachable_seen">недоступен · был на связи %1$s</string>
+    <string name="host_last_seen">был на связи %1$s</string>
+    <string name="host_key_refused_row">хост не принял ключ телефона · нажмите, чтобы повторить</string>
+    <string name="host_locked_row">заблокировано · нажмите, чтобы разблокировать</string>
+    <string name="host_stopped_row">остановлено · нажмите, чтобы повторить</string>
+    <string name="host_remove">Удалить</string>
     <string name="host_incomplete">неполный</string>
     <plurals name="host_windows">
         <item quantity="one">%1$d окно</item>

@@ -174,73 +174,84 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         if (AppLock.started(this)) lockAsk = true
     }
 
+    /** Замок только что встал: спросить отпечаток при первом onResume, а не при каждом (окно само ставит экран на паузу). */
+    private var lockAsk = false
+    private val presence = PresenceLifecycle(DeviceKey.gate, CatalogHub.shared) { AppLock.locked.value }
+    private val unlocking = java.util.concurrent.atomic.AtomicBoolean(false)
+
     override fun onStop() {
         AppLock.stopped()
         super.onStop()
     }
-
-    /** Замок только что встал: спросить отпечаток при первом onResume, а не при каждом (окно само ставит экран на паузу). */
-    private var lockAsk = false
-    private val unlocking = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** Отпечаток для замка — тем же окном, что и для ключа: ответ засчитывается и подключениям на 5 минут. */
     private fun unlock() {
         if (!unlocking.compareAndSet(false, true)) return
         DeviceKey.gate.reset()
         thread(name = "app-unlock") {
-            try { if (DeviceKey.gate.await()) runOnUiThread { AppLock.locked.value = false } } finally { unlocking.set(false) }
+            try {
+                if (DeviceKey.gate.await()) runOnUiThread {
+                    AppLock.locked.value = false
+                    presence.onUnlocked()
+                }
+            } finally { unlocking.set(false) }
         }
     }
 
     override fun onResume() {
         super.onResume()
         UpdateInstall.resume(this) // вернулись из настройки «Установка приложений»
-        DeviceKey.gate.reset()
-        DeviceKey.gate.asker = ::askPresence
         DeviceKey.dropLegacyUnless(store.all())
         // после onResume: окно отпечатка показывается только экрану в состоянии RESUMED, а оно наступает после возврата отсюда
         if (lockAsk) { lockAsk = false; window.decorView.post { unlock() } }
     }
 
-    override fun onPause() {
-        if (DeviceKey.gate.asker == ::askPresence) DeviceKey.gate.asker = null
-        super.onPause()
-    }
-
     /** Окно отпечатка или PIN (iOS PresenceGate.authorizeSigning): ключ телефона подпишет следующие 5 минут. */
-    private fun askPresence(done: (Boolean) -> Unit): Boolean {
-        if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return false
-        runOnUiThread {
-            runCatching {
-                val prompt = androidx.biometric.BiometricPrompt(this, androidx.core.content.ContextCompat.getMainExecutor(this),
-                    object : androidx.biometric.BiometricPrompt.AuthenticationCallback() {
-                        override fun onAuthenticationSucceeded(result: androidx.biometric.BiometricPrompt.AuthenticationResult) = done(true)
-                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) = done(false)
-                    })
-                val info = androidx.biometric.BiometricPrompt.PromptInfo.Builder()
-                    .apply {
-                        // одно окно на замок и ключ; под замком — подписи замка
-                        if (AppLock.locked.value) setTitle(getString(R.string.app_lock_title)).setSubtitle(getString(R.string.app_lock_sub))
-                        else setTitle(getString(R.string.presence_title)).setSubtitle(getString(R.string.presence_sub))
-                    }
-                    // лицо узнано — сразу дальше, без кнопки «Подтвердить» (подсказка: производитель может её не учесть)
-                    .setConfirmationRequired(false)
-                    .apply {
-                        // сильная биометрия вместе с PIN в одном окне есть только с Android 11
-                        if (android.os.Build.VERSION.SDK_INT >= 30) setAllowedAuthenticators(
-                            androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG or androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL)
-                        else @Suppress("DEPRECATION") setDeviceCredentialAllowed(true)
-                    }
-                    .build()
-                prompt.authenticate(info)
-            }.onFailure { done(false) }
-        }
-        return true
-    }
+    private fun askPresence(done: (dev.agdroid.ssh.PresenceGate.Outcome) -> Unit): Boolean = presence.dispatchPrompt(
+        isResumed = { lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) && !isFinishing && !isDestroyed },
+        postToMain = { runOnUiThread(it) },
+        show = { finish ->
+            val prompt = androidx.biometric.BiometricPrompt(this, androidx.core.content.ContextCompat.getMainExecutor(this),
+                object : androidx.biometric.BiometricPrompt.AuthenticationCallback() {
+                    override fun onAuthenticationSucceeded(result: androidx.biometric.BiometricPrompt.AuthenticationResult) = finish(true)
+                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) =
+                        finish(false, systemCancel = errorCode == androidx.biometric.BiometricPrompt.ERROR_CANCELED)
+                })
+            val info = androidx.biometric.BiometricPrompt.PromptInfo.Builder()
+                .apply {
+                    // одно окно на замок и ключ; под замком — подписи замка
+                    if (AppLock.locked.value) setTitle(getString(R.string.app_lock_title)).setSubtitle(getString(R.string.app_lock_sub))
+                    else setTitle(getString(R.string.presence_title)).setSubtitle(getString(R.string.presence_sub))
+                }
+                // лицо узнано — сразу дальше, без кнопки «Подтвердить» (подсказка: производитель может её не учесть)
+                .setConfirmationRequired(false)
+                .apply {
+                    // сильная биометрия вместе с PIN в одном окне есть только с Android 11
+                    if (android.os.Build.VERSION.SDK_INT >= 30) setAllowedAuthenticators(
+                        androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG or androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                    else @Suppress("DEPRECATION") setDeviceCredentialAllowed(true)
+                }
+                .build()
+            prompt.authenticate(info)
+        },
+        done = done,
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // LifecycleEventObserver получает ON_RESUME строго ПОСЛЕ того, как lifecycle.currentState стал RESUMED:
+        // разбуженный поток каталога сразу допускается к показу окна биометрии.
+        lifecycle.addObserver(androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_START -> presence.onStart()
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> presence.onResume(::askPresence)
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> presence.onPause(::askPresence)
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> presence.onStop()
+                androidx.lifecycle.Lifecycle.Event.ON_DESTROY -> presence.onDestroy(::askPresence)
+                else -> {}
+            }
+        })
         store = HostStore(this)
         Appearance.load(this)
         // E2E: `am start … --ez assumeAway true` в отладочной сборке — служба считает мак свободным
@@ -279,14 +290,21 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 // под замком приложение не видно и спецвозможностям: дерево семантики пустое
                 Surface(Modifier.fillMaxSize().then(if (locked) Modifier.clearAndSetSemantics {} else Modifier)) {
                     when (val s = screen) {
-                        Screen.Hosts -> HostsScreen(hosts, onAdd = { screen = Screen.AddHost }, onOpen = { screen = Screen.HostDetail(it) }, onSettings = { screen = Screen.Settings })
+                        Screen.Hosts -> HostsScreen(
+                            hosts = hosts,
+                            onAdd = { presence.onAddHost(); screen = Screen.AddHost },
+                            onOpen = { screen = Screen.HostDetail(it) },
+                            onRename = { host, name -> store.save(host.copy(name = name)); hosts = store.all() },
+                            onRemove = { host -> CatalogHub.shared.forget(host.streamKey); store.remove(host); hosts = store.all() },
+                            onSettings = { screen = Screen.Settings },
+                        )
                         Screen.Settings -> SettingsScreen(onBack = back, notifications = { NotificationsRow() })
                         Screen.Welcome -> WelcomeScreen(notifications = { NotificationsRow() }, onDone = { screen = Screen.Hosts })
                         Screen.AddHost -> AddHostScreen(onBack = back, onDone = { screen = Screen.HostDetail(it); hosts = store.all() })
                         // свой экран на хост: окно с ответом одного хоста не остаётся над другим, открытым из уведомления
                         is Screen.HostDetail -> key(s.host.streamKey) { HostDetailScreen(s.host, s.focus, onBack = back,
                             onOpen = { row, keeping -> screen = if (row.session.isPage) Screen.Page(s.host, row.session, row.window) else Screen.Terminal(s.host, row.session, row.window, keeping) },
-                            onRemoved = { store.remove(s.host); hosts = store.all(); screen = Screen.Hosts },
+                            onRemoved = { CatalogHub.shared.forget(s.host.streamKey); store.remove(s.host); hosts = store.all(); screen = Screen.Hosts },
                             onRenamed = { renamed -> store.save(renamed); hosts = store.all(); screen = s.copy(host = renamed) }) }
                         is Screen.Terminal -> PaneScreen(s.host, s.session, s.window, s.keeping, onBack = back)
                         is Screen.Page -> {
@@ -318,108 +336,48 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     private fun pairingName(): String = getSharedPreferences("settings", MODE_PRIVATE).getString("pairingName", null)
         ?: dev.agdroid.hosts.cleanPhoneName(deviceName().trim().replace(Regex("\\s+"), "-"))
 
-    @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun HostsScreen(hosts: List<Host>, onAdd: () -> Unit, onOpen: (Host) -> Unit, onSettings: () -> Unit) {
-        val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-        Scaffold(
-            modifier = Modifier.readableScreen(MaterialTheme.colorScheme.background).nestedScroll(scroll.nestedScrollConnection),
-            topBar = {
-                LargeTopAppBar(title = { Text(stringResource(R.string.hosts_title)) }, scrollBehavior = scroll,
-                    actions = { IconButton(onClick = onSettings, modifier = Modifier.testTag("settings")) { Icon(Icons.Outlined.Settings, stringResource(R.string.settings)) } })
+    private fun HostsScreen(
+        hosts: List<Host>,
+        onAdd: () -> Unit,
+        onOpen: (Host) -> Unit,
+        onRename: (Host, String) -> Unit,
+        onRemove: (Host) -> Unit,
+        onSettings: () -> Unit,
+    ) {
+        val streams = remember { mutableMapOf<String, CatalogStream>() }
+        HostsListScreen(
+            hosts = hosts,
+            rowState = { h ->
+                val stream = remember(h.streamKey) {
+                    CatalogHub.shared.acquire(h.streamKey) { HostLogin.open(h) }
+                }
+                streams[h.streamKey] = stream
+                DisposableEffect(h.streamKey, stream) {
+                    onDispose {
+                        if (streams[h.streamKey] === stream) streams.remove(h.streamKey)
+                        CatalogHub.shared.release(h.streamKey, stream)
+                    }
+                }
+                val state by stream.state.collectAsState()
+                SeenWhileLive(h, state.status)
+                state
             },
-            floatingActionButton = {
-                ExtendedFloatingActionButton(onClick = onAdd, icon = { Icon(Icons.Outlined.Add, null) }, text = { Text(stringResource(R.string.hosts_add)) })
-            },
-        ) { inner ->
-            LazyColumn(Modifier.padding(inner).fillMaxSize().readable()) {
-                UpdateCheck.offer.value?.let { r -> item(key = "update") {
+            lastSeenMs = { h -> LastSeen.get(this@MainActivity, h) },
+            onAdd = onAdd,
+            onOpen = onOpen,
+            onRetry = { h -> presence.retryHost(streams[h.streamKey]) },
+            onMismatch = { h, _ -> onOpen(h) },
+            onRename = onRename,
+            onRemove = onRemove,
+            onSettings = onSettings,
+            banner = UpdateCheck.offer.value?.let { r ->
+                {
                     var details by remember { mutableStateOf(false) }
                     UpdateBanner(r, onLater = { UpdateCheck.later(this@MainActivity) }, onDetails = { details = true },
                         Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                     if (details) UpdateDialog(r, onLater = { details = false; UpdateCheck.later(this@MainActivity) },
                         onSkip = { details = false; UpdateCheck.skip(this@MainActivity) }, onClose = { details = false })
-                } }
-                if (hosts.isEmpty()) item {
-                    Text(stringResource(R.string.hosts_empty),
-                        Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                itemsIndexed(hosts, key = { _, it -> "${it.user}@${it.address}:${it.port}" }) { i, h ->
-                    HostRow(h, Modifier.groupedItem(i, hosts.size)) { onOpen(h) }
-                }
-                if (hosts.isNotEmpty()) item {
-                    Text(stringResource(R.string.hosts_footer),
-                        Modifier.padding(horizontal = 32.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        }
-    }
-
-    /**
-     * Строка хоста (iOS HostsView.swift `HostRow`, `HostSummary`): как стоит связь, когда был на связи, число окон
-     * и худший статус. Держит тот же общий поток каталога, что экран сессий и фоновая служба.
-     */
-    @Composable
-    private fun HostRow(h: Host, modifier: Modifier, onOpen: () -> Unit) {
-        val stream = remember(h) {
-            CatalogHub.shared.acquire(h.streamKey) { HostLogin.open(h) }
-        }
-        DisposableEffect(stream) { onDispose { CatalogHub.shared.release(h.streamKey, stream) } }
-        val state by stream.state.collectAsState()
-        SeenWhileLive(h, state.status)
-        val unreachable = state.status is CatalogStream.Status.Retrying
-        val muted = MaterialTheme.colorScheme.onSurfaceVariant
-        ListItem(
-            modifier = modifier.clickable(onClick = onOpen).alpha(if (unreachable) 0.5f else 1f).testTag("host:${h.name}"),
-            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-            leadingContent = { Icon(if (h.kind == "server") Icons.Outlined.Dns else Icons.Outlined.LaptopMac, null, Modifier.size(28.dp)) },
-            headlineContent = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(h.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                    Spacer(Modifier.width(8.dp))
-                    Text(stringResource(if (h.kind == "server") R.string.host_kind_server else R.string.host_kind_mac),
-                        style = MaterialTheme.typography.labelSmall, color = muted)
-                }
-            },
-            supportingContent = { Column {
-                when (val s = state.status) {
-                    CatalogStream.Status.Live -> Text(stringResource(R.string.sessions_connected))
-                    CatalogStream.Status.Connecting -> Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.sessions_connecting))
-                    }
-                    // без подтверждения личности хост не «недоступен»: связь есть, ключ ждёт отпечатка
-                    is CatalogStream.Status.Retrying -> if (s.reason.id == R.string.presence_needed || s.reason.id == R.string.presence_key_invalidated)
-                        Text(s.reason.get(this@MainActivity), color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis) else {
-                        val now by produceState(System.currentTimeMillis()) { while (true) { kotlinx.coroutines.delay(30_000); value = System.currentTimeMillis() } }
-                        val ago = LastSeen.get(this@MainActivity, h)?.let {
-                            if (now - it < 60_000) stringResource(R.string.host_seen_now)
-                            else android.text.format.DateUtils.getRelativeTimeSpanString(it, now, android.text.format.DateUtils.MINUTE_IN_MILLIS,
-                                android.text.format.DateUtils.FORMAT_ABBREV_RELATIVE).toString()
-                        }
-                        Text(ago?.let { stringResource(R.string.host_unreachable_seen, it) } ?: stringResource(R.string.host_unreachable),
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    is CatalogStream.Status.Refused -> Text(if (s.keyChanged != null) stringResource(R.string.key_changed_row) else s.reason.get(this@MainActivity),
-                        color = if (s.keyChanged != null) MaterialTheme.colorScheme.error else StatusColors.blocked, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
-                // сопряжён до ключа с подтверждением личности: входит без отпечатка, пока не сопрягут заново
-                if (!h.presence) Text(stringResource(R.string.presence_repair_row), color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("repair-host"))
-            } },
-            trailingContent = {
-                if (state.status == CatalogStream.Status.Live) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("host-summary")) {
-                    // число окон знает только мак; пока каталог не свежий, худший статус может быть неполным
-                    val windows = state.windows.size.takeIf { h.kind != "server" && it > 0 }
-                        ?.let { pluralStringResource(R.plurals.host_windows, it, it) }
-                    val text = listOfNotNull(windows, stringResource(R.string.host_incomplete).takeIf { !state.fresh }).joinToString(" · ")
-                    if (text.isNotEmpty()) Text(text, style = MaterialTheme.typography.labelMedium, color = muted)
-                    SessionList.worst(state.windows.map { it.second })?.let { w ->
-                        Spacer(Modifier.width(6.dp))
-                        StatusMark(w)
-                    }
                 }
             },
         )
@@ -494,6 +452,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         fun start(text: String) {
             focus.clearFocus() // ответ — под полем, клавиатура закрыла бы его
             val parsed = try { PairingCode.parse(text) } catch (e: PairingCode.Error) { status = e.text.get(this@MainActivity); return }
+            presence.onAddHost()
             busy = true
             thread {
                 try {
@@ -640,11 +599,11 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     @Composable
     private fun HostDetailScreen(host: Host, focus: String?, onBack: () -> Unit, onOpen: (SessionRow.Item, Boolean?) -> Unit, onRemoved: () -> Unit,
                                  onRenamed: (Host) -> Unit = {}) {
-        // тот же поток, что у фоновой службы: второй catalog subscribe на тот же мак не открываем
-        val stream = remember(host) {
+        // тот же поток, что у фоновой службы: ключ — streamKey, чтобы переименование не увеличивало счётчик ссылок
+        val stream = remember(host.streamKey) {
             CatalogHub.shared.acquire(host.streamKey) { HostLogin.open(host) }
         }
-        DisposableEffect(stream) { onDispose { CatalogHub.shared.release(host.streamKey, stream) } }
+        DisposableEffect(host.streamKey, stream) { onDispose { CatalogHub.shared.release(host.streamKey, stream) } }
         val state by stream.state.collectAsState()
         SeenWhileLive(host, state.status)
         var confirmForget by remember { mutableStateOf(false) }
@@ -661,17 +620,49 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         var working by remember { mutableStateOf<String?>(null) }
         var outcome by remember { mutableStateOf<String?>(null) }
         var created by remember { mutableStateOf<String?>(null) }
-        val acting = state.status == CatalogStream.Status.Live && state.fresh && working == null
+        val keyChanged = (state.status as? CatalogStream.Status.Refused)?.keyChanged
+        val hostKeyMismatch = keyChanged != null || (state.status as? CatalogStream.Status.Refused)?.stop == CatalogStream.StopReason.HOST_KEY_CHANGED
+        fun isMismatchNow(): Boolean =
+            (stream.state.value.status as? CatalogStream.Status.Refused)?.stop == CatalogStream.StopReason.HOST_KEY_CHANGED ||
+                stream.stopToCache()?.stop == CatalogStream.StopReason.HOST_KEY_CHANGED
+        val acting = !hostKeyMismatch && state.status == CatalogStream.Status.Live && state.fresh && working == null
         fun perform(label: String, unanswered: String, arguments: List<String>, operands: List<String> = emptyList(), onOk: (ActionReply.Ok) -> Unit = {},
                     onRefused: (ActionReply.Refused) -> Unit = { outcome = it.reason.get(this@MainActivity) }) {
+            if (isMismatchNow()) return
+            val abort = dev.agdroid.ssh.HostConnection.DialAbort()
+            if (!stream.attachActionAbort(abort)) return
             working = label
-            thread {
-                val reply = runCatching {
-                    val c = HostLogin.open(host)
-                    try { c.sessionAction(arguments, operands) } finally { c.close() }
-                }.getOrElse { ActionReply.Unanswered }
+            thread(name = "host-action", isDaemon = true) {
+                val reply = try {
+                    if (isMismatchNow() || abort.isAborted) ActionReply.Unanswered
+                    else runCatching {
+                        val c = dev.agdroid.ssh.HostConnection.withAbort(abort) { HostLogin.open(host) }
+                        try {
+                            if (!abort.register { runCatching { c.close() } } || isMismatchNow() || abort.isAborted) {
+                                ActionReply.Unanswered
+                            } else {
+                                c.sessionAction(arguments, operands, guard = { !isMismatchNow() && !abort.isAborted })
+                            }
+                        } finally {
+                            c.close()
+                        }
+                    }.onFailure { e ->
+                        if (e is dev.agdroid.ssh.HostKeyMismatch) {
+                            stream.stopWith(
+                                CatalogStream.Status.Refused(
+                                    e.text,
+                                    keyChanged = e.presented.takeIf { it.isNotEmpty() },
+                                    stop = CatalogStream.StopReason.HOST_KEY_CHANGED,
+                                ),
+                            )
+                        }
+                    }.getOrElse { ActionReply.Unanswered }
+                } finally {
+                    stream.detachActionAbort(abort)
+                }
                 runOnUiThread {
                     working = null
+                    if (isMismatchNow() || abort.isAborted) return@runOnUiThread
                     when (reply) {
                         is ActionReply.Ok -> onOk(reply)
                         is ActionReply.Refused -> onRefused(reply)
@@ -702,11 +693,13 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             dev.agdroid.core.Snooze.unsnoozeArguments(row.session.id, row.window), onOk = { then() })
         // не открылась — говорим почему, окном поверх списка, где бы он ни был прокручен (iOS #1423)
         fun open(row: SessionRow.Item, keeping: Boolean?) {
+            if (isMismatchNow()) return
             val why = row.session.notOpening(host.name)
             when {
                 why != null -> outcome = why.get(this@MainActivity)
                 // усыплённую, чьи уведомления мак держит, сначала будим, как клик на маке (iOS `HostSessions.reach`)
                 row.snooze?.held == true && acting -> unsnooze(row) {
+                    if (isMismatchNow()) return@unsnooze
                     // пока будили, сессия могла закончиться
                     val now = stream.state.value.rows.firstOrNull { it is SessionRow.Item && it.session.id == row.session.id } as? SessionRow.Item
                     val gone = if (now == null) getString(R.string.session_not_listed) else now.session.notOpening(host.name)?.get(this@MainActivity)
@@ -715,7 +708,13 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 else -> onOpen(row, keeping)
             }
         }
-        val keyChanged = (state.status as? CatalogStream.Status.Refused)?.keyChanged
+        var focusDone by remember(focus) { mutableStateOf(focus == null) }
+        // При смене ключа хоста немедленно закрываем все открытые диалоги, вопросы и отложенный переход из уведомления.
+        LaunchedEffect(hostKeyMismatch) {
+            if (hostKeyMismatch) {
+                creating = false; renaming = null; closingGroup = null; asking = null; created = null; focusDone = true
+            }
+        }
         if (keyChanged != null) HostKeyMismatchScreen(host.name, pairedFingerprint(host.hostKey), keyChanged, onBack = onBack,
             onRemove = { confirmForget = true })
         else SessionsScreen(
@@ -724,7 +723,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             // другой размер на одно открытие (iOS SessionsView `otherSize`): те же правила snooze, что у нажатия
             otherSize = if (ComposePrefs.keepHostSize(this@MainActivity)) R.string.open_phone_size_once else R.string.open_host_size_once,
             onOpenOtherSize = { row -> open(row, !ComposePrefs.keepHostSize(this@MainActivity)) },
-            onRetry = { stream.retryNow() },
+            onRetry = { presence.retryHost(stream) },
             onForget = { confirmForget = true },
             onRenameHost = { renamingHost = true },
             onQuestion = { asking = it.session.id; note = null },
@@ -775,6 +774,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             initialPanelTab = remember(host) { dev.agdroid.hosts.PanelPrefs.tab(this@MainActivity, host) },
             onPanelTab = { dev.agdroid.hosts.PanelPrefs.setTab(this@MainActivity, host, it) },
         )
+        if (!hostKeyMismatch) {
         if (creating) NewSessionSheet(state.windows, state.refused, state.loading, onPick = { action, window -> creating = false; create(action, window) }, onDismiss = { creating = false })
         renaming?.let { row ->
             RenameDialog(row.session.name, onDismiss = { renaming = null }, onRename = { name ->
@@ -788,23 +788,23 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         created?.let { id ->
             WorkingDialog(stringResource(R.string.working_creating))
             val item = state.rows.firstOrNull { it is SessionRow.Item && it.session.id.equals(id, ignoreCase = true) && it.session.openable } as? SessionRow.Item
-            LaunchedEffect(item != null) { if (item != null) { created = null; onOpen(item, null) } }
+            LaunchedEffect(item != null) { if (item != null && !isMismatchNow()) { created = null; onOpen(item, null) } }
             LaunchedEffect(id) { kotlinx.coroutines.delay(10_000); if (created == id) { created = null; outcome = getString(R.string.action_not_yet) } }
         }
         working?.let { WorkingDialog(it) }
         outcome?.let { OutcomeDialog(host.name, it) { outcome = null } }
-        // из уведомления: как только сессия появится в списке — её вопрос или терминал
-        var focusDone by remember(focus) { mutableStateOf(focus == null) }
-        if (!focusDone) {
+        // из уведомления: как только сессия появится в списке — её вопрос или терминал (только при живом свежем каталоге)
+        if (!focusDone && state.status == CatalogStream.Status.Live && state.fresh) {
             val target = state.rows.firstOrNull { it is SessionRow.Item && it.session.id == focus } as? SessionRow.Item
             if (target != null) LaunchedEffect(target.session.id) {
+                if (isMismatchNow()) { focusDone = true; return@LaunchedEffect }
                 focusDone = true
                 if (target.session.question != null) asking = target.session.id
                 else target.session.notOpening(host.name)?.let { outcome = it.get(this@MainActivity) } ?: onOpen(target, null)
-            } else if (state.fresh) LaunchedEffect(Unit) {
+            } else LaunchedEffect(Unit) {
                 // окна мака приходят по одному: сессия может быть в том, что ещё не дошло
                 kotlinx.coroutines.delay(3_000)
-                focusDone = true; outcome = getString(R.string.session_not_listed)
+                focusDone = true; if (!isMismatchNow()) outcome = getString(R.string.session_not_listed)
             }
         }
         val row = asking?.let { id -> state.rows.firstOrNull { it is SessionRow.Item && it.session.id == id } as? SessionRow.Item }
@@ -822,14 +822,41 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         if (row != null && question != null) QuestionCard(
             session = row.session.name, question = question, busy = busy, note = note,
             onAnswer = { _, answer ->
+                if (isMismatchNow()) return@QuestionCard
+                val abort = dev.agdroid.ssh.HostConnection.DialAbort()
+                if (!stream.attachActionAbort(abort)) return@QuestionCard
                 busy = true; note = null
-                thread {
-                    val outcome = runCatching {
-                        val c = HostLogin.open(host)
-                        try { c.answerQuestion(question.pane, answer) } finally { c.close() }
-                    }.getOrElse { AnswerOutcome.Unknown(UiText.from(it)) }
+                thread(name = "question-answer", isDaemon = true) {
+                    val outcome = try {
+                        if (isMismatchNow() || abort.isAborted) null
+                        else runCatching {
+                            val c = dev.agdroid.ssh.HostConnection.withAbort(abort) { HostLogin.open(host) }
+                            try {
+                                if (!abort.register { runCatching { c.close() } } || isMismatchNow() || abort.isAborted) {
+                                    null
+                                } else {
+                                    c.answerQuestion(question.pane, answer, guard = { !isMismatchNow() && !abort.isAborted })
+                                }
+                            } finally {
+                                c.close()
+                            }
+                        }.onFailure { e ->
+                            if (e is dev.agdroid.ssh.HostKeyMismatch) {
+                                stream.stopWith(
+                                    CatalogStream.Status.Refused(
+                                        e.text,
+                                        keyChanged = e.presented.takeIf { it.isNotEmpty() },
+                                        stop = CatalogStream.StopReason.HOST_KEY_CHANGED,
+                                    ),
+                                )
+                            }
+                        }.getOrElse { AnswerOutcome.Unknown(UiText.from(it)) }
+                    } finally {
+                        stream.detachActionAbort(abort)
+                    }
                     runOnUiThread {
                         busy = false
+                        if (outcome == null || isMismatchNow() || abort.isAborted) { asking = null; return@runOnUiThread }
                         when (outcome) {
                             AnswerOutcome.Accepted -> { note = getString(R.string.answer_sent); Toast.makeText(context, getString(R.string.answer_sent), Toast.LENGTH_SHORT).show() }
                             AnswerOutcome.Ended -> { note = getString(R.string.answer_ended) }
@@ -842,14 +869,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             onOpenSession = { asking = null; open(row, null) },
             onDismiss = { asking = null },
         )
+        }
         // имя хоста живёт только на телефоне (на iPhone оно задаётся при добавлении): мак об этом не знает
         if (renamingHost) HostNameDialog(host.name, onDismiss = { renamingHost = false }, onSave = { renamingHost = false; onRenamed(host.copy(name = it.ifEmpty { Host.nameAt(host.address) })) })
-        if (confirmForget) AlertDialog(
-            onDismissRequest = { confirmForget = false },
-            title = { Text(stringResource(R.string.forget_title, host.name)) },
-            text = { Text(stringResource(R.string.forget_text)) },
-            confirmButton = { TextButton(onClick = { confirmForget = false; onRemoved() }) { Text(stringResource(R.string.forget)) } },
-            dismissButton = { TextButton(onClick = { confirmForget = false }) { Text(stringResource(R.string.cancel)) } },
-        )
+        if (confirmForget) ForgetHostDialog(host.name, onConfirm = { confirmForget = false; onRemoved() }, onDismiss = { confirmForget = false })
     }
 }

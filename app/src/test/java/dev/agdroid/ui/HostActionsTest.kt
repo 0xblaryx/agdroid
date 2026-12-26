@@ -187,4 +187,151 @@ class HostActionsTest {
             }
         } }
     }
+
+    // Открытый диалог переименования/новой сессии мгновенно закрывается при HostKeyMismatch без лишних дозвонов
+    @Test fun hostKeyMismatchDismissesOpenSessionDialogAndBlocksFurtherDials() = onMac { mac, host ->
+        // Открываем реальный диалог «Переименовать» для живой сессии
+        menu(id, RowAction.RENAME)
+        waitForTag("rename-field")
+        val authBefore = mac.authAttempts.get()
+
+        // Наблюдатель фиксирует HostKeyMismatch на общем потоке каталога
+        val stream = dev.agdroid.ssh.CatalogHub.shared.acquire(host.streamKey) { dev.agdroid.ssh.HostLogin.open(host) }
+        try {
+            stream.stopWith(
+                dev.agdroid.ssh.CatalogStream.Status.Refused(
+                    dev.agdroid.core.UiText.of(R.string.host_key_mismatch, "SHA256:intruder"),
+                    keyChanged = "SHA256:intruder",
+                    stop = dev.agdroid.ssh.CatalogStream.StopReason.HOST_KEY_CHANGED,
+                ),
+            )
+            waitForTag("key-mismatch")
+            rule.onNodeWithTag("key-mismatch").assertIsDisplayed()
+            rule.onNodeWithTag("rename-field").assertDoesNotExist()
+            assertEquals("zero extra SSH auth attempts after HostKeyMismatch", authBefore, mac.authAttempts.get())
+        } finally {
+            dev.agdroid.ssh.CatalogHub.shared.release(host.streamKey, stream)
+        }
+    }
+
+    // Отправленное действие (Rename), удерживаемое на SSH CHANNEL_OPEN при появлении HostKeyMismatch,
+    // НЕ отправляет мутирующую команду session rename на мак!
+    @Test fun inFlightSessionActionHeldAtChannelOpenAbortedByMismatchNeverMutatesMac() = onMac { mac, host ->
+        val openHeld = java.util.concurrent.CountDownLatch(1)
+        val releaseOpen = java.util.concurrent.CountDownLatch(1)
+        val holdOnce = java.util.concurrent.atomic.AtomicBoolean(true)
+        mac.beforeSessionOpen = {
+            if (holdOnce.compareAndSet(true, false)) {
+                openHeld.countDown()
+                releaseOpen.await(15, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        menu(id, RowAction.RENAME)
+        rule.onNodeWithTag("rename-field").performTextReplacement("pwned")
+        rule.onNodeWithTag("rename-do").performClick()
+        assertTrue("submitted rename entered held CHANNEL_OPEN", openHeld.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+        val stream = dev.agdroid.ssh.CatalogHub.shared.acquire(host.streamKey) { dev.agdroid.ssh.HostLogin.open(host) }
+        try {
+            stream.stopWith(
+                dev.agdroid.ssh.CatalogStream.Status.Refused(
+                    dev.agdroid.core.UiText.of(R.string.host_key_mismatch, "SHA256:intruder"),
+                    keyChanged = "SHA256:intruder",
+                    stop = dev.agdroid.ssh.CatalogStream.StopReason.HOST_KEY_CHANGED,
+                ),
+            )
+            waitForTag("key-mismatch")
+            releaseOpen.countDown()
+            rule.waitForIdle()
+            assertTrue("aborted Rename must send 0 mutating session commands: ${mac.sessionCommands}", mac.sessionCommands.isEmpty())
+        } finally {
+            releaseOpen.countDown()
+            dev.agdroid.ssh.CatalogHub.shared.release(host.streamKey, stream)
+        }
+    }
+
+    // Отправленный ответ на QuestionCard, удерживаемый в SSH userauth (login) при появлении HostKeyMismatch,
+    // НЕ отправляет question answer на мак!
+    @Test fun inFlightQuestionAnswerHeldAtLoginAbortedByMismatchNeverMutatesMac() = onMac { mac, host ->
+        mac.add("Q", "asker", ""","question":{"pane":"P-Q","ask":{"id":"a1","title":"Deploy now?","buttons":[{"id":"y","label":"Ship it"}]}}""")
+        waitForTag("session:Q")
+        rule.onAllNodesWithTag("session:Q")[0].performClick()
+        waitFor("Ship it")
+
+        val authHeld = java.util.concurrent.CountDownLatch(1)
+        val releaseAuth = java.util.concurrent.CountDownLatch(1)
+        val holdAuthOnce = java.util.concurrent.atomic.AtomicBoolean(true)
+        mac.beforeAuth = {
+            if (holdAuthOnce.compareAndSet(true, false)) {
+                authHeld.countDown()
+                releaseAuth.await(15, java.util.concurrent.TimeUnit.SECONDS)
+            }
+        }
+        rule.onNodeWithText("Ship it").performClick()
+        assertTrue("submitted question answer entered held login", authHeld.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+        val stream = dev.agdroid.ssh.CatalogHub.shared.acquire(host.streamKey) { dev.agdroid.ssh.HostLogin.open(host) }
+        try {
+            stream.stopWith(
+                dev.agdroid.ssh.CatalogStream.Status.Refused(
+                    dev.agdroid.core.UiText.of(R.string.host_key_mismatch, "SHA256:intruder"),
+                    keyChanged = "SHA256:intruder",
+                    stop = dev.agdroid.ssh.CatalogStream.StopReason.HOST_KEY_CHANGED,
+                ),
+            )
+            waitForTag("key-mismatch")
+            releaseAuth.countDown()
+            rule.waitForIdle()
+            assertTrue("aborted question answer must send 0 answers to Mac: ${mac.answers}", mac.answers.isEmpty())
+            assertTrue("aborted question answer must send 0 question commands: ${mac.commands}", mac.commands.none { it.contains("question answer") })
+        } finally {
+            releaseAuth.countDown()
+            dev.agdroid.ssh.CatalogHub.shared.release(host.streamKey, stream)
+        }
+    }
+
+    // Если Rename или ответ на QuestionCard при живом каталоге встречает HostKeyMismatch,
+    // ошибка переводит каталог в HOST_KEY_CHANGED (экран двух отпечатков) вместо обычного диалога неудачи!
+    @Test fun sessionActionHostKeyMismatchRoutesThroughCatalogStop() = onMac { _, _ ->
+        val oldAuth = dev.agdroid.ssh.HostLogin.auth
+        try {
+            dev.agdroid.ssh.HostLogin.auth = {
+                throw dev.agdroid.ssh.HostKeyMismatch(
+                    dev.agdroid.core.UiText.of(R.string.host_key_mismatch, "SHA256:rotated"),
+                    "SHA256:rotated",
+                )
+            }
+            menu(id, RowAction.RENAME)
+            rule.onNodeWithTag("rename-field").performTextReplacement("new-name")
+            rule.onNodeWithTag("rename-do").performClick()
+            waitForTag("key-mismatch")
+            rule.onNodeWithTag("mismatch-presented").assertIsDisplayed()
+            waitFor("SHA256:rotated")
+            rule.onNodeWithTag("outcome-ok").assertDoesNotExist()
+        } finally {
+            dev.agdroid.ssh.HostLogin.auth = oldAuth
+        }
+    }
+
+    @Test fun questionAnswerHostKeyMismatchRoutesThroughCatalogStop() = onMac { mac, _ ->
+        mac.add("Q", "asker", ""","question":{"pane":"P-Q","ask":{"id":"a1","title":"Deploy now?","buttons":[{"id":"y","label":"Ship it"}]}}""")
+        waitForTag("session:Q")
+        rule.onAllNodesWithTag("session:Q")[0].performClick()
+        waitFor("Ship it")
+        val oldAuth = dev.agdroid.ssh.HostLogin.auth
+        try {
+            dev.agdroid.ssh.HostLogin.auth = {
+                throw dev.agdroid.ssh.HostKeyMismatch(
+                    dev.agdroid.core.UiText.of(R.string.host_key_mismatch, "SHA256:rotated-q"),
+                    "SHA256:rotated-q",
+                )
+            }
+            rule.onNodeWithText("Ship it").performClick()
+            waitForTag("key-mismatch")
+            rule.onNodeWithTag("mismatch-presented").assertIsDisplayed()
+            waitFor("SHA256:rotated-q")
+        } finally {
+            dev.agdroid.ssh.HostLogin.auth = oldAuth
+        }
+    }
 }

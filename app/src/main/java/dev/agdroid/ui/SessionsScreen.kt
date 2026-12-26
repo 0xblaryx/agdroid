@@ -275,10 +275,10 @@ fun SessionsScreen(
                 title = {
                     Column {
                         Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        val sub = when (state.status) {
+                        val sub = when (val s = state.status) {
                             CatalogStream.Status.Live -> stringResource(R.string.sessions_connected)
                             CatalogStream.Status.Connecting -> stringResource(R.string.sessions_connecting)
-                            is CatalogStream.Status.Retrying -> stringResource(R.string.sessions_reconnecting)
+                            is CatalogStream.Status.Retrying -> stringResource(if (s.reconnecting) R.string.sessions_reconnecting else R.string.host_unreachable)
                             is CatalogStream.Status.Refused -> stringResource(R.string.sessions_refused_short)
                         }
                         Text(sub, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -457,7 +457,7 @@ private fun statusBanner(state: CatalogStream.State): Pair<UiText, Boolean>? = w
     CatalogStream.Status.Connecting -> UiText.of(R.string.banner_connecting) to false
     CatalogStream.Status.Live -> null
     is CatalogStream.Status.Retrying -> UiText.of(R.string.banner_retrying, s.reason) to true
-    is CatalogStream.Status.Refused -> s.reason to true
+    is CatalogStream.Status.Refused -> s.reason to (s.stop != CatalogStream.StopReason.HOST_KEY_CHANGED)
 }
 
 private fun sectionOf(rows: List<SessionRow>, index: Int): SessionRow.Header? =

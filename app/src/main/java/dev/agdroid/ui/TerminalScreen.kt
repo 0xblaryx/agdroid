@@ -153,6 +153,9 @@ fun TerminalChrome(
     onKey: (TerminalKey) -> Unit,
     onRetrySize: () -> Unit = {},
     onPhoneSize: () -> Unit = {},
+    onRetryAuth: () -> Unit = {},
+    presentFailure: dev.agdroid.ssh.PresentStream.AuthFailure? = null,
+    onRetryPresent: () -> Unit = {},
     onCtrl: () -> Unit,
     onCompose: (text: String, send: Boolean) -> Unit = { _, _ -> },
     subtitle: String? = null,
@@ -230,8 +233,11 @@ fun TerminalChrome(
                     } else
                     Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f).testTag("phase"))
-                        if (phase == PaneController.Phase.TakenBack || phase is PaneController.Phase.Failed) {
-                            Button(onClick = onTakeBack) { Text(stringResource(R.string.take_back)) }
+                        when {
+                            phase == PaneController.Phase.TakenBack || (phase is PaneController.Phase.Failed && phase.stop == null) ->
+                                Button(onClick = onTakeBack) { Text(stringResource(R.string.take_back)) }
+                            phase is PaneController.Phase.Failed && phase.stop != dev.agdroid.ssh.CatalogStream.StopReason.HOST_KEY_CHANGED ->
+                                Button(onClick = onRetryAuth, modifier = Modifier.testTag("pane-retry")) { Text(stringResource(R.string.retry)) }
                         }
                         // закончившаяся панель не вернётся, и «Текст» к ней уже не отправить: черновик — только скопировать (iOS PaneView `draftCopy`)
                         if (phase is PaneController.Phase.Gone && compose.text.isNotEmpty()) {
@@ -240,6 +246,24 @@ fun TerminalChrome(
                             TextButton(onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(compose.text)); copied = true },
                                 modifier = Modifier.testTag("copy-draft")) {
                                 Text(stringResource(if (copied) R.string.draft_copied else R.string.copy_draft))
+                            }
+                        }
+                    }
+                }
+            } else if (presentFailure != null && phase !is PaneController.Phase.Failed) {
+                // Отказ входа только в потоке презентации (PTY остаётся Live): даём явную кнопку «Повторить»
+                // для повторяемых отказов; при смене ключа хоста — только текст без повтора.
+                Card(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                    Row(Modifier.padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            presentFailure.reason.get(LocalContext.current),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f).testTag("present-auth-error"),
+                        )
+                        if (presentFailure.stop != dev.agdroid.ssh.CatalogStream.StopReason.HOST_KEY_CHANGED) {
+                            Button(onClick = onRetryPresent, modifier = Modifier.testTag("present-retry")) {
+                                Text(stringResource(R.string.retry))
                             }
                         }
                     }
@@ -571,7 +595,7 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
         }
     }
     DisposableEffect(controller) {
-        controller.onRedraw = { holder[0]?.post { hold.reprint() } }
+        controller.onRedraw = { stillCurrent -> holder[0]?.post { if (stillCurrent()) hold.reprint() } }
         onDispose { controller.onRedraw = null; hold.stop(); controller.close() }
     }
     LaunchedEffect(hold, phase) {
@@ -596,6 +620,7 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     }
     // статус агента, как в подзаголовке iPhone: пока поток событий жив; без статуса — idle
     val link = stream?.link?.collectAsState()?.value
+    val presentFailure = stream?.authFailure?.collectAsState()?.value
     val status = stream?.status?.collectAsState()?.value
     val agentStatus = if (link != dev.agdroid.ssh.PresentStream.Link.LIVE) null else when {
         status?.pane == "scratch" -> R.string.status_in_scratch
@@ -669,6 +694,16 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
         header = header,
         actions = actions,
         onTakeBack = { controller.takeBack() },
+        onRetryAuth = {
+            dev.agdroid.ssh.DeviceKey.gate.reset()
+            controller.retryAuth()
+            stream?.retryAuth()
+        },
+        presentFailure = presentFailure,
+        onRetryPresent = {
+            dev.agdroid.ssh.DeviceKey.gate.reset()
+            stream?.retryAuth()
+        },
         onRetrySize = { controller.retrySize() },
         onPhoneSize = { controller.openAtPhoneSize() },
         onPaste = { hold.release(); SessionClient(context) { holder[0] }.onPasteTextFromClipboard(session) },
@@ -732,6 +767,7 @@ private fun LinkDialog(url: String, onDismiss: () -> Unit, onOpen: () -> Unit) =
 /** Адрес на loopback мака — страницей поверх панели через проброс; остальное — в приложение телефона. */
 private fun openLink(context: Context, url: String, stream: dev.agdroid.ssh.PresentStream?) {
     if (stream != null && dev.agdroid.core.ForwardedPage.of(url) != null) {
+        dev.agdroid.ssh.DeviceKey.gate.reset()
         if (!stream.pages.openLink(url)) android.widget.Toast.makeText(context, R.string.link_no_forward, android.widget.Toast.LENGTH_SHORT).show()
         return
     }

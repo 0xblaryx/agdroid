@@ -54,6 +54,18 @@ class FakeMac : AutoCloseable {
     val subscribes = AtomicInteger()
 
     var version = """{"ok":true,"result":{"app":{"version":"0.47.2"},"macCatalog":{"server":"0.47.2","protocol":1,"catalog":1,"live":true,"statusSince":true,"windows":true}}}"""
+    /** Хук перед ответом на `version --json` (например, удержать проверку `isAlive()` в тесте). */
+    @Volatile var beforeVersion: (() -> Unit)? = null
+    /** Хук перед ответом на `agdroid-away` (например, удержать away-пробу при смене каталога). */
+    @Volatile var beforeAway: (() -> Unit)? = null
+    /** Пользовательский обработчик `agdroid-away`: возвращает строку ответа для этого вызова. */
+    @Volatile var awayHandler: (() -> String)? = null
+    /** Хук перед подтверждением SSH channel OPEN (`session`), удерживает `Connection.openSession()` в sshlib. */
+    @Volatile var beforeSessionOpen: (() -> Unit)? = null
+    /** Хук перед ответом на `zmx tree --json` (удерживает реальную проверку агента в `PaneController.agentNow`). */
+    @Volatile var beforeTree: (() -> Unit)? = null
+    /** Хук внутри publickey-аутентификации (удерживает ответ сервера на SSH userauth). */
+    @Volatile var beforeAuth: (() -> Unit)? = null
     /** Что `zmx tree` говорит о переднем плане панели теста. */
     @Volatile var foreground = "zsh"
     val tree get() = """{"ok":true,"result":{"remote":{"sessions":[{"panes":[{"daemon":"agterm-11111111111111111111111111111111","foreground":["$foreground"]}]}]}}}"""
@@ -105,9 +117,11 @@ class FakeMac : AutoCloseable {
     @Volatile var presentDrop: (() -> Unit)? = null
     @Volatile var presentHello = """{"gen":7,"hello":{"kinds":["lead.report","offer.id","ended","asks.only","page.request","page.rejected","page.close","page.closed","page.command","page.state","page.content","page.pdf","page.document"],"mode":"mirror","version":1},"kind":"hello","rev":0}"""
     val presents = AtomicInteger()
-    /** Что мак отвечает вместо `catalog.windows` и каталога окна: пустой список, отказ окна. */
+    /** Что мак отвечает вместо `catalog.windows` и каталога окна: пустой список, отказ окна, подмена снапшота окна. */
     @Volatile var windowsReply: String? = null
     @Volatile var windowRefusal: String? = null
+    val refusedWindows: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    @Volatile var windowSnapshotOverride: String? = null
     /** Не отвечать вообще (для сторожа тишины). */
     @Volatile var silentCatalog = false
 
@@ -121,9 +135,20 @@ class FakeMac : AutoCloseable {
         keyboardInteractiveAuthenticator = null
         setPublickeyAuthenticator { _, key, _ ->
             authAttempts.incrementAndGet()
+            beforeAuth?.invoke()
             PublicKeyEntry.toString(key) in allowed
         }
         setCommandFactory { _, command -> commands += command; FakeCommand(command) }
+        channelFactories = listOf(
+            object : org.apache.sshd.common.channel.ChannelFactory {
+                override fun getName() = "session"
+                override fun createChannel(session: org.apache.sshd.common.session.Session): org.apache.sshd.common.channel.Channel {
+                    beforeSessionOpen?.invoke()
+                    return ChannelSession()
+                }
+            },
+            org.apache.sshd.server.forward.DirectTcpipFactory.INSTANCE,
+        )
         // как sshd мака с permitopen: direct-tcpip только к loopback
         forwardingFilter = object : org.apache.sshd.server.forward.ForwardingFilter by org.apache.sshd.server.forward.RejectAllForwardingFilter.INSTANCE {
             override fun canConnect(type: org.apache.sshd.server.forward.TcpForwardingFilter.Type, address: org.apache.sshd.common.util.net.SshdSocketAddress, session: org.apache.sshd.common.session.Session) =
@@ -154,9 +179,14 @@ class FakeMac : AutoCloseable {
             thread(isDaemon = true) {
                 try {
                     when {
-                        command.contains("version --json") -> { write(version); exit.onExit(0) }
-                        command.contains("zmx tree --json") -> { write(tree); exit.onExit(0) }
-                        command.contains("agdroid-away") -> { awayProbes.incrementAndGet(); write(awayReply); exit.onExit(0) }
+                        command.contains("version --json") -> { beforeVersion?.invoke(); write(version); exit.onExit(0) }
+                        command.contains("zmx tree --json") -> { beforeTree?.invoke(); write(tree); exit.onExit(0) }
+                        command.contains("agdroid-away") -> {
+                            awayProbes.incrementAndGet()
+                            val reply = awayHandler?.invoke() ?: run { beforeAway?.invoke(); awayReply }
+                            write(reply)
+                            exit.onExit(0)
+                        }
                         command.contains("question presence") -> { presences += command; write(presenceReply); exit.onExit(if (presenceReply.contains("\"ok\":true")) 0 else 1) }
                         command.contains("question answer") -> {
                             answers += input.bufferedReader().readLine()
@@ -281,9 +311,15 @@ class FakeMac : AutoCloseable {
                 catalogReceived += line
                 when {
                     line.startsWith("""{"hello"""") -> { write(if (checkedClose) fixture[0].replace("\"live\":true", "\"checkedClose\":true,\"live\":true") else fixture[0]); write(windowsReply ?: fixture[1]) }
-                    line.contains("\"catalog.window\"") && line.contains("\"hello\"") -> windowRefusal?.let {
-                        write("""{"frame":{"kind":"refused","reason":"$it"},"kind":"catalog.window","window":"7AD05211-9E89-434B-BA33-41F431BE096D"}""")
-                    } ?: fixture.drop(2).forEach { write(it) }
+                    line.contains("\"catalog.window\"") && line.contains("\"hello\"") -> {
+                        val winId = Regex("\"window\":\"([^\"]+)\"").find(line)?.groupValues?.get(1) ?: "7AD05211-9E89-434B-BA33-41F431BE096D"
+                        when {
+                            windowRefusal != null -> write("""{"frame":{"kind":"refused","reason":"$windowRefusal"},"kind":"catalog.window","window":"$winId"}""")
+                            winId in refusedWindows -> write("""{"frame":{"kind":"refused","reason":"window busy"},"kind":"catalog.window","window":"$winId"}""")
+                            windowSnapshotOverride != null -> { write(fixture[2]); write(windowSnapshotOverride!!) }
+                            else -> fixture.drop(2).forEach { write(it) }
+                        }
+                    }
                 }
             }
             exit.onExit(0)

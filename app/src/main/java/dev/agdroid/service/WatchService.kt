@@ -30,6 +30,10 @@ class WatchService : Service() {
     internal var watched: Set<Host> = emptySet()
         private set
 
+    /** Тестовые барьеры на границе после сборки уведомления / чтения activeNotifications и до admit(). */
+    @Volatile internal var onBeforeAdmitNotify: (() -> Unit)? = null
+    @Volatile internal var onBeforeAdmitSettle: (() -> Unit)? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -50,8 +54,9 @@ class WatchService : Service() {
                     connect = connect,
                     acquire = { CatalogHub.shared.acquire(h.streamKey, connect) },
                     release = { CatalogHub.shared.release(h.streamKey, it) },
-                    onAlert = { notify(h, it) },
-                    onSettled = { waiting -> settle(h, waiting) },
+                    onAlert = {},
+                    onAlertGuarded = { a, sid, rev, admit -> notify(h, a, sid, rev, admit) },
+                    onSettledGuarded = { waiting, unloadedWindows, sid, settledRev, admit -> settle(h, waiting, unloadedWindows, sid, settledRev, admit) },
                     watching = { Watching.session },
                     assumeAway = assumeAway,
                 )
@@ -79,7 +84,13 @@ class WatchService : Service() {
             .setOngoing(true)
             .build()
 
-    internal fun notify(h: Host, a: AlertRules.Alert) {
+    internal fun notify(
+        h: Host,
+        a: AlertRules.Alert,
+        streamId: String = "",
+        revision: Long = 0L,
+        admit: ((() -> Unit) -> Boolean)? = null,
+    ) {
         val title = dev.agdroid.core.TextSymbols.plain("${h.name}: ${a.sessionName}")
         val text = when {
             a.questionId == null -> getString(R.string.alert_waiting)
@@ -98,16 +109,51 @@ class WatchService : Service() {
             .setPublicVersion(public)
             .setAutoCancel(true)
             .setContentIntent(open(this, h, a.sessionId, id))
-            .setExtras(android.os.Bundle().apply { putString(EXTRA_SESSION, a.sessionId) })
+            .setExtras(android.os.Bundle().apply {
+                putString(EXTRA_SESSION, a.sessionId)
+                putString(EXTRA_WINDOW, a.window)
+                putString(EXTRA_STREAM_ID, streamId)
+                putLong(EXTRA_REV, revision)
+            })
             .build()
-        getSystemService(NotificationManager::class.java).notify(key(h), id, n)
+        val nm = getSystemService(NotificationManager::class.java)
+        onBeforeAdmitNotify?.invoke()
+        if (admit != null) admit { nm.notify(key(h), id, n) } else nm.notify(key(h), id, n)
     }
 
-    /** Снимает уведомления этого хоста о сессиях, что уже не ждут (iOS PushAlert `settled`, `unlisted`). */
-    internal fun settle(h: Host, waiting: Set<String>) {
+    /**
+     * Снимает уведомления этого хоста о сессиях, что уже не ждут:
+     * открытые незагруженные/отказавшие окна не трогаем, КРОМЕ сессий с уже подтверждённым выходом из ожидания
+     * (для того же потока — `settledRev[sid] > postedRev`; для замещающего потока после перезапуска службы/процесса —
+     * любое подтверждённое снятие в новом потоке новее уведомления старого потока).
+     */
+    internal fun settle(
+        h: Host,
+        waiting: Set<String>,
+        unloadedWindows: Set<String> = emptySet(),
+        streamId: String = "",
+        settledRev: Map<String, Long> = emptyMap(),
+        admit: ((() -> Unit) -> Boolean)? = null,
+    ) {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.activeNotifications.filter { it.tag == key(h) && it.notification.extras.getString(EXTRA_SESSION) !in waiting }
-            .forEach { nm.cancel(it.tag, it.id) }
+        val stale = nm.activeNotifications.filter {
+            if (it.tag != key(h)) return@filter false
+            val extras = it.notification.extras
+            val sid = extras.getString(EXTRA_SESSION)
+            if (sid in waiting) return@filter false
+            val win = extras.getString(EXTRA_WINDOW)
+            val postedStreamId = extras.getString(EXTRA_STREAM_ID).orEmpty()
+            val postedRev = extras.getLong(EXTRA_REV, 0L)
+            val settled = sid?.let { s -> settledRev[s] }
+            val confirmedSettled = settled != null && (
+                (streamId.isNotEmpty() && postedStreamId != streamId) || settled > postedRev
+            )
+            win !in unloadedWindows || confirmedSettled
+        }
+        if (stale.isEmpty()) return
+        onBeforeAdmitSettle?.invoke()
+        if (admit != null) admit { stale.forEach { nm.cancel(it.tag, it.id) } }
+        else stale.forEach { nm.cancel(it.tag, it.id) }
     }
 
     companion object {
@@ -116,6 +162,9 @@ class WatchService : Service() {
         const val ONGOING_ID = 1
         const val EXTRA_HOST = "host"
         const val EXTRA_SESSION = "session"
+        const val EXTRA_WINDOW = "window"
+        const val EXTRA_STREAM_ID = "streamId"
+        const val EXTRA_REV = "rev"
         const val EXTRA_ASSUME_AWAY = "assumeAway"
         private const val PREFS = "watch"
 

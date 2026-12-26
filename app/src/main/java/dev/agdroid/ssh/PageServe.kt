@@ -26,8 +26,8 @@ fun HostConnection.pageClaim(args: String): PageAttach.Result = try {
 }
 
 /** Канал файлов страницы по токену: `exec agtermctl session overlay page-serve <token>`, без pty (04 §4.1). */
-fun HostConnection.pageServe(token: String, onClosed: () -> Unit = {}): PageServeClient =
-    PageServeClient(open(Remote.agtermctl("session overlay page-serve ${Remote.shQuote(token)}")), onClosed)
+fun HostConnection.pageServe(token: String, onClosed: () -> Unit = {}, guard: (() -> Boolean)? = null): PageServeClient =
+    PageServeClient(open(Remote.agtermctl("session overlay page-serve ${Remote.shQuote(token)}"), guard = guard), onClosed)
 
 /**
  * Клиент канала `page-serve`: [fetch] просит файл по абсолютному пути на маке и ждёт ответ целиком.

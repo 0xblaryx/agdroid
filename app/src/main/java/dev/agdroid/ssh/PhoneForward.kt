@@ -22,9 +22,16 @@ class PhoneForward private constructor(val page: ForwardedPage, private val list
     val port: Int get() = listeners.first().localPort
     /** URL для WebView. */
     val url: String get() = page.local(port)
-    private val open = Collections.synchronizedSet(mutableSetOf<Closeable>())
+    private val openLock = Any()
+    private val open = mutableSetOf<Closeable>()
     @Volatile private var stopped = false
     private val acceptors = mutableListOf<Thread>()
+
+    private fun register(c: Closeable): Boolean = synchronized(openLock) {
+        if (stopped) false else { open += c; true }
+    }
+
+    private fun unregister(c: Closeable) = synchronized(openLock) { open -= c }
 
     private fun accept(server: ServerSocket) = thread(name = "forward-accept", isDaemon = true) {
         while (!stopped) {
@@ -34,9 +41,21 @@ class PhoneForward private constructor(val page: ForwardedPage, private val list
     }
 
     private fun serve(socket: Socket) {
-        open += socket
-        val t = try { tunnel(page.host, page.port) } catch (_: Exception) { runCatching { socket.close() }; open -= socket; return }
-        open += t
+        if (!register(socket)) { runCatching { socket.close() }; return }
+        val t = try {
+            if (stopped) throw java.io.IOException("forward stopped")
+            tunnel(page.host, page.port)
+        } catch (_: Exception) {
+            runCatching { socket.close() }
+            unregister(socket)
+            return
+        }
+        if (!register(t)) {
+            runCatching { t.close() }
+            runCatching { socket.close() }
+            unregister(socket)
+            return
+        }
         // закрытие одной стороны сначала закрывает запись на другой, чтобы хвост ответа дошёл (04 §6 п.4)
         val up = thread(name = "forward-up", isDaemon = true) {
             runCatching { socket.getInputStream().copyTo(t.output, 16 * 1024) }
@@ -46,18 +65,21 @@ class PhoneForward private constructor(val page: ForwardedPage, private val list
         runCatching { socket.shutdownOutput() }
         up.join(30_000)
         runCatching { t.close() }; runCatching { socket.close() }
-        open -= t; open -= socket
+        unregister(t); unregister(socket)
     }
 
     override fun close() = stop()
 
     fun stop() {
-        stopped = true
+        val first = synchronized(openLock) {
+            stopped = true
+            open.toList().also { open.clear() }
+        }
         listeners.forEach { runCatching { it.close() } }
         // на Linux порт перестаёт принимать, только когда поток в accept() выйдет, а не на close()
         acceptors.forEach { it.join(1_000) }
-        synchronized(open) { open.toList() }.forEach { runCatching { it.close() } }
-        open.clear()
+        val rest = synchronized(openLock) { open.toList().also { open.clear() } }
+        (first + rest).forEach { runCatching { it.close() } }
     }
 
     companion object {

@@ -350,7 +350,11 @@
     <string name="action_unanswered_snooze">%1$s did not answer. The snooze may have changed: check the list.</string>
     <string name="action_unanswered_unsnooze">%1$s did not answer. %2$s may still be snoozed: check the list.</string>
     <string name="host_unreachable">not reachable</string>
-    <string name="host_unreachable_seen">not reachable · last seen %1$s</string>
+    <string name="host_last_seen">last seen %1$s</string>
+    <string name="host_key_refused_row">the host refused this phone\'s key · tap to retry</string>
+    <string name="host_locked_row">locked · tap to unlock</string>
+    <string name="host_stopped_row">stopped · tap to retry</string>
+    <string name="host_remove">Remove</string>
     <string name="host_incomplete">incomplete</string>
     <plurals name="host_windows">
         <item quantity="one">%1$d window</item>

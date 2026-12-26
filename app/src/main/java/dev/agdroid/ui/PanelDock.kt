@@ -38,6 +38,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -78,6 +79,9 @@ fun PanelDock(
 ) {
     val maxHeight = (LocalConfiguration.current.screenHeightDp * Panels.MAX_SHARE).dp
     var title by remember(shown.window, shown.panel.page) { mutableStateOf<String?>(null) }
+    // Храним остановки входа вне `if (!folded)`, чтобы сворачивание дока или смена вкладки не переподключали хост.
+    val authStops = remember { mutableStateMapOf<String, PageLink.Phase.Failed>() }
+    val panelKey = "${shown.window}:${shown.panel.page}"
     Column((if (hidden) Modifier.height(0.dp).clipToBounds() else Modifier)
         .fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).navigationBarsPadding().testTag("panel-dock")) {
         HorizontalDivider()
@@ -95,7 +99,15 @@ fun PanelDock(
             when {
                 error != null -> Failure(error)
                 !live -> CircularProgressIndicator(Modifier.align(Alignment.Center))
-                else -> PanelPage(shown, link, onCommand, onTitle = { title = it })
+                else -> PanelPage(
+                    tab = shown,
+                    makeLink = link,
+                    onCommand = onCommand,
+                    onTitle = { title = it },
+                    savedStop = authStops[panelKey],
+                    onAuthStop = { authStops[panelKey] = it },
+                    onClearAuthStop = { authStops.remove(panelKey) },
+                )
             }
         }
     }
@@ -128,11 +140,28 @@ private fun Header(title: String, folded: Boolean, onToggle: () -> Unit, onComma
 
 /** Страница панели: свой захват на каждую страницу панели и каждую попытку; перезагрузка на маке грузит файл заново. */
 @Composable
-private fun PanelPage(tab: Panels.Tab, makeLink: (Panels.Tab) -> PageLink, onCommand: ((String) -> Unit)?, onTitle: (String?) -> Unit) {
+private fun PanelPage(
+    tab: Panels.Tab,
+    makeLink: (Panels.Tab) -> PageLink,
+    onCommand: ((String) -> Unit)?,
+    onTitle: (String?) -> Unit,
+    savedStop: PageLink.Phase.Failed? = null,
+    onAuthStop: (PageLink.Phase.Failed) -> Unit = {},
+    onClearAuthStop: () -> Unit = {},
+) {
     var attempt by remember(tab.window, tab.panel.page) { mutableIntStateOf(0) }
-    val link = remember(tab.window, tab.panel.page, attempt) { makeLink(tab) }
-    DisposableEffect(link) { link.start(); onDispose { link.close() } }
-    val phase by link.state.collectAsState()
+    val link = if (savedStop == null) remember(tab.window, tab.panel.page, attempt) { makeLink(tab) } else null
+    val retried = remember(link) { java.util.concurrent.atomic.AtomicBoolean(false) }
+    if (link != null) {
+        DisposableEffect(link) { link.start(); onDispose { link.close() } }
+        LaunchedEffect(link) {
+            link.state.collect { p ->
+                if (p is PageLink.Phase.Failed && p.stop != null && !retried.get()) onAuthStop(p)
+            }
+        }
+    }
+    val livePhase = link?.state?.collectAsState()?.value
+    val phase: PageLink.Phase = savedStop ?: livePhase ?: PageLink.Phase.Opening
     var refusal by remember(link) { mutableStateOf<String?>(null) }
     LaunchedEffect(refusal) { if (refusal != null) { delay(Panels.REFUSAL_MS); refusal = null } }
     val ctx = LocalContext.current
@@ -143,12 +172,20 @@ private fun PanelPage(tab: Panels.Tab, makeLink: (Panels.Tab) -> PageLink, onCom
             else -> null
         }
         when (val p = phase) {
-            is PageLink.Phase.Failed -> Failure(p.reason.get(ctx), retry = { attempt++ })
+            is PageLink.Phase.Failed -> Failure(
+                p.reason.get(ctx),
+                retry = if (p.stop == dev.agdroid.ssh.CatalogStream.StopReason.HOST_KEY_CHANGED) null else ({
+                    retried.set(true)
+                    dev.agdroid.ssh.DeviceKey.gate.reset()
+                    onClearAuthStop()
+                    attempt++
+                }),
+            )
             PageLink.Phase.Gone -> Failure(stringResource(R.string.panel_gone))
             else -> if (page == null) CircularProgressIndicator(Modifier.align(Alignment.Center))
         }
         // новый захват (обрыв канала) грузит страницу заново: мак мог перезагрузить панель, пока канала не было
-        if (page != null) key(tab.panel.reload, page.token) {
+        if (page != null && link != null) key(tab.panel.reload, page.token) {
             PageWeb(page, link::fetch, showNavigation = false, bridge = link::bridge, onRefused = { if (it in Panels.phoneRefusals) refusal = it },
                 refusesText = true, takesBack = false, onClose = { onCommand?.invoke("close") }, onLoad = { load, _ -> if (load.title != null) onTitle(load.title) })
         }
@@ -168,5 +205,5 @@ private fun PanelPage(tab: Panels.Tab, makeLink: (Panels.Tab) -> PageLink, onCom
 private fun Failure(message: String, retry: (() -> Unit)? = null) =
     Column(Modifier.fillMaxSize().padding(8.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
         Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
-        if (retry != null) TextButton(onClick = retry) { Text(stringResource(R.string.retry)) }
+        if (retry != null) TextButton(onClick = retry, modifier = Modifier.testTag("panel-retry")) { Text(stringResource(R.string.retry)) }
     }
