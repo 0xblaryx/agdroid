@@ -196,6 +196,7 @@
     <string name="sidebar_panels">Панели мака</string>
     <string name="sidebar_panels_sub">Показывать под списком сессий панели из боковой колонки окон мака.</string>
     <string name="filter_nothing">Ничего: %1$s</string>
+    <string name="filter_time_unsupported">%1$s не сообщает, когда менялся статус сессий. Обновите agterm там, чтобы фильтровать по времени.</string>
     <string name="page_loopback">Эта страница на localhost мака: открывается только там</string>
     <string name="page_unsupported">Такую страницу телефон пока показать не может (%1$s). Откройте её на маке.</string>
     <string name="page_open_browser">Открыть в браузере?</string>
@@ -347,6 +348,7 @@
     <string name="working_wake_mode">Меняю режим пробуждения…</string>
     <string name="working_unsnoozing">Бужу «%1$s»…</string>
     <string name="action_unanswered_snooze">%1$s не ответил. Snooze мог измениться: проверьте список.</string>
+    <string name="snooze_changed">Snooze изменился. Проверьте список и попробуйте снова.</string>
     <string name="action_unanswered_unsnooze">%1$s не ответил. «%2$s», возможно, ещё спит: проверьте список.</string>
     <string name="host_unreachable">недоступен</string>
     <string name="host_unreachable_seen">недоступен · был на связи %1$s</string>

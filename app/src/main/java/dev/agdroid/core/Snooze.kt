@@ -23,14 +23,14 @@ data class RowSnooze(val returns: Double, val mode: SnoozeWake, val held: Boolea
  * из дерева, у каких мак держит уведомления. Id сравниваются без регистра.
  */
 class SnoozeVisibility(snapshot: CatalogSnapshot, private val now: Double) {
-    private data class Entry(val id: String, val parent: String?, val until: Double?, val mode: SnoozeWake, val showing: Boolean)
+    private data class Entry(val id: String, val rawId: String, val parent: String?, val until: Double?, val mode: SnoozeWake, val showing: Boolean)
 
     private val entries: Map<String, Entry>
     val hidden: Set<String>
 
     init {
         val list = snapshot.workspaces.flatMap { it.sessions }.map { s ->
-            Entry(s.id.uppercase(), s.parent?.uppercase(), s.snooze?.until?.takeIf { it.isFinite() }, SnoozeWake.of(s.snooze?.mode), s.snooze?.showing == true)
+            Entry(s.id.uppercase(), s.id, s.parent?.uppercase(), s.snooze?.until?.takeIf { it.isFinite() }, SnoozeWake.of(s.snooze?.mode), s.snooze?.showing == true)
         }
         entries = list.associateBy { it.id }
         val hide = mutableSetOf<String>()
@@ -63,7 +63,7 @@ class SnoozeVisibility(snapshot: CatalogSnapshot, private val now: Double) {
         val parent = parentSnooze(id)
         val governing = mine ?: parent ?: return null
         val returns = listOfNotNull(mine?.until, parent?.until).max()
-        return RowSnooze(returns, governing.mode, holdsDelivery(id), (mine ?: parent!!).id, parent != null)
+        return RowSnooze(returns, governing.mode, holdsDelivery(id), governing.rawId, parent != null)
     }
 }
 

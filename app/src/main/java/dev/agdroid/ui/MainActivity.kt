@@ -693,10 +693,23 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 if (now != null && now.companions.map { it.id } != group.companions.map { it.id }) closingGroup = now
                 else outcome = refused.reason.get(this@MainActivity)
             })
-        fun snooze(row: SessionRow.Item, preset: String?, wake: dev.agdroid.core.SnoozeWake?) = perform(
-            if (preset == null) getString(R.string.working_wake_mode) else getString(R.string.working_snoozing, row.session.name),
-            getString(R.string.action_unanswered_snooze, host.name),
-            dev.agdroid.core.Snooze.snoozeArguments(row.snooze?.owner ?: row.session.id, row.window, preset, wake))
+        fun snooze(row: SessionRow.Item, preset: String?, wake: dev.agdroid.core.SnoozeWake?) {
+            // как iOS `HostSessions.snooze`: если snooze закончился или перешёл к родителю, чужой не правим
+            val expected = row.snooze?.owner
+            if (expected != null) {
+                val current = stream.state.value.windows.firstOrNull { it.first.id == row.window }?.second
+                    ?.let { dev.agdroid.core.SnoozeVisibility(it, System.currentTimeMillis() / 1000.0).of(row.session.id)?.owner }
+                if (current == null || !current.equals(expected, ignoreCase = true)) {
+                    outcome = getString(R.string.snooze_changed)
+                    return
+                }
+            }
+            perform(
+                if (preset == null) getString(R.string.working_wake_mode) else getString(R.string.working_snoozing, row.session.name),
+                getString(R.string.action_unanswered_snooze, host.name),
+                dev.agdroid.core.Snooze.snoozeArguments(expected ?: row.session.id, row.window, preset, wake),
+            )
+        }
         fun unsnooze(row: SessionRow.Item, then: () -> Unit = {}) = perform(getString(R.string.working_unsnoozing, row.session.name),
             getString(R.string.action_unanswered_unsnooze, host.name, row.session.name),
             dev.agdroid.core.Snooze.unsnoozeArguments(row.session.id, row.window), onOk = { then() })

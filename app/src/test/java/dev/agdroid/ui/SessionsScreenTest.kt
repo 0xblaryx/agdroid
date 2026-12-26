@@ -5,7 +5,17 @@ import dev.agdroid.core.UiText
 import dev.agdroid.R
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextClearance
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -14,13 +24,23 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.longClick
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.agdroid.core.CatalogPane
 import dev.agdroid.core.CatalogSession
+import dev.agdroid.core.CatalogSnapshot
+import dev.agdroid.core.CatalogSnooze
 import dev.agdroid.core.CatalogStatus
+import dev.agdroid.core.CatalogVersions
+import dev.agdroid.core.CatalogWorkspace
+import dev.agdroid.core.MacFeed
+import dev.agdroid.core.SessionList
 import dev.agdroid.core.SessionRow
 import dev.agdroid.ssh.CatalogStream
+import kotlinx.coroutines.flow.MutableSharedFlow
+import org.junit.Before
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -31,6 +51,13 @@ import org.junit.runner.RunWith
 @Config(qualifiers = "ru") // тексты проверяем по-русски; английский — в LocalizationTest
 class SessionsScreenTest {
     @get:Rule val rule = createComposeRule()
+
+    @Before fun resetFilterPrefs() {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        SessionsShown.write(ctx, SessionsShown.ALL)
+        SessionsShown.setFlaggedNeedsYou(ctx, false)
+        SessionsShown.setSidebarPanels(ctx, false)
+    }
 
     private val pane = listOf(CatalogPane("P", "agterm-1"))
     private val blocked = CatalogSession("A", "Задачи", status = CatalogStatus("blocked"), panes = pane, context = "ждёт ответа")
@@ -49,6 +76,12 @@ class SessionsScreenTest {
     @Test fun aPinkWorkspaceIsNotMistakenForARedOne() {
         val pink = tintColor("pink")!!; val red = tintColor("red")!!
         assertTrue(maxOf(kotlin.math.abs(pink.green - red.green), kotlin.math.abs(pink.blue - red.blue)) > 0.3f)
+        assertEquals(Color(0xFFF050B0), tintColor("pink", dark = false))
+        assertEquals(Color(0xFFFF7AC6), tintColor("pink", dark = true))
+        assertEquals(Color(0xFFFF7AC6), tintColor("PINK", dark = true))
+        assertEquals(Color(0xFFFF7AC6), tintColor("#FF7AC6"))
+        assertEquals(Color(0xFFFF7AC6), tintColor("#ff7ac6"))
+        assertEquals(null, tintColor("#-12345"))
     }
 
     @Test fun showsSectionsStatusesAndOpens() {
@@ -265,14 +298,164 @@ class SessionsScreenTest {
     }
 
     @Test fun filterMenuNarrowsList() {
-        show(CatalogStream.State(CatalogStream.Status.Live, listOf(
-            SessionRow.Header("Релизы"), SessionRow.Item(done, "Релизы", "W", 0),
-            SessionRow.Item(CatalogSession("H", "Тихая", status = CatalogStatus("idle"), statusSince = 1.0, panes = pane), "Релизы", "W", 0),
-        ), fresh = true))
+        val snap = CatalogSnapshot("e", 1, workspaces = listOf(CatalogWorkspace("W1", "Релизы", sessions = listOf(
+            done,
+            CatalogSession("H", "Тихая", status = CatalogStatus("idle"), statusSince = 1.0, panes = pane),
+        ))), versions = CatalogVersions(statusSince = true))
+        val windows = listOf(MacFeed.Window("WIN", "Работа") to snap)
+        show(CatalogStream.State(CatalogStream.Status.Live, SessionList.build(windows), fresh = true, windows = windows))
         rule.onNodeWithTag("session:H").assertExists()
         rule.onNodeWithTag("filter").performClick()
         rule.onNodeWithText("Заняты или менялись за 15 минут").performClick()
         rule.onNodeWithTag("session:B").assertExists()
         rule.onNodeWithTag("session:H").assertDoesNotExist()
+    }
+
+    @Test fun waitingRootSessionInSingleWindowRendersTwiceWithoutCrash() {
+        val snap = CatalogSnapshot("e", 1, workspaces = listOf(
+            CatalogWorkspace("W-ROOT", "", root = true, sessions = listOf(blocked)),
+        ))
+        val windows = listOf(MacFeed.Window("WIN-1", "Работа") to snap)
+        show(CatalogStream.State(CatalogStream.Status.Live, SessionList.build(windows), fresh = true, windows = windows))
+        rule.onNodeWithText("ЖДУТ ВАС").assertExists()
+        assertEquals(2, rule.onAllNodesWithTag("session:A").fetchSemanticsNodes().size)
+    }
+
+    @Test fun searchKeepsNeedsYouDisablesFoldingAndRestoresOriginalFolds() {
+        val snap = CatalogSnapshot("e", 1, workspaces = listOf(
+            CatalogWorkspace("W-ROOT", "", root = true, sessions = listOf(blocked)),
+            CatalogWorkspace("W-REL", "Релизы", sessions = listOf(done)),
+        ))
+        val windows = listOf(MacFeed.Window("WIN-1", "Работа") to snap)
+        show(CatalogStream.State(CatalogStream.Status.Live, SessionList.build(windows), fresh = true, windows = windows))
+        rule.onNodeWithTag("workspace:Релизы").performClick()
+        rule.onNodeWithTag("session:B").assertDoesNotExist()
+
+        rule.onNodeWithTag("search-toggle").performClick()
+        rule.onNodeWithTag("search").performTextInput("Релиз")
+        // «Ждут вас» не пропадает при поиске; свёрнутая папка раскрывается, и свернуть её во время поиска нельзя
+        rule.onNodeWithText("ЖДУТ ВАС").assertExists()
+        rule.onNodeWithTag("session:A").assertExists()
+        rule.onNodeWithTag("session:B").assertExists()
+        rule.onNodeWithTag("workspace:Релизы").assertIsNotEnabled()
+
+        // закрытие поиска возвращает исходную свёртку папки
+        rule.onNodeWithTag("search-toggle").performClick()
+        rule.onNodeWithTag("session:B").assertDoesNotExist()
+    }
+
+    @Test fun snoozeTickerCrossesExpiryWithoutTrafficUpdatingPlaceOrderAndActions() {
+        var nowMs = 1_000_000_000L
+        val ticks = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        val expiring = CatalogSession("S1", "Срочная", status = CatalogStatus("blocked"), panes = pane,
+            snooze = CatalogSnooze(until = 1_000_020.0, mode = "never", showing = false))
+        val later = CatalogSession("S2", "Позже", status = CatalogStatus("active"), panes = pane,
+            snooze = CatalogSnooze(until = 1_003_600.0, mode = "never", showing = false))
+        val snap = CatalogSnapshot("e", 1, workspaces = listOf(CatalogWorkspace("W1", "Релизы", sessions = listOf(expiring, later))))
+        val windows = listOf(MacFeed.Window("WIN-1", "Работа") to snap)
+        val state = CatalogStream.State(CatalogStream.Status.Live, SessionList.build(windows, now = nowMs / 1000.0), fresh = true, windows = windows)
+
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                SessionsScreen("mac", state, onOpen = {}, onRetry = {}, onForget = {},
+                    rowActions = { row ->
+                        if (row.snooze != null) listOf(RowAction.UNSNOOZE, RowAction.SNOOZE, RowAction.WAKE_MODE, RowAction.RENAME)
+                        else listOf(RowAction.RENAME, RowAction.SNOOZE)
+                    },
+                    clock = { nowMs }, ticks = ticks)
+            }
+        }
+        rule.onNodeWithText("ЖДУТ ВАС").assertDoesNotExist()
+        rule.onNodeWithTag("sessions-snoozed").performClick()
+        rule.onNodeWithTag("session:S1").performTouchInput { longClick() }
+        rule.onNodeWithTag("row-action:UNSNOOZE").assertExists()
+        rule.onNodeWithTag("row-action:WAKE_MODE").assertExists()
+        // закрываем меню, двигаем часы на 30 с за срок snooze без смены state
+        rule.onNodeWithTag("row-action:RENAME").performClick()
+        nowMs += 30_000L
+        ticks.tryEmit(Unit)
+        rule.waitForIdle()
+
+        rule.onNodeWithText("ЖДУТ ВАС").assertExists()
+        assertEquals(2, rule.onAllNodesWithTag("session:S1").fetchSemanticsNodes().size)
+        rule.onNodeWithText("Усыплённые (1)").assertExists()
+        rule.onAllNodesWithTag("session:S1")[0].performTouchInput { longClick() }
+        rule.onNodeWithTag("row-action:UNSNOOZE").assertDoesNotExist()
+        rule.onNodeWithTag("row-action:WAKE_MODE").assertDoesNotExist()
+        rule.onNodeWithTag("row-action:SNOOZE").assertExists()
+    }
+
+    @Test fun wakeModeSubmenuClosesWhenChildSnoozeExpiresToParentOwner() {
+        var nowMs = 1_000_000_000L
+        val ticks = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+        val parent = CatalogSession("PARENT", "parent", panes = pane,
+            snooze = CatalogSnooze(until = 1_003_600.0, mode = "never", showing = false))
+        val child = CatalogSession("CHILD", "child", parent = "PARENT", status = CatalogStatus("blocked"), panes = pane,
+            snooze = CatalogSnooze(until = 1_000_020.0, mode = "while-blocked", showing = true))
+        val snap = CatalogSnapshot("e", 1, workspaces = listOf(CatalogWorkspace("W1", "Релизы", sessions = listOf(parent, child))))
+        val windows = listOf(MacFeed.Window("WIN-1", "Работа") to snap)
+        val state = CatalogStream.State(CatalogStream.Status.Live, SessionList.build(windows, now = nowMs / 1000.0), fresh = true, windows = windows)
+        val calls = mutableListOf<String>()
+
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                SessionsScreen("mac", state, onOpen = {}, onRetry = {}, onForget = {},
+                    rowActions = { row ->
+                        if (row.snooze != null) listOf(RowAction.UNSNOOZE, RowAction.SNOOZE, RowAction.WAKE_MODE)
+                        else listOf(RowAction.SNOOZE)
+                    },
+                    onSnooze = { row, preset, wake -> calls += "${row.snooze?.owner}:$preset:$wake" },
+                    clock = { nowMs }, ticks = ticks)
+            }
+        }
+        rule.onAllNodesWithTag("session:CHILD")[0].performTouchInput { longClick() }
+        rule.onNodeWithTag("row-action:WAKE_MODE").performClick()
+        rule.onNodeWithTag("wake:ON_BLOCKED").assertExists()
+
+        // срок snooze дочерней истекает, владелец переходит к родителю — открытое подменю закрывается и родителя не меняет
+        nowMs += 30_000L
+        ticks.tryEmit(Unit)
+        rule.waitForIdle()
+        rule.onNodeWithTag("wake:ON_BLOCKED").assertDoesNotExist()
+        assertEquals(emptyList<String>(), calls)
+    }
+
+    @Test fun mixedStatusSinceCapabilityKeepsAllSessionsAndShowsNotice() {
+        val old = CatalogSession("H", "Тихая", status = CatalogStatus("idle"), statusSince = 1.0, panes = pane)
+        val snapNew = CatalogSnapshot("e", 1, workspaces = listOf(CatalogWorkspace("W1", "Релизы", sessions = listOf(done))),
+            versions = CatalogVersions(statusSince = true))
+        val snapOld = CatalogSnapshot("e", 1, workspaces = listOf(CatalogWorkspace("W2", "Архив", sessions = listOf(old))),
+            versions = CatalogVersions(statusSince = false))
+        val windows = listOf(MacFeed.Window("WIN-1", "Новое") to snapNew, MacFeed.Window("WIN-2", "Старое") to snapOld)
+        show(CatalogStream.State(CatalogStream.Status.Live, SessionList.build(windows), fresh = true, windows = windows))
+
+        rule.onNodeWithTag("filter").performClick()
+        rule.onNodeWithText("Заняты или менялись за 15 минут").performClick()
+        rule.onNodeWithTag("sessions-filter-unsupported").assertExists()
+        rule.onNodeWithTag("session:B").assertExists()
+        rule.onNodeWithTag("session:H").assertExists()
+    }
+
+    @Test fun unknownStatusSinceBeforeSnapshotsLoadDoesNotClaimUnsupported() {
+        show(CatalogStream.State(CatalogStream.Status.Live, emptyList(), fresh = false, windows = emptyList(), loading = true))
+        rule.onNodeWithTag("filter").performClick()
+        rule.onNodeWithText("Заняты или менялись за 15 минут").performClick()
+        rule.onNodeWithTag("sessions-filter-unsupported").assertDoesNotExist()
+    }
+
+    @Test fun statusSemanticsExposeStateOnRowsAndWindowHeaders() {
+        val snap1 = CatalogSnapshot("e", 1, workspaces = listOf(CatalogWorkspace("W1", "Релизы", sessions = listOf(blocked))))
+        val snap2 = CatalogSnapshot("e", 1, workspaces = listOf(CatalogWorkspace("W2", "Дом", sessions = listOf(done))))
+        val windows = listOf(MacFeed.Window("WIN-1", "Работа") to snap1, MacFeed.Window("WIN-2", "Дом") to snap2)
+        show(CatalogStream.State(CatalogStream.Status.Live, SessionList.build(windows), fresh = true, windows = windows))
+
+        rule.onAllNodesWithTag("session:A")[0].assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "ждёт"))
+        rule.onNode(hasTestTag("status-mark:circle") and hasAnyAncestor(hasTestTag("window:WIN-1")), useUnmergedTree = true)
+            .assertContentDescriptionEquals("ждёт")
+        rule.onNodeWithTag("sessions").performScrollToNode(hasTestTag("session:B"))
+        rule.onNodeWithTag("session:B").assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "готово"))
+        rule.onNodeWithTag("sessions").performScrollToNode(hasTestTag("window:WIN-2"))
+        rule.onNode(hasTestTag("status-mark:circle") and hasAnyAncestor(hasTestTag("window:WIN-2")), useUnmergedTree = true)
+            .assertContentDescriptionEquals("готово")
     }
 }

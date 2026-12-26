@@ -13,6 +13,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import java.util.Properties
 
 /** Тема приложения: как в системе, светлая, тёмная или чёрная (чистый чёрный для OLED). */
@@ -136,23 +137,37 @@ object StatusColors {
 }
 
 /** Цвет метки статуса агента (iOS StatusMark.swift `color`): свой цвет мака, иначе по состоянию. */
-fun statusColor(s: dev.agdroid.core.CatalogStatus): Color = tintColor(s.color) ?: when (s.state) {
+fun statusColor(s: dev.agdroid.core.CatalogStatus, dark: Boolean = false): Color = tintColor(s.color, dark = dark) ?: when (s.state) {
     "blocked" -> StatusColors.blocked
     "completed" -> StatusColors.completed
     "active" -> StatusColors.active
     else -> Color.Transparent
 }
 
-/** Оттенок agterm (`red`…`mint` или `#rrggbb`) в цвет; null — нет оттенка. */
-fun tintColor(tint: String?): Color? {
+/** Тёмная ли текущая палитра Compose (по яркости фона, как `groupColor`). */
+@Composable
+fun isDarkPalette(): Boolean = MaterialTheme.colorScheme.background.luminance() <= 0.5f
+
+/** Оттенок agterm (`red`…`mint` или `#rrggbb`) в цвет; null — нет оттенка. В тёмной теме розовый ярче (`#ff7ac6`, iOS `TintColor.pinkHex`). */
+fun tintColor(tint: String?, dark: Boolean = false): Color? {
     // розовый не системный: системный почти не отличить от красного на строке (agterm TintColor.pinkHex, 4605ae4e)
-    if (tint.isNullOrBlank()) return null
-    if (tint.length == 7 && tint[0] == '#') return tint.drop(1).toLongOrNull(16)?.let { Color(0xFF000000 or it) }
-    return when (tint) {
+    val s = tint?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (s.matches(Regex("#[0-9a-fA-F]{6}"))) return Color(0xFF000000 or s.drop(1).toLong(16))
+    return when (s.lowercase()) {
         "red" -> Color(0xFFFF3B30); "orange" -> Color(0xFFFF9500); "yellow" -> Color(0xFFFFCC00)
         "green" -> Color(0xFF34C759); "blue" -> Color(0xFF007AFF); "purple" -> Color(0xFFAF52DE)
-        "gray" -> Color(0xFF8E8E93); "teal" -> Color(0xFF30B0C7); "pink" -> Color(0xFFF050B0)
+        "gray" -> Color(0xFF8E8E93); "teal" -> Color(0xFF30B0C7)
+        "pink" -> if (dark) Color(0xFFFF7AC6) else Color(0xFFF050B0)
         "brown" -> Color(0xFFA2845E); "indigo" -> Color(0xFF5856D6); "mint" -> Color(0xFF00C7BE)
         else -> null
     }
 }
+
+/** Цвет оттенка с учётом текущей светлой/тёмной палитры. */
+@Composable
+fun themedTintColor(tint: String?): Color? = tintColor(tint, dark = isDarkPalette())
+
+/** Цвет части строки ([part]) по [SidebarTint] с учётом текущей палитры (iOS `TintedIcon.color`). */
+@Composable
+fun tintColor(tint: dev.agdroid.core.SidebarTint?, part: dev.agdroid.core.TintPart): Color? =
+    if (tint != null && tint.shows(part)) tintColor(tint.color, dark = isDarkPalette()) else null

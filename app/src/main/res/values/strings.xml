@@ -197,6 +197,7 @@
     <string name="sidebar_panels">Sidebar panels</string>
     <string name="sidebar_panels_sub">Show the panels docked in a Mac\'s sidebar below the session list.</string>
     <string name="filter_nothing">Nothing: %1$s</string>
+    <string name="filter_time_unsupported">%1$s does not say when its sessions changed. Update agterm there to filter by time.</string>
     <string name="page_loopback">This page is on the Mac\'s localhost: it opens only there</string>
     <string name="page_unsupported">The phone cannot show this kind of page yet (%1$s). Open it on the Mac.</string>
     <string name="page_open_browser">Open in browser?</string>
@@ -348,6 +349,7 @@
     <string name="working_wake_mode">Changing wake mode…</string>
     <string name="working_unsnoozing">Unsnoozing %1$s…</string>
     <string name="action_unanswered_snooze">%1$s did not answer. The snooze may have changed: check the list.</string>
+    <string name="snooze_changed">The snooze changed. Check the list and try again.</string>
     <string name="action_unanswered_unsnooze">%1$s did not answer. %2$s may still be snoozed: check the list.</string>
     <string name="host_unreachable">not reachable</string>
     <string name="host_unreachable_seen">not reachable · last seen %1$s</string>

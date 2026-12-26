@@ -44,7 +44,10 @@ class CatalogStream(
         val status: Status = Status.Connecting, val rows: List<SessionRow> = emptyList(), val fresh: Boolean = false,
         val windows: List<Pair<MacFeed.Window, CatalogSnapshot>> = emptyList(), val checkedClose: Boolean = false,
         val refused: List<Pair<MacFeed.Window, UiText>> = emptyList(), val loading: Boolean = false,
-    )
+    ) {
+        /** Все ли загруженные снапшоты окон сообщают `statusSince` (null — пока ни один не загрузился). */
+        val reportsChangeTimes: Boolean? get() = SessionList.reportsChangeTimes(windows.map { it.second })
+    }
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state

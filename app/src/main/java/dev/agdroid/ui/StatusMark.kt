@@ -19,12 +19,26 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import dev.agdroid.R
 import dev.agdroid.core.CatalogStatus
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+
+/** Подпись состояния статуса агента для спецвозможностей (iOS `StatusMark.swift`). */
+@Composable
+fun statusStateLabel(state: String): String = when (state) {
+    "blocked" -> stringResource(R.string.status_blocked)
+    "active" -> stringResource(R.string.status_active)
+    "completed" -> stringResource(R.string.status_completed)
+    "idle" -> stringResource(R.string.status_idle)
+    else -> state
+}
 
 /**
  * Метка статуса агента (iOS StatusMark.swift): форма и цвет, что задал мак (`agtermctl session status --shape --color`),
@@ -32,12 +46,25 @@ import kotlin.math.sin
  * анимациях системы Compose не крутит бесконечный переход, и метка просто горит.
  */
 @Composable
-fun StatusMark(status: CatalogStatus, modifier: Modifier = Modifier, size: Dp = 10.dp, color: Color = statusColor(status)) {
+fun StatusMark(
+    status: CatalogStatus,
+    modifier: Modifier = Modifier,
+    size: Dp = 10.dp,
+    color: Color = statusColor(status, dark = isDarkPalette()),
+    describe: Boolean = true,
+) {
+    val desc = if (describe) statusStateLabel(status.state) else null
     val alpha = if (status.blink == true) {
         val t = rememberInfiniteTransition(label = "blink")
         t.animateFloat(1f, 0.2f, infiniteRepeatable(tween(500), RepeatMode.Reverse), label = "blink").value
     } else 1f
-    Canvas(modifier.size(size).alpha(alpha).testTag("status-mark:${status.shape ?: "circle"}")) { drawShape(status.shape, color) }
+    Canvas(
+        modifier
+            .size(size)
+            .alpha(alpha)
+            .then(if (desc != null) Modifier.semantics { contentDescription = desc } else Modifier)
+            .testTag("status-mark:${status.shape ?: "circle"}")
+    ) { drawShape(status.shape, color) }
 }
 
 private fun DrawScope.drawShape(shape: String?, color: Color) {

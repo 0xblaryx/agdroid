@@ -73,6 +73,7 @@ data class CatalogSession(
     val question: CatalogQuestion? = null,
     val panes: List<CatalogPane> = emptyList(),
     val snooze: CatalogSnooze? = null,
+    val tintOn: List<String>? = null,
 ) {
     val isLive get() = lifecycle == "live"
     val needsYou get() = isLive && (question != null || status?.state == "blocked")
@@ -111,7 +112,33 @@ data class CatalogWorkspace(
     val tint: String? = null,
     val root: Boolean? = null,
     val sessions: List<CatalogSession> = emptyList(),
+    val tintOn: List<String>? = null,
 )
+
+/** Части строки, которые красит оттенок (agtermCore `TintPart`, `SidebarTint`). */
+enum class TintPart { ICON, NAME }
+
+/**
+ * Оттенок строки или папки (agtermCore `CatalogTint.sidebarTint`): цвет и части строки, на которые он ложится.
+ * Без `tintOn`, с пустым списком или неизвестными частями красится только значок (`ICON`); `"both"` красит и значок, и имя.
+ */
+data class SidebarTint(val color: String, val parts: Set<TintPart>) {
+    fun shows(part: TintPart): Boolean = part in parts
+
+    companion object {
+        fun parse(tint: String?, tintOn: List<String>?): SidebarTint? {
+            val c = tint?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val parsed = buildSet {
+                for (raw in tintOn.orEmpty()) when (raw.trim().lowercase()) {
+                    "icon" -> add(TintPart.ICON)
+                    "name" -> add(TintPart.NAME)
+                    "both" -> { add(TintPart.ICON); add(TintPart.NAME) }
+                }
+            }
+            return SidebarTint(c, parsed.ifEmpty { setOf(TintPart.ICON) })
+        }
+    }
+}
 
 @Serializable
 data class CatalogSnapshot(
@@ -121,6 +148,8 @@ data class CatalogSnapshot(
     val workspaces: List<CatalogWorkspace> = emptyList(),
     /** Панель боковой колонки окна (agterm #1372): приходит, только если hello её просил. */
     val panel: CatalogPanel? = null,
+    /** Возможности каталога окна (`statusSince`, `checkedClose` и т. д.; iOS `CatalogSnapshot.versions`). */
+    val versions: CatalogVersions? = null,
 )
 
 /**

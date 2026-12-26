@@ -98,11 +98,17 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.agdroid.core.CatalogSession
+import dev.agdroid.core.SessionList
 import dev.agdroid.core.SessionRow
+import dev.agdroid.core.SidebarTint
+import dev.agdroid.core.TintPart
 import dev.agdroid.ssh.CatalogStream
+import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.json.JsonPrimitive
 
 /** Подпись и цвет статуса сессии: ждёт / готово / идёт. */
@@ -113,13 +119,6 @@ fun statusLabel(s: CatalogSession): Pair<Int, Color>? = when {
     s.status?.state == "active" -> R.string.status_active to StatusColors.active
     !s.isLive -> R.string.status_ended to StatusColors.ended
     else -> null
-}
-
-/** Сессия подходит под строку поиска: имя, родитель или контекст. */
-fun SessionRow.Item.matches(query: String): Boolean {
-    val q = query.trim()
-    if (q.isEmpty()) return true
-    return listOfNotNull(session.name, parentName, session.context).any { it.contains(q, ignoreCase = true) }
 }
 
 /** Отрезки фильтра «занятые или изменённые за последние N минут», как в iOS. */
@@ -151,73 +150,18 @@ object SessionsShown {
     fun setSidebarPanels(c: Context, on: Boolean) = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("sidebarPanels", on).apply()
 }
 
-/**
- * Сессия занята или меняла статус после [cutoff] (epoch-секунды): статус не «простаивает»
- * или `statusSince` не раньше отсечки. Как `isBusyOrChanged` в iOS.
- */
-fun SessionRow.Item.busyOrChanged(cutoff: Double): Boolean =
-    (session.status != null && session.status.state != "idle") || (session.statusSince?.let { it >= cutoff } ?: false)
-
-/**
- * Что показать после поиска, фильтров и свёрнутых папок. Заголовок без видимых сессий убираем; свёрнутая папка
- * остаётся заголовком (без поиска), чтобы её можно было развернуть. При поиске и фильтре папки не сворачиваются, как в iOS.
- * С [flagged] в папках остаются только отмеченные сессии, компаньон стоит отдельно как «родитель › компаньон»,
- * а «Ждут вас» сужается, только если включено [flaggedNeedsYou] (iOS `SessionList.narrowed`, `FlaggedNeedsYou`).
- */
 /** Ключ в наборе свёрток: раздел «Усыплённые» раскрыт. */
-const val SNOOZED_OPEN = "\u0000snoozed-open"
+const val SNOOZED_OPEN = SessionList.SNOOZED_OPEN
 
 /** Ключ свёрнутого окна мака в наборе свёрток. */
-fun windowFold(id: String) = "\u0000window:$id"
+fun windowFold(id: String) = SessionList.windowFold(id)
 
 /** Сколько ждущих сессий без флага уйдёт из «Ждут вас» под фильтром по флагу. */
-fun hiddenFromNeedsYou(rows: List<SessionRow>): Int {
-    var section: SessionRow.Kind? = null
-    return rows.count { r ->
-        if (r is SessionRow.Header) section = r.kind
-        r is SessionRow.Item && section == SessionRow.Kind.NEEDS_YOU && r.session.flagged != true
-    }
-}
+fun hiddenFromNeedsYou(rows: List<SessionRow>): Int = SessionList.hiddenFromNeedsYou(rows)
 
 fun visibleRows(rows: List<SessionRow>, query: String, folded: Set<String>, cutoff: Double? = null, flagged: Boolean = false,
-                flaggedNeedsYou: Boolean = false): List<SessionRow> {
-    val searching = query.isNotBlank() || cutoff != null || flagged
-    val out = mutableListOf<SessionRow>()
-    var window: SessionRow.Header? = null
-    var header: SessionRow.Header? = null
-    var hidden = false
-    var windowFolded = false
-    var section: SessionRow.Kind? = null
-    for (r in rows) when (r) {
-        is SessionRow.Header -> { section = r.kind; when {
-            // свёрнутое окно — один заголовок, его папки и сессии скрыты; поиск и фильтр окна не сворачивают, как в iOS
-            r.kind == SessionRow.Kind.WINDOW -> {
-                windowFolded = !searching && r.key != null && windowFold(r.key) in folded
-                if (windowFolded) { out += r; window = null } else window = r
-                header = null; hidden = false
-            }
-            windowFolded && r.kind == SessionRow.Kind.WORKSPACE -> {}
-            // «Усыплённые» свёрнуты, пока их не раскрыли (iOS `snoozedFolded`); фильтр показывает их раскрытыми
-            r.kind == SessionRow.Kind.SNOOZED -> { window = null; windowFolded = false
-                if (!searching && SNOOZED_OPEN !in folded) { out += r; header = null; hidden = true } else { header = r; hidden = false } }
-            !searching && r.kind == SessionRow.Kind.WORKSPACE && r.title in folded -> {
-                window?.let { out += it }; window = null
-                out += r; header = null; hidden = true
-            }
-            else -> { header = r; hidden = false }
-        } }
-        is SessionRow.Item -> {
-            val needs = section == SessionRow.Kind.NEEDS_YOU
-            val item = if (flagged && !needs) r.copy(indent = 0, parentName = r.companionOf) else r
-            if (flagged && (!needs || flaggedNeedsYou) && item.session.flagged != true) continue
-            if (hidden || (windowFolded && !needs) || !item.matches(query) || (cutoff != null && !item.busyOrChanged(cutoff))) continue
-            window?.let { out += it }; window = null
-            header?.let { out += it }; header = null
-            out += item
-        }
-    }
-    return out
-}
+                flaggedNeedsYou: Boolean = false): List<SessionRow> =
+    SessionList.visibleRows(rows, query, folded, cutoff, flagged, flaggedNeedsYou)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -250,6 +194,9 @@ fun SessionsScreen(
     onPanelFolded: (Boolean) -> Unit = {},
     initialPanelTab: String? = null,
     onPanelTab: (String?) -> Unit = {},
+    /** Источник текущего времени (мс) и тиков (по умолчанию каждые 30 с, как iOS `TimelineView(.periodic(by: 30))`). */
+    clock: () -> Long = System::currentTimeMillis,
+    ticks: Flow<Unit>? = null,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -263,11 +210,21 @@ fun SessionsScreen(
     // читается при каждом показе: настройку меняют на другом экране
     val flaggedNeedsYou = SessionsShown.flaggedNeedsYou(context)
     val sidebarPanels = SessionsShown.sidebarPanels(context)
+    // тикер каждые 30 с (iOS TimelineView): пересобирает snooze при истечении срока и сдвигает отсечку фильтра без сетевого трафика
+    val now by produceState(clock(), clock, ticks) {
+        value = clock()
+        if (ticks != null) ticks.collect { value = clock() }
+        else while (true) { delay(30_000); value = clock() }
+    }
+    val hasWindowSessions = state.windows.any { (_, snap) -> snap.workspaces.any { it.sessions.isNotEmpty() } }
+    val sourceRows = if (hasWindowSessions) remember(state.windows, now) { SessionList.build(state.windows, now = now / 1000.0) } else state.rows
     // ждущая сессия не пропадает молча: фильтр говорит, сколько их скрыто (iOS SessionsView)
-    val hiddenWaiting = if (flaggedNeedsYou) hiddenFromNeedsYou(state.rows) else 0
-    // часы для фильтра: отсечка сдвигается, даже когда каталог молчит
-    val now by produceState(System.currentTimeMillis(), within) { while (within != null) { delay(30_000); value = System.currentTimeMillis() } }
-    val cutoff = within?.let { now / 1000.0 - it * 60 }
+    val hiddenWaiting = if (flaggedNeedsYou) hiddenFromNeedsYou(sourceRows) else 0
+    val reportsChangeTimes = state.reportsChangeTimes
+    // фильтр по времени действует, только когда все загруженные окна обещают statusSince (iOS SessionsView `filtering`)
+    val filteringTime = within != null && reportsChangeTimes == true
+    val filtering = flaggedOnly || filteringTime
+    val cutoff = if (filteringTime) now / 1000.0 - within!! * 60 else null
     Scaffold(
         modifier = Modifier.readableScreen(MaterialTheme.colorScheme.background),
         topBar = {
@@ -292,7 +249,7 @@ fun SessionsScreen(
                     Box {
                         IconButton(onClick = { filterMenu = true }, modifier = Modifier.testTag("filter")) {
                             Icon(Icons.Outlined.FilterList, stringResource(R.string.filter),
-                                tint = if (shown != SessionsShown.ALL) StatusColors.blocked else LocalContentColor.current)
+                                tint = if (filtering) StatusColors.blocked else LocalContentColor.current)
                         }
                         DropdownMenu(filterMenu, { filterMenu = false }) {
                             SessionsShown.choices.forEach { choice ->
@@ -351,7 +308,8 @@ fun SessionsScreen(
         },
     ) { inner ->
         PullToRefreshBox(isRefreshing = false, onRefresh = onRetry, modifier = Modifier.padding(inner).fillMaxSize()) {
-            val rows = visibleRows(state.rows, query, folded, cutoff, flaggedOnly, flaggedNeedsYou)
+            val rows = visibleRows(sourceRows, query, folded, cutoff, flaggedOnly, flaggedNeedsYou)
+            val narrowing = query.isNotBlank() || cutoff != null || flaggedOnly
             Column(Modifier.fillMaxSize()) {
             // поле поиска над списком: иначе список, прокрученный к первому разделу, прячет его выше экрана
             if (searching) {
@@ -367,7 +325,7 @@ fun SessionsScreen(
             LazyColumn(Modifier.fillMaxSize().readable().testTag("sessions"),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = if (onNewSession != null) 88.dp else 0.dp)) {
                 statusBanner(state)?.let { (t, retry) ->
-                    item {
+                    item(key = "banner") {
                         val text = t.get(LocalContext.current)
                         Surface(color = MaterialTheme.colorScheme.tertiaryContainer, shape = MaterialTheme.shapes.medium,
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -385,48 +343,65 @@ fun SessionsScreen(
                     Text(if (state.windows.size + state.refused.size > 1) "${window.name}: $text" else text,
                         Modifier.padding(16.dp).testTag("window-refused"), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if (state.status == CatalogStream.Status.Live && state.rows.none { it is SessionRow.Item }) {
-                    if (state.loading) item {
+                if (within != null && state.status == CatalogStream.Status.Live && reportsChangeTimes == false) {
+                    item(key = "filter-unsupported") {
+                        Text(stringResource(R.string.filter_time_unsupported, title),
+                            Modifier.padding(16.dp).testTag("sessions-filter-unsupported"), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                if (state.status == CatalogStream.Status.Live && sourceRows.none { it is SessionRow.Item }) {
+                    if (state.loading) item(key = "loading") {
                         Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { androidx.compose.material3.CircularProgressIndicator() }
                     }
-                    else if (state.refused.isEmpty()) item { Text(stringResource(R.string.sessions_none), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    else if (state.refused.isEmpty()) item(key = "empty") { Text(stringResource(R.string.sessions_none), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
-                if (query.isNotBlank() && rows.none { it is SessionRow.Item }) {
-                    item { Text(stringResource(R.string.search_nothing, query), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                } else if (shown != SessionsShown.ALL && state.rows.any { it is SessionRow.Item } && rows.none { it is SessionRow.Item }) {
-                    item {
+                val hasSourceTree = sourceRows.indices.any { i -> sourceRows[i] is SessionRow.Item && SessionList.itemSection(sourceRows, i) != SessionRow.Section.NEEDS_YOU }
+                val hasVisibleTree = rows.indices.any { i -> rows[i] is SessionRow.Item && SessionList.itemSection(rows, i) != SessionRow.Section.NEEDS_YOU }
+                if (query.isNotBlank() && !hasVisibleTree) {
+                    item(key = "search-empty") { Text(stringResource(R.string.search_nothing, query), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                } else if (filtering && hasSourceTree && !hasVisibleTree) {
+                    item(key = "filter-empty") {
                         val text = if (flaggedOnly) stringResource(R.string.filter_flagged_none) else stringResource(R.string.filter_nothing, spanLabel(within!!))
                         Text(text, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 val groups = groupPositions(rows)
-                itemsIndexed(rows, key = { i, r -> rowKey(rows, i, r) }) { i, row ->
+                itemsIndexed(rows, key = { i, r -> SessionList.rowKey(rows, i, r) }) { i, row ->
                     when (row) {
                         is SessionRow.Header -> {
                             val key = when {
                                 row.kind == SessionRow.Kind.SNOOZED -> SNOOZED_OPEN
                                 row.kind == SessionRow.Kind.WINDOW && row.key != null -> windowFold(row.key)
-                                else -> row.title
+                                else -> SessionList.workspaceFoldKey(row)
                             }
-                            val isFolded = if (row.kind == SessionRow.Kind.SNOOZED) key !in folded else key in folded
-                            val narrowing = query.isNotBlank() || cutoff != null || flaggedOnly
-                            SectionHeader(row, isFolded, foldable = !(narrowing && row.kind != SessionRow.Kind.WORKSPACE), fresh = state.fresh) {
-                                folded = if (key in folded) folded - key else folded + key
+                            val isFolded = !narrowing && when (row.kind) {
+                                SessionRow.Kind.SNOOZED -> key !in folded
+                                SessionRow.Kind.WORKSPACE -> SessionList.isWorkspaceFolded(row, folded)
+                                else -> key in folded
+                            }
+                            SectionHeader(row, isFolded, foldable = !narrowing, fresh = state.fresh) {
+                                folded = when {
+                                    row.kind == SessionRow.Kind.WORKSPACE && SessionList.isWorkspaceFolded(row, folded) -> folded - key - row.title
+                                    key in folded -> folded - key
+                                    else -> folded + key
+                                }
                                 onFolded(folded - SNOOZED_OPEN)
                             }
                         }
                         is SessionRow.Item -> {
-                            val section = sectionOf(rows, i)?.kind
-                            val needs = section == SessionRow.Kind.NEEDS_YOU
+                            val section = SessionList.itemSection(rows, i)
+                            val needs = section == SessionRow.Section.NEEDS_YOU
+                            val topGap = i > 0 && rows[i - 1] is SessionRow.Item && SessionList.itemSection(rows, i - 1) != section
+                            val rowChangedSince = cutoff?.takeIf { row.matches(query) && (!flaggedOnly || row.session.flagged == true) }
                             // под Flagged отмечены все строки: без флажка, как на маке; «Ждут вас» свой держит
                             SessionItem(row, needs, groups[i], onOpen, onQuestion, plainIcon = flaggedOnly && !needs,
                                 actions = rowActions(row), onAction = { onRowAction(it, row) },
-                                snoozedAt = if (section == SessionRow.Kind.SNOOZED) now / 1000.0 else null,
-                                changedSince = cutoff, nowMs = now,
+                                snoozedAt = if (section == SessionRow.Section.SNOOZED) now / 1000.0 else null,
+                                changedSince = rowChangedSince, nowMs = now,
                                 onSnooze = { preset, wake -> onSnooze(row, preset, wake) },
                                 // терминальная, живая, из свежего каталога (iOS `sizable`)
                                 otherSize = otherSize?.takeIf { row.session.openable && state.fresh }, onOtherSize = { onOpenOtherSize(row) },
-                                fresh = state.fresh)
+                                fresh = state.fresh, topGap = topGap)
                         }
                     }
                 }
@@ -445,8 +420,9 @@ fun groupPositions(rows: List<SessionRow>): List<Pair<Int, Int>> {
     var i = 0
     while (i < rows.size) {
         if (rows[i] !is SessionRow.Item) { i++; continue }
-        var j = i
-        while (j < rows.size && rows[j] is SessionRow.Item) j++
+        val sec = SessionList.itemSection(rows, i)
+        var j = i + 1
+        while (j < rows.size && rows[j] is SessionRow.Item && SessionList.itemSection(rows, j) == sec) j++
         for (k in i until j) out[k] = (k - i) to (j - i)
         i = j
     }
@@ -459,9 +435,6 @@ private fun statusBanner(state: CatalogStream.State): Pair<UiText, Boolean>? = w
     is CatalogStream.Status.Retrying -> UiText.of(R.string.banner_retrying, s.reason) to true
     is CatalogStream.Status.Refused -> s.reason to true
 }
-
-private fun sectionOf(rows: List<SessionRow>, index: Int): SessionRow.Header? =
-    rows.subList(0, index + 1).lastOrNull { it is SessionRow.Header } as? SessionRow.Header
 
 @Composable
 private fun SectionHeader(h: SessionRow.Header, folded: Boolean, foldable: Boolean = true, fresh: Boolean = true, onToggle: () -> Unit) {
@@ -499,15 +472,20 @@ private fun SectionHeader(h: SessionRow.Header, folded: Boolean, foldable: Boole
                 Modifier.size(20.dp).rotate(if (folded) -90f else 0f), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         SessionRow.Kind.WORKSPACE -> Row(
-            Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(start = 28.dp, end = 24.dp, top = 12.dp, bottom = 6.dp).testTag("workspace:${h.title}"),
+            Modifier.fillMaxWidth().clickable(enabled = foldable, onClick = onToggle).alpha(if (fresh) 1f else 0.5f)
+                .padding(start = 28.dp, end = 24.dp, top = 12.dp, bottom = 6.dp).testTag("workspace:${h.title}"),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val tint = tintColor(h.tint)
-            Icon(Icons.Outlined.GridView, null, Modifier.size(14.dp), tint = tint ?: MaterialTheme.colorScheme.onSurfaceVariant)
+            val tint = SidebarTint.parse(h.tint, h.tintOn)
+            val iconTint = tintColor(tint, TintPart.ICON)
+            val nameTint = tintColor(tint, TintPart.NAME)
+            Icon(Icons.Outlined.GridView, null, Modifier.size(14.dp).testTag("workspace-icon:${h.title}"),
+                tint = iconTint ?: MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(8.dp))
-            Text(h.title, style = MaterialTheme.typography.labelLarge, color = tint ?: MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-            Icon(Icons.Outlined.ExpandMore, stringResource(if (folded) R.string.expand else R.string.collapse), Modifier.size(20.dp).rotate(if (folded) -90f else 0f),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(h.title, style = MaterialTheme.typography.labelLarge, color = nameTint ?: MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f).testTag("workspace-title:${h.title}"))
+            if (foldable) Icon(Icons.Outlined.ExpandMore, stringResource(if (folded) R.string.expand else R.string.collapse),
+                Modifier.size(20.dp).rotate(if (folded) -90f else 0f), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -530,10 +508,19 @@ private fun sessionIcon(s: CatalogSession): ImageVector = when {
 private fun SessionItem(row: SessionRow.Item, needs: Boolean, group: Pair<Int, Int>, onOpen: (SessionRow.Item) -> Unit, onQuestion: (SessionRow.Item) -> Unit,
                         plainIcon: Boolean = false, actions: List<RowAction> = emptyList(), onAction: (RowAction) -> Unit = {},
                         snoozedAt: Double? = null, onSnooze: (String?, dev.agdroid.core.SnoozeWake?) -> Unit = { _, _ -> },
-                        changedSince: Double? = null, nowMs: Long = 0, otherSize: Int? = null, onOtherSize: () -> Unit = {}, fresh: Boolean = true) {
+                        changedSince: Double? = null, nowMs: Long = 0, otherSize: Int? = null, onOtherSize: () -> Unit = {}, fresh: Boolean = true,
+                        topGap: Boolean = false) {
     var menu by remember { mutableStateOf(false) }
     // подменю: сроки snooze или режим пробуждения — на месте основного меню, как вложенное меню Material
     var sub by remember { mutableStateOf<RowAction?>(null) }
+    // владелец snooze в момент открытия меню: если за время показа snooze истёк или перешёл к родителю, меню закрываем
+    var openedSnoozeOwner by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(menu, row.snooze?.owner, actions) {
+        if (menu && (row.snooze?.owner != openedSnoozeOwner || (sub != null && sub !in actions))) {
+            menu = false
+            sub = null
+        }
+    }
     val parent = row.snooze != null && !row.snooze.owner.equals(row.session.id, ignoreCase = true)
     // меню привязано к точке нажатия, а не ко всей строке: строка во всю ширину прижимала его к краю экрана,
     // а от точки Compose открывает меню вправо или, если не помещается, влево от пальца
@@ -541,19 +528,27 @@ private fun SessionItem(row: SessionRow.Item, needs: Boolean, group: Pair<Int, I
     Box(Modifier.pointerInput(Unit) {
         awaitEachGesture { press = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial).position }
     }) {
-    SessionItemRow(row, needs, group, onOpen, onQuestion, plainIcon, onLongClick = if (actions.isEmpty() && otherSize == null) null else ({ sub = null; menu = true }), snoozedAt = snoozedAt,
-        changedSince = changedSince, nowMs = nowMs, fresh = fresh)
+    SessionItemRow(row, needs, group, onOpen, onQuestion, plainIcon, onLongClick = if (actions.isEmpty() && otherSize == null) null else ({
+        sub = null
+        openedSnoozeOwner = row.snooze?.owner
+        menu = true
+    }), snoozedAt = snoozedAt,
+        changedSince = changedSince, nowMs = nowMs, fresh = fresh, topGap = topGap)
     // долгое нажатие: действия с сессией на маке (iOS contextMenu)
     Box(Modifier.offset { IntOffset(press.x.toInt(), press.y.toInt()) }) {
-    DropdownMenu(menu, { menu = false }) {
+    DropdownMenu(menu, { menu = false; sub = null }) {
         when (sub) {
             RowAction.SNOOZE -> dev.agdroid.core.Snooze.PRESETS.forEach { preset ->
-                DropdownMenuItem(text = { Text(stringResource(presetLabel(preset))) }, onClick = { menu = false; onSnooze(preset, null) },
-                    modifier = Modifier.testTag("snooze:$preset"))
+                DropdownMenuItem(text = { Text(stringResource(presetLabel(preset))) }, onClick = {
+                    menu = false; sub = null
+                    if (row.snooze?.owner == openedSnoozeOwner) onSnooze(preset, null)
+                }, modifier = Modifier.testTag("snooze:$preset"))
             }
             RowAction.WAKE_MODE -> dev.agdroid.core.SnoozeWake.entries.forEach { mode ->
-                DropdownMenuItem(text = { Text(stringResource(wakeLabel(mode))) }, onClick = { menu = false; onSnooze(null, mode) },
-                    leadingIcon = { androidx.compose.material3.RadioButton(row.snooze?.mode == mode, null) }, modifier = Modifier.testTag("wake:$mode"))
+                DropdownMenuItem(text = { Text(stringResource(wakeLabel(mode))) }, onClick = {
+                    menu = false; sub = null
+                    if (row.snooze?.owner == openedSnoozeOwner) onSnooze(null, mode)
+                }, leadingIcon = { androidx.compose.material3.RadioButton(row.snooze?.mode == mode, null) }, modifier = Modifier.testTag("wake:$mode"))
             }
             else -> {
               otherSize?.let { label ->
@@ -576,7 +571,12 @@ private fun SessionItem(row: SessionRow.Item, needs: Boolean, group: Pair<Int, I
                     }), color = if (a == RowAction.CLOSE) MaterialTheme.colorScheme.error else androidx.compose.ui.graphics.Color.Unspecified) },
                     leadingIcon = { Icon(rowActionIcon(a), null, tint = if (a == RowAction.CLOSE) MaterialTheme.colorScheme.error else androidx.compose.material3.LocalContentColor.current) },
                     trailingIcon = if (submenu) ({ Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null) }) else null,
-                    onClick = { if (submenu) sub = a else { menu = false; onAction(a) } },
+                    onClick = {
+                        if (submenu) sub = a else {
+                            menu = false; sub = null
+                            if (a != RowAction.UNSNOOZE || row.snooze?.owner == openedSnoozeOwner) onAction(a)
+                        }
+                    },
                     modifier = Modifier.testTag("row-action:$a"),
                 )
               }
@@ -641,32 +641,40 @@ private fun snoozeLine(s: dev.agdroid.core.RowSnooze, now: Double): String {
 @Composable
 private fun SessionItemRow(row: SessionRow.Item, needs: Boolean, group: Pair<Int, Int>, onOpen: (SessionRow.Item) -> Unit, onQuestion: (SessionRow.Item) -> Unit,
                            plainIcon: Boolean, onLongClick: (() -> Unit)?, snoozedAt: Double? = null,
-                           changedSince: Double? = null, nowMs: Long = 0, fresh: Boolean = true) {
+                           changedSince: Double? = null, nowMs: Long = 0, fresh: Boolean = true, topGap: Boolean = false) {
     val s = row.session
     val label = statusLabel(s)
+    val statusText = label?.let { stringResource(it.first) }
     val enabled = s.openable || s.isPage || s.question != null
-    val alpha = if (enabled) 1f else 0.5f
-    val tint = tintColor(s.tint)
+    val alpha = if (enabled && fresh) 1f else 0.5f
+    val tint = SidebarTint.parse(s.tint, s.tintOn)
+    val iconTint = tintColor(tint, TintPart.ICON)
+    val nameTint = tintColor(tint, TintPart.NAME)
     // плотная строка, как в iOS: значок 20, имя 16 sp, подпись 13 sp, отступы 10 — вместо высокого ListItem
     Row(
         Modifier
+            .then(if (topGap) Modifier.padding(top = 12.dp) else Modifier)
             .groupedItem(group.first, group.second, dividerInset = 48.dp)
             .background(if (needs) StatusColors.blocked.copy(alpha = 0.12f) else Color.Transparent)
             // сессия с удержанным вопросом открывает карточку, а не терминал: открытие панели вернуло бы вопрос в Claude
             // бледная строка тоже нажимается: экран скажет, почему сессия не открылась
             .combinedClickable(onLongClick = onLongClick) { if (s.question != null) onQuestion(row) else onOpen(row) }
+            .then(if (statusText != null) Modifier.semantics { stateDescription = statusText } else Modifier)
             .heightIn(min = 48.dp)
             .padding(start = 16.dp + (row.indent * 20).dp, end = 16.dp, top = 10.dp, bottom = 10.dp)
             .testTag("session:${s.id}"),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(sessionIcon(s), null, Modifier.size(20.dp), tint = (tint ?: MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = alpha))
+        Icon(sessionIcon(s), null, Modifier.size(20.dp).testTag("session-icon:${s.id}"),
+            tint = (iconTint ?: MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = alpha))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             val name = dev.agdroid.core.TextSymbols.plain(listOfNotNull(row.place, row.parentName?.let { "$it › ${s.name}" } ?: s.name).joinToString(" · "))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 16.sp, modifier = Modifier.weight(1f, fill = false),
-                    color = (tint ?: MaterialTheme.colorScheme.onSurface).copy(alpha = alpha))
+                val baseNameColor = if (!s.isLive) MaterialTheme.colorScheme.onSurfaceVariant else (nameTint ?: MaterialTheme.colorScheme.onSurface)
+                Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 16.sp,
+                    modifier = Modifier.weight(1f, fill = false).testTag("session-title:${s.id}"),
+                    color = baseNameColor.copy(alpha = alpha))
                 // iOS заливает значок отмеченной сессии; у значков Material заливка почти не видна, поэтому флажок
                 if (s.flagged == true && !plainIcon) {
                     Spacer(Modifier.width(6.dp))
@@ -703,24 +711,15 @@ private fun SessionItemRow(row: SessionRow.Item, needs: Boolean, group: Pair<Int
                     android.text.format.DateUtils.FORMAT_ABBREV_RELATIVE).toString(),
                 fontSize = 12.sp, maxLines = 1, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.testTag("changed:${s.id}"))
         }
-        label?.let { (id, base) ->
+        label?.let { (_, base) ->
             // цвет и форму метки задаёт мак (iOS StatusMark); вопрос без статуса и завершённая — точкой
             val st = s.status?.takeIf { it.state != "idle" && s.isLive }
-            val color = st?.color?.let(::tintColor) ?: base
+            val color = st?.color?.let { themedTintColor(it) } ?: base
             Spacer(Modifier.width(8.dp))
-            Text(stringResource(id), fontSize = 12.sp, color = color)
+            Text(statusText!!, fontSize = 12.sp, color = color)
             Spacer(Modifier.width(6.dp))
-            if (st != null) StatusMark(st, Modifier.alpha(alpha), color = color)
+            if (st != null) StatusMark(st, Modifier.alpha(alpha), color = color, describe = false)
             else Box(Modifier.size(8.dp).background(color.copy(alpha = alpha), CircleShape))
         }
-    }
-}
-
-/** Постоянный ключ строки: сессия может стоять и в «Ждут вас», и в своей папке — различаем по разделу. */
-private fun rowKey(rows: List<SessionRow>, index: Int, row: SessionRow): String {
-    val section = rows.subList(0, index + 1).indexOfLast { it is SessionRow.Header }
-    return when (row) {
-        is SessionRow.Header -> "h:${row.kind}:${row.title}:$index"
-        is SessionRow.Item -> "s:$section:${row.window}:${row.session.id}"
     }
 }

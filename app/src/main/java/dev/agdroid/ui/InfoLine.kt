@@ -27,9 +27,10 @@ import dev.agdroid.core.SessionInfo
 fun InfoLine(info: CatalogInfo, alpha: Float, modifier: Modifier = Modifier) {
     val spans = SessionInfo.spans(info) ?: return
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+    val dark = isDarkPalette()
     val text = buildAnnotatedString {
         for (span in spans) for ((piece, emoji) in emojiRuns(span.text)) {
-            val color = span.color?.let(::tintColor)?.let { if (span.dim) it.copy(alpha = 0.55f) else it }
+            val color = span.color?.let { tintColor(it, dark = dark) }?.let { if (span.dim) it.copy(alpha = 0.55f) else it }
                 ?: if (span.dim) secondary.copy(alpha = 0.6f) else secondary
             withStyle(SpanStyle(
                 color = color.copy(alpha = color.alpha * alpha),

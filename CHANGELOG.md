@@ -6,6 +6,18 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Changed
+
+- Session and workspace tints now follow where the Mac places them (icon, name, or both; icon by default) and use the brighter pink (`#ff7ac6`) in dark themes, matching the iPhone app.
+- Status marks and session rows expose accessible status labels, and time filtering checks whether every loaded Mac window reports status change times.
+
+### Fixed
+
+- A waiting top-level session in a single window no longer crashes the session list with a duplicate row key.
+- Deep companion chains and cyclic companion references stay visible in the session tree instead of disappearing.
+- Search and time filters keep Needs you visible, keep matching ancestors of a matched companion, and disable folding until cleared so original folds return.
+- Expired snoozes return to Needs you and their workspaces automatically every 30 seconds without waiting for new traffic from the Mac.
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

@@ -201,4 +201,127 @@ class CatalogTest {
         assertEquals(setOf("SHOWN", "OVER"), alerts.map { it.sessionId }.toSet())
         assertEquals("blocked", SessionList.worst(listOf(snap), now = 1000.0)?.state)
     }
+
+    @Test fun waitingRootInSingleWindowGetsDistinctExplicitSectionsAndKeys() {
+        val waiting = CatalogSession("ROOT-1", "deploy", status = CatalogStatus("blocked"))
+        val snap = CatalogSnapshot("e", 1, workspaces = listOf(CatalogWorkspace("W-ROOT", "", root = true, sessions = listOf(waiting))))
+        val rows = SessionList.build(listOf(MacFeed.Window("WIN-1", "Work") to snap), now = 1000.0)
+        assertEquals(3, rows.size)
+        assertEquals(SessionRow.Header("", SessionRow.Kind.NEEDS_YOU), rows[0])
+        val attention = rows[1] as SessionRow.Item
+        val tree = rows[2] as SessionRow.Item
+        assertEquals(SessionRow.Section.NEEDS_YOU, attention.section)
+        assertEquals(SessionRow.Section.WORKSPACE, tree.section)
+        val keys = rows.mapIndexed { i, r -> SessionList.rowKey(rows, i, r) }
+        assertEquals(keys.size, keys.toSet().size)
+        assertEquals(0, SessionList.hiddenFromNeedsYou(rows.map { if (it is SessionRow.Item && it.section == SessionRow.Section.NEEDS_YOU) it.copy(session = it.session.copy(flagged = true)) else it }))
+        assertEquals(1, SessionList.hiddenFromNeedsYou(rows))
+    }
+
+    @Test fun deepCompanionsFlattenIndentAndCyclesStayVisible() {
+        val snap = CatalogSnapshot("e", 1, workspaces = listOf(CatalogWorkspace("W1", "Backend", sessions = listOf(
+            CatalogSession("GG", "great-grand", parent = "G"),
+            CatalogSession("G", "grand", parent = "C"),
+            CatalogSession("C", "child", parent = "P"),
+            CatalogSession("P", "parent"),
+            CatalogSession("CYC-A", "cycle-a", parent = "CYC-B"),
+            CatalogSession("CYC-B", "cycle-b", parent = "CYC-A"),
+            CatalogSession("SELF", "self", parent = "SELF"),
+            CatalogSession("ORPHAN", "orphan", parent = "MISSING"),
+        ))))
+        val items = SessionList.build(listOf(MacFeed.Window("WIN-1", "Work") to snap), now = 1000.0).filterIsInstance<SessionRow.Item>()
+        assertEquals(
+            listOf("P" to 0, "C" to 1, "G" to 1, "GG" to 1, "ORPHAN" to 0, "CYC-A" to 0, "CYC-B" to 1, "SELF" to 0),
+            items.map { it.session.id to it.indent },
+        )
+    }
+
+    @Test fun veryDeepCompanionChainDoesNotOverflowStack() {
+        val depth = 15_000
+        val chain = (0 until depth).map { i -> CatalogSession("S$i", "s$i", parent = if (i == 0) null else "S${i - 1}") }
+        val snap = CatalogSnapshot("e", 1, workspaces = listOf(CatalogWorkspace("W1", "Deep", sessions = chain.reversed())))
+        val items = SessionList.build(listOf(MacFeed.Window("WIN-1", "Work") to snap), now = 1000.0).filterIsInstance<SessionRow.Item>()
+        assertEquals(depth, items.size)
+        assertEquals("S0" to 0, items.first().session.id to items.first().indent)
+        assertEquals("S1" to 1, items[1].session.id to items[1].indent)
+        assertEquals("S${depth - 1}" to 1, items.last().session.id to items.last().indent)
+    }
+
+    @Test fun snapshotVersionsStatusSinceHandlesUnknownAndMixedMultiWindowCapabilities() {
+        assertNull(SessionList.reportsChangeTimes(emptyList()))
+        val withSince = catalogJson.decodeFromString(CatalogSnapshot.serializer(),
+            """{"epoch":"e","rev":1,"versions":{"server":"0.50.0","protocol":1,"catalog":1,"statusSince":true},"workspaces":[]}""")
+        val withoutSince = catalogJson.decodeFromString(CatalogSnapshot.serializer(),
+            """{"epoch":"e","rev":1,"versions":{"server":"0.40.0","protocol":1,"catalog":1},"workspaces":[]}""")
+        val explicitFalse = catalogJson.decodeFromString(CatalogSnapshot.serializer(),
+            """{"epoch":"e","rev":1,"versions":{"server":"0.45.0","protocol":1,"catalog":1,"statusSince":false},"workspaces":[]}""")
+        assertEquals(true, withSince.versions?.statusSince)
+        assertEquals(true, SessionList.reportsChangeTimes(listOf(withSince)))
+        assertEquals(false, SessionList.reportsChangeTimes(listOf(withSince, withoutSince)))
+        assertEquals(false, SessionList.reportsChangeTimes(listOf(withSince, explicitFalse)))
+    }
+
+    @Test fun tintOnDecodesFallsBackToIconSupportsBothAndAppliesWorkspaceDeltas() {
+        val snap = catalogJson.decodeFromString(CatalogSnapshot.serializer(), """{
+            "epoch":"e","rev":1,"workspaces":[{
+                "id":"W1","name":"Ops","tint":"pink","tintOn":["name"],
+                "sessions":[
+                    {"id":"S1","name":"a","tint":"blue"},
+                    {"id":"S2","name":"b","tint":"pink","tintOn":["both"]},
+                    {"id":"S3","name":"c","tint":"#FF7AC6","tintOn":["unknown"]}
+                ]
+            }]
+        }""")
+        val ws = snap.workspaces.single()
+        assertEquals(SidebarTint("pink", setOf(TintPart.NAME)), SidebarTint.parse(ws.tint, ws.tintOn))
+        assertEquals(SidebarTint("blue", setOf(TintPart.ICON)), SidebarTint.parse(ws.sessions[0].tint, ws.sessions[0].tintOn))
+        assertEquals(SidebarTint("pink", setOf(TintPart.ICON, TintPart.NAME)), SidebarTint.parse(ws.sessions[1].tint, ws.sessions[1].tintOn))
+        assertEquals(SidebarTint("#FF7AC6", setOf(TintPart.ICON)), SidebarTint.parse(ws.sessions[2].tint, ws.sessions[2].tintOn))
+        assertNull(SidebarTint.parse("", listOf("icon", "name")))
+
+        fun j(t: String) = catalogJson.parseToJsonElement(t) as kotlinx.serialization.json.JsonObject
+        val updated = CatalogDiff.apply(snap, j("""{"kind":"workspace.changed","id":"W1","name":"Ops","tint":"pink","tintOn":["icon","name"]}"""))!!
+        assertEquals(listOf("icon", "name"), updated.workspaces.single().tintOn)
+        val iconFallback = CatalogDiff.apply(updated, j("""{"kind":"workspace.changed","id":"W1","name":"Ops","tint":"mint"}"""))!!
+        assertEquals("mint", iconFallback.workspaces.single().tint)
+        assertNull(iconFallback.workspaces.single().tintOn)
+        assertEquals(SidebarTint("mint", setOf(TintPart.ICON)), SidebarTint.parse(iconFallback.workspaces.single().tint, iconFallback.workspaces.single().tintOn))
+    }
+
+    @Test fun narrowingKeepsNeedsYouWholePreservesMatchingAncestorsAndSurvivesCycles() {
+        val now = 10_000.0
+        val waiting = CatalogSession("WAIT", "alert", status = CatalogStatus("blocked"), statusSince = now - 7200)
+        val root = CatalogSession("R", "root", status = CatalogStatus("idle"), statusSince = now - 7200)
+        val sibling = CatalogSession("SIB", "sibling", parent = "R", status = CatalogStatus("idle"), statusSince = now - 7200)
+        val child = CatalogSession("C", "child", parent = "R", status = CatalogStatus("idle"), statusSince = now - 7200)
+        val grand = CatalogSession("G", "needle-leaf", parent = "C", status = CatalogStatus("idle"), statusSince = now - 60)
+        val cycA = CatalogSession("CA", "cyc-a", parent = "CB", status = CatalogStatus("idle"), statusSince = now - 7200)
+        val cycB = CatalogSession("CB", "cyc-needle", parent = "CA", status = CatalogStatus("idle"), statusSince = now - 60)
+        val snap = CatalogSnapshot("e", 1, workspaces = listOf(
+            CatalogWorkspace("ROOT", "", root = true, sessions = listOf(waiting)),
+            CatalogWorkspace("EMPTY", "Empty"),
+            CatalogWorkspace("W1", "Backend", sessions = listOf(root, sibling, child, grand, cycA, cycB)),
+        ))
+        val rows = SessionList.build(listOf(MacFeed.Window("WIN-1", "Work") to snap), now = now)
+
+        val searched = SessionList.visibleRows(rows, "needle", setOf("W1"))
+        val searchedAttention = searched.mapIndexedNotNull { i, r ->
+            (r as? SessionRow.Item)?.takeIf { SessionList.itemSection(searched, i) == SessionRow.Section.NEEDS_YOU }?.session?.id
+        }
+        val searchedTree = searched.mapIndexedNotNull { i, r ->
+            (r as? SessionRow.Item)?.takeIf { SessionList.itemSection(searched, i) == SessionRow.Section.WORKSPACE }?.session?.id
+        }
+        assertEquals(listOf("WAIT"), searchedAttention)
+        assertEquals(listOf("R", "C", "G", "CA", "CB"), searchedTree)
+
+        val timed = SessionList.visibleRows(rows, "", setOf("W1"), cutoff = now - 300)
+        val timedAttention = timed.mapIndexedNotNull { i, r ->
+            (r as? SessionRow.Item)?.takeIf { SessionList.itemSection(timed, i) == SessionRow.Section.NEEDS_YOU }?.session?.id
+        }
+        val timedTree = timed.mapIndexedNotNull { i, r ->
+            (r as? SessionRow.Item)?.takeIf { SessionList.itemSection(timed, i) == SessionRow.Section.WORKSPACE }?.session?.id
+        }
+        assertEquals(listOf("WAIT"), timedAttention)
+        assertEquals(listOf("WAIT", "R", "C", "G", "CA", "CB"), timedTree)
+    }
 }
