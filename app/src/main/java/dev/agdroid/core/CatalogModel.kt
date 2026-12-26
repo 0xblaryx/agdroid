@@ -84,9 +84,11 @@ data class CatalogSession(
     /** В сессии работает агент (есть статус или контекст): ему после смены размера нужен Ctrl+L. */
     val hasAgent get() = status != null || !context.isNullOrBlank()
 
-    /** Панель для терминала (docs/protocol/01 §3.1): панель статуса, иначе первая с запущенным демоном. */
-    fun attachPane(): CatalogPane? {
+    /** Панель для терминала (docs/protocol/01 §3.1): запрошенная или панель вопроса, иначе панель статуса, иначе первая с запущенным демоном. */
+    fun attachPane(preferred: String? = null): CatalogPane? {
         val live = panes.filter { it.held != true && it.endpoint != null }
+        val target = preferred ?: question?.pane
+        if (target != null) live.firstOrNull { it.identity.equals(target, ignoreCase = true) }?.let { return it }
         return live.firstOrNull { it.identity.equals(status?.pane, ignoreCase = true) } ?: live.firstOrNull()
     }
 
@@ -121,6 +123,7 @@ data class CatalogSnapshot(
     val workspaces: List<CatalogWorkspace> = emptyList(),
     /** Панель боковой колонки окна (agterm #1372): приходит, только если hello её просил. */
     val panel: CatalogPanel? = null,
+    val versions: CatalogVersions? = null,
 )
 
 /**

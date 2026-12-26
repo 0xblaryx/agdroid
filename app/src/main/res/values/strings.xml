@@ -130,6 +130,7 @@
     <string name="btn_cancel">Cancel</string>
     <string name="step_of">%1$s of %2$s</string>
     <string name="question_in">Question in %1$s</string>
+    <string name="question_answer">Answer</string>
     <string name="question_cannot_show">The phone cannot show this question; answer it in the terminal.</string>
     <string name="open_session">Open session</string>
     <string name="time_left">%1$s left</string>
@@ -258,6 +259,7 @@
     <string name="new_session_create">Create session</string>
     <string name="new_session_workspace">New workspace</string>
     <string name="new_session_window">Window</string>
+    <string name="new_session_window_gone">The chosen window closed. Choose a window.</string>
     <string name="new_session_no_windows">No open windows on the Mac. Open one there to start a session.</string>
     <string name="new_session_loading">Loading workspaces…</string>
     <string name="workspace_name">Workspace name</string>
@@ -289,6 +291,7 @@
     <string name="working_renaming">Renaming %1$s…</string>
     <string name="working_closing">Closing %1$s…</string>
     <string name="action_not_yet">Session created, but not yet available on this phone.</string>
+    <string name="action_created_snoozed">Session created. It shares its parent\'s snooze.</string>
     <string name="action_unanswered_create">%1$s did not answer. The session may have been created: check the list.</string>
     <string name="action_unanswered_rename">%1$s did not answer. %2$s may have been renamed: check the list.</string>
     <string name="action_unanswered_close">%1$s did not answer. %2$s may have closed: check the list.</string>
@@ -349,6 +352,7 @@
     <string name="working_unsnoozing">Unsnoozing %1$s…</string>
     <string name="action_unanswered_snooze">%1$s did not answer. The snooze may have changed: check the list.</string>
     <string name="action_unanswered_unsnooze">%1$s did not answer. %2$s may still be snoozed: check the list.</string>
+    <string name="snooze_changed">The snooze changed. Check the list and try again.</string>
     <string name="host_unreachable">not reachable</string>
     <string name="host_unreachable_seen">not reachable · last seen %1$s</string>
     <string name="host_incomplete">incomplete</string>

@@ -58,6 +58,9 @@ class SnoozeVisibility(snapshot: CatalogSnapshot, private val now: Double) {
     /** Мак держит уведомления и «ждёт вас»: усыплена, и её эпизод не показан. */
     fun holdsDelivery(id: String) = isSnoozed(id) && entries[id.uppercase()]?.showing != true
 
+    /** Владелец snooze (свой id, иначе родителя): его меняют «Усыпить на» и «Режим пробуждения» (agtermCore `SnoozeVisibility.owner`). */
+    fun owner(id: String): String? = own(id)?.id ?: if (parentSnooze(id) != null) entries[id.uppercase()]?.parent else null
+
     fun of(id: String): RowSnooze? {
         val mine = own(id)
         val parent = parentSnooze(id)
@@ -78,6 +81,28 @@ object Snooze {
 
     fun unsnoozeArguments(id: String, window: String?) =
         listOf("session", "unsnooze", "--target", id) + (window?.let { listOf("--window", it) } ?: emptyList())
+
+    /**
+     * Проверка владельца snooze перед отправкой (iOS `HostSessions.snooze`): если под открытым меню snooze
+     * закончился, появился или сменил владельца, по устаревшему состоянию не действуем.
+     */
+    fun ownerStillMatches(snapshot: CatalogSnapshot?, sessionId: String, expectedOwner: String?, now: Double = System.currentTimeMillis() / 1000.0): Boolean {
+        if (snapshot == null) return false
+        val current = SnoozeVisibility(snapshot, now).owner(sessionId)
+        if (expectedOwner == null) return current == null
+        return current != null && current.equals(expectedOwner, ignoreCase = true)
+    }
+
+    /** Проверка перед «Разбудить» из открытого меню: владелец и влияние на родителя не изменились. */
+    fun unsnoozeStillMatches(snapshot: CatalogSnapshot?, sessionId: String, expected: RowSnooze?, now: Double = System.currentTimeMillis() / 1000.0): Boolean {
+        if (snapshot == null || expected == null) return false
+        val current = SnoozeVisibility(snapshot, now).of(sessionId) ?: return false
+        return current.owner.equals(expected.owner, ignoreCase = true) && current.wakesParent == expected.wakesParent
+    }
+
+    /** Сессия удерживается snooze (своим или родителя), эпизод не показан (iOS `HostSessions.holds`). */
+    fun holdsDelivery(snapshot: CatalogSnapshot?, sessionId: String, now: Double = System.currentTimeMillis() / 1000.0): Boolean =
+        snapshot != null && SnoozeVisibility(snapshot, now).holdsDelivery(sessionId)
 
     /** Когда вернётся (`SnoozeReturnTime`): меньше часа — минуты, меньше 12 ч — часы, дальше — время и день. */
     sealed interface Back {

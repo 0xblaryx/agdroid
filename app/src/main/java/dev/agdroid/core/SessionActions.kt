@@ -65,8 +65,32 @@ sealed interface SessionAction {
         /** Компаньоны `id` в каталоге окна: закрываются вместе с ним. */
         fun companions(snapshot: CatalogSnapshot, id: String): List<CatalogSession> =
             snapshot.workspaces.flatMap { it.sessions }.filter { it.parent?.equals(id, ignoreCase = true) == true }
+
+        /**
+         * Окно свежо и его каталог умеет закрытие с проверкой компаньонов (iOS `HostSessions.servesClose`).
+         * Когда снимок несёт свой `versions`, смотрим именно его; иначе запасной флаг потока.
+         */
+        fun servesClose(snapshot: CatalogSnapshot?, windowFresh: Boolean, fallbackCheckedClose: Boolean = false): Boolean {
+            if (!windowFresh || snapshot == null) return false
+            val versions = snapshot.versions
+            return if (versions != null) versions.checkedClose == true else fallbackCheckedClose
+        }
+
+        /** Группа к закрытию из свежего каталога окна; null, если окно догоняет или не поддерживает проверку. */
+        fun closing(snapshot: CatalogSnapshot?, window: String, id: String, windowFresh: Boolean = true, fallbackCheckedClose: Boolean = false): Closing? {
+            if (!servesClose(snapshot, windowFresh, fallbackCheckedClose)) return null
+            val session = snapshot!!.workspaces.flatMap { it.sessions }.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: return null
+            return Closing(session.id, session.name, window, snapshot.catalogID, companions(snapshot, session.id))
+        }
+
+        /** Состав компаньонов изменился: при отказе мака спрашиваем подтверждение заново, не повторяя команду молча. */
+        fun companionsChanged(before: List<CatalogSession>, after: List<CatalogSession>): Boolean =
+            before.map { it.id.uppercase() }.toSet() != after.map { it.id.uppercase() }.toSet()
     }
 }
+
+/** Сессия к закрытию с компаньонами, которых мак сейчас перечисляет под ней: этот набор и ждёт закрытие (iOS `HostSessions.Closing`). */
+data class Closing(val id: String, val name: String, val window: String, val catalog: String, val companions: List<CatalogSession>)
 
 /** Ответ мака на действие. Без ответа не повторяем: мак мог уже всё сделать. */
 sealed interface ActionReply {

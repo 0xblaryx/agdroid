@@ -75,8 +75,10 @@ class CatalogTest {
         // skip сдвигает rev
         feed.onLine(frame("""{"epoch":"$epoch","kind":"catalog.skip","rev":3}"""))
         assertEquals(3L, feed.snapshot(win)!!.rev)
-        // пропуск ревизии → новый запрос окна
+        // пропуск ревизии → новый запрос окна и публикация потери свежести
         val gap = feed.onLine(frame("""{"epoch":"$epoch","kind":"catalog.skip","rev":9}"""))
+        assertTrue(gap.changed)
+        assertFalse(feed.isFresh(win))
         assertEquals(1, gap.send.size)
         assertTrue(gap.send[0].contains("\"hello\""))
         assertNull(feed.snapshot(win)) // курсор начат заново
@@ -200,5 +202,33 @@ class CatalogTest {
         val alerts = AlertRules().update(rows.filterIsInstance<SessionRow.Item>(), away = true, nowMs = 0)
         assertEquals(setOf("SHOWN", "OVER"), alerts.map { it.sessionId }.toSet())
         assertEquals("blocked", SessionList.worst(listOf(snap), now = 1000.0)?.state)
+    }
+
+    @Test fun refreshMarksOnlyTargetWindowStaleUntilWholeSnapshotArrives() {
+        val (feed, _) = feedFixture()
+        assertTrue(feed.isFresh(win))
+        val before = feed.displaySnapshot(win)!!
+
+        val sent = feed.refresh(win)
+        assertEquals(1, sent.size)
+        assertTrue(sent[0].contains("\"hello\"") && sent[0].contains(win))
+        assertFalse(feed.isFresh(win))
+        // последний снимок остаётся доступным для отображения, пока идёт обновление
+        assertEquals(before, feed.displaySnapshot(win))
+        // хвост прошлой подписки отбрасывается
+        val tail = feed.onLine(frame("""{"epoch":"${before.epoch}","kind":"session.removed","rev":3,"id":"38B510D1-2C4F-4686-8AA0-72052852E8B9"}"""))
+        assertFalse(tail.changed)
+        assertNull(tail.whole)
+
+        // новый hello + целый снимок возвращают свежесть и сообщают whole
+        feed.onLine(fixture[2])
+        val whole = feed.onLine(fixture[3])
+        assertTrue(whole.changed)
+        assertEquals(win, whole.whole)
+        assertTrue(feed.isFresh(win))
+        // дельта после целого снимка не считается целым снимком
+        val delta = feed.onLine(fixture[4])
+        assertTrue(delta.changed)
+        assertNull(delta.whole)
     }
 }

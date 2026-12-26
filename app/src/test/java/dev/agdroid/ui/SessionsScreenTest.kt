@@ -15,6 +15,12 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.swipeLeft
+import dev.agdroid.core.CatalogQuestion
+import dev.agdroid.core.RowSnooze
+import dev.agdroid.core.SnoozeWake
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.agdroid.core.CatalogPane
 import dev.agdroid.core.CatalogSession
@@ -274,5 +280,130 @@ class SessionsScreenTest {
         rule.onNodeWithText("Заняты или менялись за 15 минут").performClick()
         rule.onNodeWithTag("session:B").assertExists()
         rule.onNodeWithTag("session:H").assertDoesNotExist()
+    }
+
+    @Test fun questionRowTapsToAnswerSwipesToOpenAndOffersBothInMenu() {
+        val q = CatalogSession("Q", "Деплой", panes = pane, question = CatalogQuestion(buildJsonObject { put("title", "Deploy?") }, "P"))
+        val opened = mutableListOf<String>()
+        val answered = mutableListOf<String>()
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                SessionsScreen("mac", CatalogStream.State(CatalogStream.Status.Live, listOf(
+                    SessionRow.Header("Релизы"), SessionRow.Item(q, "Релизы", "W", 0),
+                ), fresh = true), onOpen = { opened += it.session.id }, onQuestion = { answered += it.session.id },
+                    onRetry = {}, onForget = {}, otherSize = R.string.open_host_size_once)
+            }
+        }
+        rule.onNodeWithTag("session:Q").performClick()
+        assertEquals(listOf("Q"), answered)
+        assertEquals(emptyList<String>(), opened)
+
+        rule.onNodeWithTag("session:Q").performTouchInput { swipeLeft() }
+        rule.waitForIdle()
+        assertEquals(listOf("Q"), opened)
+
+        rule.onNodeWithTag("session:Q").performTouchInput { longClick() }
+        rule.onNodeWithTag("row-question-answer").assertExists()
+        rule.onNodeWithTag("row-question-open").assertExists()
+        rule.onNodeWithTag("row-other-size").assertExists()
+        rule.onNodeWithTag("row-question-open").performClick()
+        assertEquals(listOf("Q", "Q"), opened)
+    }
+
+    // в разделе «Усыплённые» из действий хоста только snooze, но пункты вопроса и размера сохраняются (iOS SessionsView)
+    @Test fun snoozedSectionLimitsHostActionsWhileKeepingSizeAndQuestionOptions() {
+        val snooze = RowSnooze(returns = System.currentTimeMillis() / 1000.0 + 3600, mode = SnoozeWake.QUIET, held = true, owner = "S1", wakesParent = false)
+        val q = CatalogSession("S1", "Спящий", panes = pane, flagged = false,
+            question = CatalogQuestion(buildJsonObject { put("title", "Continue?") }, "P"))
+        val rows = listOf(
+            SessionRow.Header("1", SessionRow.Kind.SNOOZED),
+            SessionRow.Item(q, "Релизы", "W", 0, snooze = snooze),
+        )
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                SessionsScreen("mac", CatalogStream.State(CatalogStream.Status.Live, rows, fresh = true),
+                    onOpen = {}, onQuestion = {}, onRetry = {}, onForget = {},
+                    otherSize = R.string.open_host_size_once,
+                    rowActions = { RowAction.entries.toList() })
+            }
+        }
+        rule.onNodeWithTag("sessions-snoozed").performClick()
+        rule.onNodeWithTag("session:S1").performTouchInput { longClick() }
+        rule.onNodeWithTag("row-question-answer").assertExists()
+        rule.onNodeWithTag("row-question-open").assertExists()
+        rule.onNodeWithTag("row-other-size").assertExists()
+        rule.onNodeWithTag("row-action:UNSNOOZE").assertExists()
+        rule.onNodeWithTag("row-action:SNOOZE").assertExists()
+        rule.onNodeWithTag("row-action:WAKE_MODE").assertExists()
+        rule.onNodeWithTag("row-action:RENAME").assertDoesNotExist()
+        rule.onNodeWithTag("row-action:DUPLICATE").assertDoesNotExist()
+        rule.onNodeWithTag("row-action:COMPANION").assertDoesNotExist()
+        rule.onNodeWithTag("row-action:FLAG").assertDoesNotExist()
+        rule.onNodeWithTag("row-action:CLOSE").assertDoesNotExist()
+    }
+
+    // открытое меню строки закрывается, если окно потеряло свежесть, и не подмешивает новые действия под открытым меню
+    @Test fun openRowMenuClosesWhenWindowBecomesStale() {
+        val snooze = RowSnooze(returns = System.currentTimeMillis() / 1000.0 + 3600, mode = SnoozeWake.QUIET, held = true, owner = "S1", wakesParent = false)
+        val rows = listOf(SessionRow.Header("1", SessionRow.Kind.SNOOZED), SessionRow.Item(done.copy(id = "S1"), "Релизы", "W", 0, snooze = snooze))
+        var fresh by androidx.compose.runtime.mutableStateOf(true)
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                SessionsScreen("mac", CatalogStream.State(CatalogStream.Status.Live, rows, fresh = fresh),
+                    onOpen = {}, onRetry = {}, onForget = {}, rowActions = { listOf(RowAction.UNSNOOZE, RowAction.SNOOZE, RowAction.WAKE_MODE) })
+            }
+        }
+        rule.onNodeWithTag("sessions-snoozed").performClick()
+        rule.onNodeWithTag("session:S1").performTouchInput { longClick() }
+        rule.onNodeWithTag("row-action:SNOOZE").assertExists()
+        fresh = false
+        rule.waitForIdle()
+        rule.onNodeWithTag("row-action:SNOOZE").assertDoesNotExist()
+    }
+
+    // синхронное завершение suspend-действия в launchAction не падает (регрессия lateinit job на реальном диспетчере Android)
+    @Test fun immediateHostActionCompletesWithoutCrashing() {
+        val ep = dev.agdroid.core.CatalogEndpoint("/zmx", "/tmp")
+        val parent = CatalogSession("P1", "api", panes = listOf(CatalogPane("PP", "agterm-1", ep)))
+        val child = CatalogSession("C1", "tests", parent = "P1", panes = listOf(CatalogPane("PC", "agterm-2", ep)))
+        val win = dev.agdroid.core.MacFeed.Window("WIN-1", "Work")
+        fun snap(sessions: List<CatalogSession>, rev: Long) = dev.agdroid.core.CatalogSnapshot(
+            "e", rev, "WIN-1", listOf(dev.agdroid.core.CatalogWorkspace("WS-1", "Main", sessions = sessions)),
+            versions = dev.agdroid.core.CatalogVersions(checkedClose = true),
+        )
+        fun st(sessions: List<CatalogSession>, rev: Long) = CatalogStream.State(
+            CatalogStream.Status.Live, dev.agdroid.core.SessionList.build(listOf(win to snap(sessions, rev))),
+            fresh = true, windows = listOf(win to snap(sessions, rev)), checkedClose = true, freshWindows = setOf("WIN-1"),
+        )
+        val flow = kotlinx.coroutines.flow.MutableStateFlow(st(listOf(parent), 1))
+        val actions = mutableListOf<List<String>>()
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                HostSessionsFlow(
+                    hostName = "Mac Studio", hostKey = "k", stateFlow = flow,
+                    onBack = {}, onOpen = { _, _, _ -> }, onRetry = {}, onForget = {},
+                    runAction = { args, _ ->
+                        actions += args
+                        if (args.any { it.contains("C1") }) dev.agdroid.core.ActionReply.Ok(null)
+                        else dev.agdroid.core.ActionReply.Refused(UiText.raw("companions changed"))
+                    },
+                    refreshWindow = {
+                        val s = snap(listOf(parent, child), 2)
+                        flow.value = st(listOf(parent, child), 2)
+                        s
+                    },
+                    answerQuestion = { _, _ -> dev.agdroid.core.AnswerOutcome.Accepted },
+                )
+            }
+        }
+        rule.onNodeWithTag("session:P1").performTouchInput { longClick() }
+        rule.onNodeWithTag("row-action:CLOSE").performClick()
+        rule.onNodeWithTag("close-do").performClick()
+        rule.waitForIdle()
+        assertEquals(1, actions.size)
+        rule.onNodeWithTag("close-do").performClick()
+        rule.waitForIdle()
+        assertEquals(2, actions.size)
+        rule.onNodeWithTag("working").assertDoesNotExist()
     }
 }

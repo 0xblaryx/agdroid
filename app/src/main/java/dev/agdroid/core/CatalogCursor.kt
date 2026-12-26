@@ -15,7 +15,7 @@ import java.util.Base64
  * Не знает про сеть: на вход кадры, на выход решение.
  */
 class CatalogCursor {
-    enum class Outcome { NONE, CHANGED, RESUBSCRIBE }
+    enum class Outcome { NONE, SNAPSHOT, CHANGED, RESUBSCRIBE }
 
     var snapshot: CatalogSnapshot? = null
         private set
@@ -71,7 +71,7 @@ class CatalogCursor {
     private fun accept(snap: CatalogSnapshot): Outcome {
         if (snap.epoch != helloEpoch) return Outcome.RESUBSCRIBE
         snapshot = snap.copy(workspaces = snap.workspaces.map { w -> w.copy(sessions = w.sessions.map { it.normalized() }) })
-        return Outcome.CHANGED
+        return Outcome.SNAPSHOT
     }
 
     private fun delta(frame: JsonObject): Outcome {

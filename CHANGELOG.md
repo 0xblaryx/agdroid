@@ -6,6 +6,17 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Changed
+
+- Question rows in the session list now open the session on a left swipe and offer both Answer and Open session in the long-press menu; rows in the Snoozed section limit host actions to snooze controls while keeping size and question options (as on the iPhone).
+- New session and action sheets now scroll window pickers and bottom actions clearly above the keyboard and at large font sizes.
+
+### Fixed
+
+- Closing a session checks per-window `checkedClose` support and freshness; if the Mac refuses because companions changed, the phone requests a fresh whole window snapshot and asks to confirm the updated companions without resending close automatically (as on the iPhone).
+- Snooze and unsnooze actions recheck the live snooze owner before sending, rejecting cleanly if it changed under an open menu, and creating a companion under a snoozed parent leaves it snoozed with a notice instead of waking the parent (as on the iPhone).
+- If the chosen destination window closes in New session while another window remains, the sheet shows that it closed and disables creating (including keyboard Done) until you choose another window; leaving the session list cancels in-flight UI actions so late replies cannot open a session or show stale dialogs (as on the iPhone).
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

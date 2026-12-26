@@ -105,9 +105,11 @@ class FakeMac : AutoCloseable {
     @Volatile var presentDrop: (() -> Unit)? = null
     @Volatile var presentHello = """{"gen":7,"hello":{"kinds":["lead.report","offer.id","ended","asks.only","page.request","page.rejected","page.close","page.closed","page.command","page.state","page.content","page.pdf","page.document"],"mode":"mirror","version":1},"kind":"hello","rev":0}"""
     val presents = AtomicInteger()
-    /** Что мак отвечает вместо `catalog.windows` и каталога окна: пустой список, отказ окна. */
+    /** Что мак отвечает вместо `catalog.windows` и каталога окна: пустой список, отказ окна, перехват повторного hello окна. */
     @Volatile var windowsReply: String? = null
     @Volatile var windowRefusal: String? = null
+    @Volatile var onWindowHello: ((window: String, count: Int) -> List<String>?)? = null
+    val windowHellos = AtomicInteger()
     /** Не отвечать вообще (для сторожа тишины). */
     @Volatile var silentCatalog = false
 
@@ -273,17 +275,37 @@ class FakeMac : AutoCloseable {
         private fun catalog() {
             subscribes.incrementAndGet()
             if (silentCatalog) { Thread.sleep(60_000); return }
-            catalogOut = { write(it) }
+            val mirror = dev.agdroid.core.MacFeed()
+            fun patch(s: String) = if (checkedClose) s.replace("\"live\":true", "\"checkedClose\":true,\"live\":true") else s
+            fun emit(line: String) {
+                synchronized(mirror) { runCatching { mirror.onLine(line) } }
+                write(line)
+            }
+            catalogOut = { emit(it) }
             closeCatalog = { exit.onExit(0) }
             val reader = input.bufferedReader()
             while (true) {
                 val line = reader.readLine() ?: break
                 catalogReceived += line
                 when {
-                    line.startsWith("""{"hello"""") -> { write(if (checkedClose) fixture[0].replace("\"live\":true", "\"checkedClose\":true,\"live\":true") else fixture[0]); write(windowsReply ?: fixture[1]) }
-                    line.contains("\"catalog.window\"") && line.contains("\"hello\"") -> windowRefusal?.let {
-                        write("""{"frame":{"kind":"refused","reason":"$it"},"kind":"catalog.window","window":"7AD05211-9E89-434B-BA33-41F431BE096D"}""")
-                    } ?: fixture.drop(2).forEach { write(it) }
+                    line.startsWith("""{"hello"""") -> { emit(patch(fixture[0])); emit(windowsReply ?: fixture[1]) }
+                    line.contains("\"catalog.window\"") && line.contains("\"hello\"") -> {
+                        val winId = Regex("\"window\":\"([^\"]+)\"").find(line)?.groupValues?.get(1) ?: "7AD05211-9E89-434B-BA33-41F431BE096D"
+                        val n = windowHellos.incrementAndGet()
+                        val custom = onWindowHello?.invoke(winId, n)
+                        when {
+                            custom != null -> custom.forEach { emit(patch(it)) }
+                            windowRefusal != null -> emit("""{"frame":{"kind":"refused","reason":"$windowRefusal"},"kind":"catalog.window","window":"$winId"}""")
+                            else -> {
+                                val current = synchronized(mirror) { mirror.snapshot(winId) }
+                                if (current != null) {
+                                    emit(patch(fixture[2]))
+                                    val snapJson = dev.agdroid.core.catalogJson.encodeToString(dev.agdroid.core.CatalogSnapshot.serializer(), current)
+                                    emit("""{"frame":{"kind":"snapshot","snapshot":$snapJson},"kind":"catalog.window","window":"$winId"}""")
+                                } else fixture.drop(2).forEach { emit(patch(it)) }
+                            }
+                        }
+                    }
                 }
             }
             exit.onExit(0)

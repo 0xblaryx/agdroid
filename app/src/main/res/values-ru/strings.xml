@@ -129,6 +129,7 @@
     <string name="btn_cancel">Отмена</string>
     <string name="step_of">%1$s из %2$s</string>
     <string name="question_in">Вопрос в %1$s</string>
+    <string name="question_answer">Ответить</string>
     <string name="question_cannot_show">Этот вопрос телефон показать не может, ответьте в терминале.</string>
     <string name="open_session">Открыть сессию</string>
     <string name="time_left">осталось %1$s</string>
@@ -257,6 +258,7 @@
     <string name="new_session_create">Создать сессию</string>
     <string name="new_session_workspace">Новая папка</string>
     <string name="new_session_window">Окно</string>
+    <string name="new_session_window_gone">Выбранное окно закрылось. Выберите другое окно.</string>
     <string name="new_session_no_windows">На маке нет открытых окон. Откройте там окно, чтобы начать сессию.</string>
     <string name="new_session_loading">Загружаю папки…</string>
     <string name="workspace_name">Имя папки</string>
@@ -288,6 +290,7 @@
     <string name="working_renaming">Переименовываю «%1$s»…</string>
     <string name="working_closing">Закрываю «%1$s»…</string>
     <string name="action_not_yet">Сессия создана, но на телефоне пока недоступна.</string>
+    <string name="action_created_snoozed">Сессия создана. Она усыплена вместе с родителем.</string>
     <string name="action_unanswered_create">%1$s не ответил. Сессия могла создаться: проверьте список.</string>
     <string name="action_unanswered_rename">%1$s не ответил. «%2$s» могла переименоваться: проверьте список.</string>
     <string name="action_unanswered_close">%1$s не ответил. «%2$s» могла закрыться: проверьте список.</string>
@@ -348,6 +351,7 @@
     <string name="working_unsnoozing">Бужу «%1$s»…</string>
     <string name="action_unanswered_snooze">%1$s не ответил. Snooze мог измениться: проверьте список.</string>
     <string name="action_unanswered_unsnooze">%1$s не ответил. «%2$s», возможно, ещё спит: проверьте список.</string>
+    <string name="snooze_changed">Snooze изменился. Проверьте список и попробуйте ещё раз.</string>
     <string name="host_unreachable">недоступен</string>
     <string name="host_unreachable_seen">недоступен · был на связи %1$s</string>
     <string name="host_incomplete">неполный</string>

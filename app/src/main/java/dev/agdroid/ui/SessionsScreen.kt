@@ -3,9 +3,18 @@ package dev.agdroid.ui
 import android.content.Context
 
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import kotlinx.coroutines.launch
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import kotlinx.coroutines.delay
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.platform.LocalContext
@@ -352,7 +361,7 @@ fun SessionsScreen(
     ) { inner ->
         PullToRefreshBox(isRefreshing = false, onRefresh = onRetry, modifier = Modifier.padding(inner).fillMaxSize()) {
             val rows = visibleRows(state.rows, query, folded, cutoff, flaggedOnly, flaggedNeedsYou)
-            Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().imePadding()) {
             // поле поиска над списком: иначе список, прокрученный к первому разделу, прячет его выше экрана
             if (searching) {
                 val focus = remember { FocusRequester() }
@@ -410,7 +419,8 @@ fun SessionsScreen(
                             }
                             val isFolded = if (row.kind == SessionRow.Kind.SNOOZED) key !in folded else key in folded
                             val narrowing = query.isNotBlank() || cutoff != null || flaggedOnly
-                            SectionHeader(row, isFolded, foldable = !(narrowing && row.kind != SessionRow.Kind.WORKSPACE), fresh = state.fresh) {
+                            val headerFresh = if (row.kind == SessionRow.Kind.WINDOW && row.key != null) state.isWindowFresh(row.key) else state.fresh
+                            SectionHeader(row, isFolded, foldable = !(narrowing && row.kind != SessionRow.Kind.WORKSPACE), fresh = headerFresh) {
                                 folded = if (key in folded) folded - key else folded + key
                                 onFolded(folded - SNOOZED_OPEN)
                             }
@@ -418,15 +428,21 @@ fun SessionsScreen(
                         is SessionRow.Item -> {
                             val section = sectionOf(rows, i)?.kind
                             val needs = section == SessionRow.Kind.NEEDS_YOU
+                            val snoozedSection = section == SessionRow.Kind.SNOOZED
+                            val rowFresh = state.isWindowFresh(row.window)
+                            // iOS SessionsView: в разделе «Усыплённые» из действий хоста только snooze, но размер и вопрос остаются
+                            val itemActions = if (!rowFresh) emptyList() else rowActions(row).let { list ->
+                                if (snoozedSection) list.filter { it.isSnoozeAction } else list
+                            }
                             // под Flagged отмечены все строки: без флажка, как на маке; «Ждут вас» свой держит
                             SessionItem(row, needs, groups[i], onOpen, onQuestion, plainIcon = flaggedOnly && !needs,
-                                actions = rowActions(row), onAction = { onRowAction(it, row) },
-                                snoozedAt = if (section == SessionRow.Kind.SNOOZED) now / 1000.0 else null,
+                                actions = itemActions, onAction = { action, target -> onRowAction(action, target) },
+                                snoozedAt = if (snoozedSection) now / 1000.0 else null,
                                 changedSince = cutoff, nowMs = now,
-                                onSnooze = { preset, wake -> onSnooze(row, preset, wake) },
+                                onSnooze = { target, preset, wake -> onSnooze(target, preset, wake) },
                                 // терминальная, живая, из свежего каталога (iOS `sizable`)
-                                otherSize = otherSize?.takeIf { row.session.openable && state.fresh }, onOtherSize = { onOpenOtherSize(row) },
-                                fresh = state.fresh)
+                                otherSize = otherSize?.takeIf { row.session.openable && rowFresh }, onOtherSize = { onOpenOtherSize(row) },
+                                fresh = rowFresh)
                         }
                     }
                 }
@@ -526,46 +542,102 @@ private fun sessionIcon(s: CatalogSession): ImageVector = when {
     else -> Icons.Outlined.Terminal
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SessionItem(row: SessionRow.Item, needs: Boolean, group: Pair<Int, Int>, onOpen: (SessionRow.Item) -> Unit, onQuestion: (SessionRow.Item) -> Unit,
-                        plainIcon: Boolean = false, actions: List<RowAction> = emptyList(), onAction: (RowAction) -> Unit = {},
-                        snoozedAt: Double? = null, onSnooze: (String?, dev.agdroid.core.SnoozeWake?) -> Unit = { _, _ -> },
+                        plainIcon: Boolean = false, actions: List<RowAction> = emptyList(), onAction: (RowAction, SessionRow.Item) -> Unit = { _, _ -> },
+                        snoozedAt: Double? = null, onSnooze: (SessionRow.Item, String?, dev.agdroid.core.SnoozeWake?) -> Unit = { _, _, _ -> },
                         changedSince: Double? = null, nowMs: Long = 0, otherSize: Int? = null, onOtherSize: () -> Unit = {}, fresh: Boolean = true) {
     var menu by remember { mutableStateOf(false) }
     // подменю: сроки snooze или режим пробуждения — на месте основного меню, как вложенное меню Material
     var sub by remember { mutableStateOf<RowAction?>(null) }
-    val parent = row.snooze != null && !row.snooze.owner.equals(row.session.id, ignoreCase = true)
+    // снимок snooze и действий в момент открытия меню: под открытым меню новые пункты не подмешиваются,
+    // а при потере свежести окна меню закрывается
+    var menuSnooze by remember { mutableStateOf<dev.agdroid.core.RowSnooze?>(null) }
+    var menuActions by remember { mutableStateOf<List<RowAction>>(emptyList()) }
+    LaunchedEffect(fresh) { if (!fresh) { menu = false; sub = null } }
+    val activeSnooze = if (menu) menuSnooze else row.snooze
+    val activeActions = if (menu) menuActions else actions
+    val parent = activeSnooze != null && !activeSnooze.owner.equals(row.session.id, ignoreCase = true)
+    val hasQuestion = row.session.question != null && fresh
+    val hasMenu = hasQuestion || otherSize != null || actions.isNotEmpty()
+    val openMenu: (() -> Unit)? = if (hasMenu) ({ sub = null; menuSnooze = row.snooze; menuActions = actions; menu = true }) else null
     // меню привязано к точке нажатия, а не ко всей строке: строка во всю ширину прижимала его к краю экрана,
     // а от точки Compose открывает меню вправо или, если не помещается, влево от пальца
     var press by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
     Box(Modifier.pointerInput(Unit) {
         awaitEachGesture { press = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial).position }
     }) {
-    SessionItemRow(row, needs, group, onOpen, onQuestion, plainIcon, onLongClick = if (actions.isEmpty() && otherSize == null) null else ({ sub = null; menu = true }), snoozedAt = snoozedAt,
-        changedSince = changedSince, nowMs = nowMs, fresh = fresh)
+    if (hasQuestion) {
+        // свайп по строке с вопросом открывает терминал (iOS SessionsView `.swipeActions(edge: .trailing)`)
+        val latestRow by rememberUpdatedState(row)
+        val latestOpen by rememberUpdatedState(onOpen)
+        val scope = rememberCoroutineScope()
+        val dismissState = rememberSwipeToDismissBoxState()
+        val r = 20.dp
+        val top = if (group.first == 0) r else 0.dp
+        val bottom = if (group.first == group.second - 1) r else 0.dp
+        SwipeToDismissBox(
+            state = dismissState,
+            enableDismissFromStartToEnd = false,
+            enableDismissFromEndToStart = true,
+            onDismiss = { value ->
+                if (value == SwipeToDismissBoxValue.EndToStart) latestOpen(latestRow)
+                scope.launch { dismissState.reset() }
+            },
+            modifier = Modifier.padding(horizontal = 16.dp).clip(RoundedCornerShape(top, top, bottom, bottom)),
+            backgroundContent = {
+                Box(
+                    Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primaryContainer).padding(horizontal = 20.dp)
+                        .testTag("swipe-open:${row.session.id}"),
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Outlined.Terminal, null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                        Text(stringResource(R.string.open), color = MaterialTheme.colorScheme.onPrimaryContainer, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            },
+        ) {
+            SessionItemRow(row, needs, group, onOpen, onQuestion, plainIcon, onLongClick = openMenu, snoozedAt = snoozedAt,
+                changedSince = changedSince, nowMs = nowMs, fresh = fresh, inset = false)
+        }
+    } else {
+        SessionItemRow(row, needs, group, onOpen, onQuestion, plainIcon, onLongClick = openMenu, snoozedAt = snoozedAt,
+            changedSince = changedSince, nowMs = nowMs, fresh = fresh)
+    }
     // долгое нажатие: действия с сессией на маке (iOS contextMenu)
     Box(Modifier.offset { IntOffset(press.x.toInt(), press.y.toInt()) }) {
-    DropdownMenu(menu, { menu = false }) {
+    DropdownMenu(menu && fresh, { menu = false }) {
+        val snoozeRow = row.copy(snooze = activeSnooze)
         when (sub) {
             RowAction.SNOOZE -> dev.agdroid.core.Snooze.PRESETS.forEach { preset ->
-                DropdownMenuItem(text = { Text(stringResource(presetLabel(preset))) }, onClick = { menu = false; onSnooze(preset, null) },
+                DropdownMenuItem(text = { Text(stringResource(presetLabel(preset))) }, onClick = { menu = false; if (fresh) onSnooze(snoozeRow, preset, null) },
                     modifier = Modifier.testTag("snooze:$preset"))
             }
             RowAction.WAKE_MODE -> dev.agdroid.core.SnoozeWake.entries.forEach { mode ->
-                DropdownMenuItem(text = { Text(stringResource(wakeLabel(mode))) }, onClick = { menu = false; onSnooze(null, mode) },
-                    leadingIcon = { androidx.compose.material3.RadioButton(row.snooze?.mode == mode, null) }, modifier = Modifier.testTag("wake:$mode"))
+                DropdownMenuItem(text = { Text(stringResource(wakeLabel(mode))) }, onClick = { menu = false; if (fresh) onSnooze(snoozeRow, null, mode) },
+                    leadingIcon = { androidx.compose.material3.RadioButton(activeSnooze?.mode == mode, null) }, modifier = Modifier.testTag("wake:$mode"))
             }
             else -> {
+              if (hasQuestion) {
+                DropdownMenuItem(text = { Text(stringResource(R.string.question_answer)) }, onClick = { menu = false; onQuestion(row) },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Outlined.HelpOutline, null) }, modifier = Modifier.testTag("row-question-answer"))
+                DropdownMenuItem(text = { Text(stringResource(R.string.open_session)) }, onClick = { menu = false; onOpen(row) },
+                    leadingIcon = { Icon(Icons.Outlined.Terminal, null) }, modifier = Modifier.testTag("row-question-open"))
+              }
               otherSize?.let { label ->
                 DropdownMenuItem(text = { Text(stringResource(label)) }, onClick = { menu = false; onOtherSize() }, modifier = Modifier.testTag("row-other-size"),
                     leadingIcon = { Icon(if (label == R.string.open_phone_size_once) Icons.Outlined.CloseFullscreen else Icons.Outlined.OpenInFull, null) })
-                if (actions.isNotEmpty()) androidx.compose.material3.HorizontalDivider()
               }
-              actions.forEach { a ->
+              if ((hasQuestion || otherSize != null) && activeActions.isNotEmpty()) androidx.compose.material3.HorizontalDivider()
+              val hasHostActions = activeActions.any { !it.isSnoozeAction }
+              val lastSnoozeIndex = activeActions.indexOfLast { it.isSnoozeAction }
+              activeActions.forEachIndexed { idx, a ->
                 val submenu = a == RowAction.SNOOZE || a == RowAction.WAKE_MODE
                 DropdownMenuItem(
                     text = { Text(stringResource(when (a) {
-                        RowAction.UNSNOOZE -> if (row.snooze?.wakesParent == true) R.string.unsnooze_parent else R.string.unsnooze
+                        RowAction.UNSNOOZE -> if (activeSnooze?.wakesParent == true) R.string.unsnooze_parent else R.string.unsnooze
                         RowAction.SNOOZE -> if (parent) R.string.snooze_parent_for else R.string.snooze_for
                         RowAction.WAKE_MODE -> if (parent) R.string.wake_mode_parent else R.string.wake_mode
                         RowAction.RENAME -> R.string.session_rename
@@ -576,9 +648,10 @@ private fun SessionItem(row: SessionRow.Item, needs: Boolean, group: Pair<Int, I
                     }), color = if (a == RowAction.CLOSE) MaterialTheme.colorScheme.error else androidx.compose.ui.graphics.Color.Unspecified) },
                     leadingIcon = { Icon(rowActionIcon(a), null, tint = if (a == RowAction.CLOSE) MaterialTheme.colorScheme.error else androidx.compose.material3.LocalContentColor.current) },
                     trailingIcon = if (submenu) ({ Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null) }) else null,
-                    onClick = { if (submenu) sub = a else { menu = false; onAction(a) } },
+                    onClick = { if (submenu) sub = a else { menu = false; if (fresh) onAction(a, if (a == RowAction.UNSNOOZE) snoozeRow else row) } },
                     modifier = Modifier.testTag("row-action:$a"),
                 )
+                if (hasHostActions && idx == lastSnoozeIndex) androidx.compose.material3.HorizontalDivider()
               }
             }
         }
@@ -641,20 +714,24 @@ private fun snoozeLine(s: dev.agdroid.core.RowSnooze, now: Double): String {
 @Composable
 private fun SessionItemRow(row: SessionRow.Item, needs: Boolean, group: Pair<Int, Int>, onOpen: (SessionRow.Item) -> Unit, onQuestion: (SessionRow.Item) -> Unit,
                            plainIcon: Boolean, onLongClick: (() -> Unit)?, snoozedAt: Double? = null,
-                           changedSince: Double? = null, nowMs: Long = 0, fresh: Boolean = true) {
+                           changedSince: Double? = null, nowMs: Long = 0, fresh: Boolean = true, inset: Boolean = true) {
     val s = row.session
     val label = statusLabel(s)
     val enabled = s.openable || s.isPage || s.question != null
-    val alpha = if (enabled) 1f else 0.5f
+    val alpha = if (enabled && fresh) 1f else 0.5f
     val tint = tintColor(s.tint)
+    val line = MaterialTheme.colorScheme.outlineVariant
+    val cardModifier = if (inset) Modifier.groupedItem(group.first, group.second, dividerInset = 48.dp)
+        else Modifier.fillMaxWidth().background(groupColor).drawBehind {
+            if (group.first > 0) drawLine(line, androidx.compose.ui.geometry.Offset(48.dp.toPx(), 0f), androidx.compose.ui.geometry.Offset(size.width, 0f), strokeWidth = 1.dp.toPx())
+        }
     // плотная строка, как в iOS: значок 20, имя 16 sp, подпись 13 sp, отступы 10 — вместо высокого ListItem
     Row(
-        Modifier
-            .groupedItem(group.first, group.second, dividerInset = 48.dp)
+        cardModifier
             .background(if (needs) StatusColors.blocked.copy(alpha = 0.12f) else Color.Transparent)
             // сессия с удержанным вопросом открывает карточку, а не терминал: открытие панели вернуло бы вопрос в Claude
-            // бледная строка тоже нажимается: экран скажет, почему сессия не открылась
-            .combinedClickable(onLongClick = onLongClick) { if (s.question != null) onQuestion(row) else onOpen(row) }
+            // бледная строка тоже нажимается, но не устаревшая из переподключающегося окна (iOS `.disabled(row.stale)`)
+            .combinedClickable(enabled = fresh, onLongClick = onLongClick) { if (s.question != null) onQuestion(row) else onOpen(row) }
             .heightIn(min = 48.dp)
             .padding(start = 16.dp + (row.indent * 20).dp, end = 16.dp, top = 10.dp, bottom = 10.dp)
             .testTag("session:${s.id}"),
@@ -716,11 +793,16 @@ private fun SessionItemRow(row: SessionRow.Item, needs: Boolean, group: Pair<Int
     }
 }
 
-/** Постоянный ключ строки: сессия может стоять и в «Ждут вас», и в своей папке — различаем по разделу. */
+/** Постоянный ключ строки: сессия может стоять в «Ждут вас», дереве и «Усыплённых» — ключ стабилен при сдвиге разделов. */
 private fun rowKey(rows: List<SessionRow>, index: Int, row: SessionRow): String {
-    val section = rows.subList(0, index + 1).indexOfLast { it is SessionRow.Header }
+    val kind = (rows.subList(0, index + 1).lastOrNull { it is SessionRow.Header } as? SessionRow.Header)?.kind
+    val bucket = when (kind) {
+        SessionRow.Kind.NEEDS_YOU -> "needs"
+        SessionRow.Kind.SNOOZED -> "snoozed"
+        else -> "tree"
+    }
     return when (row) {
-        is SessionRow.Header -> "h:${row.kind}:${row.title}:$index"
-        is SessionRow.Item -> "s:$section:${row.window}:${row.session.id}"
+        is SessionRow.Header -> "h:${row.kind}:${row.key ?: row.title}:$index"
+        is SessionRow.Item -> "s:$bucket:${row.window}:${row.session.id}"
     }
 }

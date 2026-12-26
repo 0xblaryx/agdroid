@@ -242,4 +242,24 @@ class HostIntegrationTest {
             assertTrue("ждущие: $next", next != null && target.id !in next)
         } finally { w.stop() }
     }
+
+    @Test fun refreshWindowFetchesAFreshWholeSnapshotFromTheMac() {
+        mac.checkedClose = true
+        val win = "7AD05211-9E89-434B-BA33-41F431BE096D"
+        val epoch = "D4A423C1-6A8D-4BE6-A6C1-D7B0ED2698C8.activity"
+        val updatedSnapshot = """{"frame":{"kind":"snapshot","snapshot":{"catalogID":"$win","epoch":"$epoch","rev":5,"versions":{"catalog":1,"checkedClose":true,"live":true,"protocol":1,"server":"0.47.2","statusSince":true,"windows":true},"workspaces":[{"id":"W1","name":"Releases","sessions":[{"id":"P1","name":"api","lifecycle":"live"},{"id":"C1","name":"tests","parent":"P1","lifecycle":"live"}]}]}},"kind":"catalog.window","window":"$win"}"""
+        mac.onWindowHello = { _, count ->
+            if (count >= 2) listOf(
+                """{"frame":{"hello":{"epoch":"$epoch","version":1,"versions":{"catalog":1,"checkedClose":true,"live":true,"protocol":1,"server":"0.47.2","statusSince":true,"windows":true}},"kind":"hello"},"kind":"catalog.window","window":"$win"}""",
+                updatedSnapshot,
+            ) else null
+        }
+        val s = stream()
+        s.await { it.servesClose(win) && items(it).size == 2 }
+        val fresh = s.refreshWindow(win)
+        assertTrue(fresh != null)
+        assertEquals(listOf("C1"), dev.agdroid.core.SessionAction.companions(fresh!!, "P1").map { it.id })
+        assertTrue(s.state.value.servesClose(win))
+        assertTrue(mac.windowHellos.get() >= 2)
+    }
 }
