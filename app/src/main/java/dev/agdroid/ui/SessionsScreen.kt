@@ -171,6 +171,19 @@ const val SNOOZED_OPEN = "\u0000snoozed-open"
 /** Ключ свёрнутого окна мака в наборе свёрток. */
 fun windowFold(id: String) = "\u0000window:$id"
 
+/** Ключ свёрнутой папки: у разных окон бывают папки с одним именем, а имя могут сменить (iOS `HostSessions.toggleFold`). */
+fun folderFold(id: String) = "\u0000folder:${id.uppercase()}"
+
+private fun isFolded(h: SessionRow.Header, folded: Set<String>) = h.key?.let { folderFold(it) in folded } == true || h.title in folded
+
+/** Раньше папки помнили по имени: имена заменяем на id, когда известны папки всех окон. */
+fun foldsById(folded: Set<String>, rows: List<SessionRow>): Set<String> {
+    val (known, names) = folded.partition { it.startsWith("\u0000") }
+    if (names.isEmpty()) return folded
+    return known.toSet() + rows.filterIsInstance<SessionRow.Header>()
+        .filter { it.kind == SessionRow.Kind.WORKSPACE && it.title in names }.mapNotNull { h -> h.key?.let(::folderFold) }
+}
+
 /** Сколько ждущих сессий без флага уйдёт из «Ждут вас» под фильтром по флагу. */
 fun hiddenFromNeedsYou(rows: List<SessionRow>): Int {
     var section: SessionRow.Kind? = null
@@ -202,7 +215,7 @@ fun visibleRows(rows: List<SessionRow>, query: String, folded: Set<String>, cuto
             // «Усыплённые» свёрнуты, пока их не раскрыли (iOS `snoozedFolded`); фильтр показывает их раскрытыми
             r.kind == SessionRow.Kind.SNOOZED -> { window = null; windowFolded = false
                 if (!searching && SNOOZED_OPEN !in folded) { out += r; header = null; hidden = true } else { header = r; hidden = false } }
-            !searching && r.kind == SessionRow.Kind.WORKSPACE && r.title in folded -> {
+            !searching && r.kind == SessionRow.Kind.WORKSPACE && isFolded(r, folded) -> {
                 window?.let { out += it }; window = null
                 out += r; header = null; hidden = true
             }
@@ -260,6 +273,11 @@ fun SessionsScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var searching by rememberSaveable { mutableStateOf(false) }
     var folded by rememberSaveable { mutableStateOf(initialFolded) }
+    LaunchedEffect(state.fresh, state.loading) {
+        if (!state.fresh || state.loading) return@LaunchedEffect
+        val byId = foldsById(folded, state.rows)
+        if (byId != folded) { folded = byId; onFolded(byId - SNOOZED_OPEN) }
+    }
     var menu by remember { mutableStateOf(false) }
     var filterMenu by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -418,12 +436,12 @@ fun SessionsScreen(
                             val key = when {
                                 row.kind == SessionRow.Kind.SNOOZED -> SNOOZED_OPEN
                                 row.kind == SessionRow.Kind.WINDOW && row.key != null -> windowFold(row.key)
-                                else -> row.title
+                                else -> row.key?.let(::folderFold) ?: row.title
                             }
-                            val isFolded = if (row.kind == SessionRow.Kind.SNOOZED) key !in folded else key in folded
+                            val isFolded = if (row.kind == SessionRow.Kind.SNOOZED) key !in folded else key in folded || isFolded(row, folded)
                             val narrowing = query.isNotBlank() || cutoff != null || flaggedOnly
                             SectionHeader(row, isFolded, foldable = !(narrowing && row.kind != SessionRow.Kind.WORKSPACE), fresh = state.fresh) {
-                                folded = if (key in folded) folded - key else folded + key
+                                folded = if (key in folded || isFolded(row, folded)) folded - key - row.title else folded + key
                                 onFolded(folded - SNOOZED_OPEN)
                             }
                         }

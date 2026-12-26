@@ -3,7 +3,7 @@ package dev.agdroid.core
 /** Строки списка сессий для экрана (docs/protocol/01 §2.11). */
 sealed interface SessionRow {
     enum class Kind { NEEDS_YOU, WINDOW, WORKSPACE, SNOOZED }
-    /** У заголовка окна [key] — id окна, [worst] — худший статус его сессий (iOS SessionsView `WindowHeader`). */
+    /** [key] — id окна или папки, [worst] у окна — худший статус его сессий (iOS SessionsView `WindowHeader`). */
     data class Header(val title: String, val kind: Kind = Kind.WORKSPACE, val tint: String? = null,
                       val key: String? = null, val worst: CatalogStatus? = null, val tintOn: List<String>? = null) : SessionRow
     /**
@@ -51,7 +51,7 @@ object SessionList {
             for (w0 in ordered) {
                 val w = w0.copy(sessions = w0.sessions.filter { !snooze.isHidden(it.id) })
                 if (w.sessions.isEmpty()) continue
-                if (w.root != true) rows += SessionRow.Header(w.name, SessionRow.Kind.WORKSPACE, w.tint?.takeIf { it.isNotBlank() }, tintOn = w.tintOn)
+                if (w.root != true) rows += SessionRow.Header(w.name, SessionRow.Kind.WORKSPACE, w.tint?.takeIf { it.isNotBlank() }, key = w.id, tintOn = w.tintOn)
                 val ids = w.sessions.map { it.id.uppercase() }.toSet()
                 val children = w.sessions.filter { it.parent != null && it.parent.uppercase() in ids }.groupBy { it.parent!!.uppercase() }
                 for (s in w.sessions) {

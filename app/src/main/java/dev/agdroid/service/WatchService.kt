@@ -32,6 +32,11 @@ class WatchService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        NetworkReturn.watch(this)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         channels(this)
         val hosts = HostStore(this).all()
@@ -67,8 +72,6 @@ class WatchService : Service() {
         watches.clear()
         super.onDestroy()
     }
-
-    private fun key(h: Host) = "${h.user}@${h.address}:${h.port}"
 
     private fun ongoing(n: Int): Notification =
         Notification.Builder(this, CH_ONGOING)
@@ -125,6 +128,14 @@ class WatchService : Service() {
             c.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("on", on).apply()
             if (on) start(c) else c.stopService(Intent(c, WatchService::class.java))
         }
+
+        /** «Забыть»: уведомления этого мака больше никуда не ведут, а служба, если включена, снимает только свои. */
+        fun forget(c: Context, h: Host) {
+            val nm = c.getSystemService(NotificationManager::class.java)
+            nm.activeNotifications.filter { it.tag == key(h) }.forEach { nm.cancel(it.tag, it.id) }
+        }
+
+        private fun key(h: Host) = "${h.user}@${h.address}:${h.port}"
 
         /** Список маков сменился (сопряжение, «Забыть», имя): служба читает его только при запуске. */
         fun sync(c: Context) {

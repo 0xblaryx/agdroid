@@ -46,6 +46,20 @@ class WatchNotificationsTest {
         assertEquals(setOf(studioKey to "B", airKey to "A"), shown())
     }
 
+    // мак забыли: его уведомления оставались в шторке и никуда не вели, даже когда служба выключена
+    @Test fun aForgottenMacTakesItsNotificationsAndStateWithIt() {
+        service.notify(studio, alert("A"))
+        service.notify(air, alert("A"))
+        val store = dev.agdroid.hosts.HostStore(c)
+        store.save(studio); store.save(air)
+        listOf(studio, air).forEach { dev.agdroid.hosts.Folds.set(c, it, setOf("x")); dev.agdroid.hosts.LastSeen.mark(c, it) }
+        store.remove(studio)
+        assertEquals(setOf("me@air.example.ts.net:22" to "A"), shown())
+        assertEquals(emptySet<String>(), dev.agdroid.hosts.Folds.get(c, studio))
+        assertEquals(null, dev.agdroid.hosts.LastSeen.get(c, studio))
+        assertEquals(setOf("x"), dev.agdroid.hosts.Folds.get(c, air))
+    }
+
     // один мак добавлен по двум адресам: id сессии общий, и уведомление первого открывало второй
     @Test fun eachNotificationOpensItsOwnHost() {
         service.notify(studio, alert("A"))

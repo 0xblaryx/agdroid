@@ -217,6 +217,30 @@ class HostIntegrationTest {
             (st.status as CatalogStream.Status.Refused).keyChanged)
     }
 
+    // мак проснулся или вернулась сеть: в фоне пауза до 5 минут, и уведомления ждали бы её конца
+    @Test(timeout = 15_000) fun aReturnedNetworkEndsThePauseButNotARefusal() {
+        mac.allowed += ecOpenSsh(phone)
+        val up = java.util.concurrent.atomic.AtomicBoolean(false)
+        val pauses = java.util.concurrent.CopyOnWriteArrayList<Int>()
+        val hub = CatalogHub { connect -> CatalogStream(connect, backoffMs = { pauses += it; if (it < 3) 1 else 600_000 }) }
+        val s = hub.acquire("k") {
+            if (!up.get()) throw java.io.IOException("no route")
+            HostConnection.open("127.0.0.1", mac.port, "me", HostCheck.Pinned(mac.hostKeyLine), HostConnection.Auth.Key(phone))
+        }.also { streams += it }
+        val end = System.currentTimeMillis() + 5000
+        while (3 !in pauses && System.currentTimeMillis() < end) Thread.sleep(10)
+        up.set(true)
+        hub.wakeAll()
+        s.await { it.status == CatalogStream.Status.Live }
+
+        val tries = java.util.concurrent.atomic.AtomicInteger()
+        val refused = hub.acquire("r") { tries.incrementAndGet(); throw KeyRefused() }.also { streams += it }
+        refused.await { it.status is CatalogStream.Status.Refused }
+        hub.wakeAll()
+        Thread.sleep(200) // отказ не будим: повторы OpenSSH наказывает
+        assertEquals(1, tries.get())
+    }
+
     // отказ ключу повтором не исправить, а каждая попытка приближает блокировку у OpenSSH
     @Test fun aRefusedPhoneKeyStopsTheStream() {
         val s = CatalogStream({

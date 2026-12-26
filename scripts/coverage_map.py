@@ -38,7 +38,7 @@ SCREENS = [
     dict(id="sessions", name="Сессии хоста", what="Дерево сессий, статусы, поиск, фильтр, меню строки",
          shots=["docs/readme/sessions.png"],
          files=["ui/SessionsScreen.kt", "ui/SessionActionsUi.kt", "ui/StatusMark.kt", "ui/Grouped.kt", "ui/InfoLine.kt", "ui/PanelDock.kt", "core/SessionList.kt",
-                "core/Snooze.kt", "core/SessionActions.kt", "core/SessionInfo.kt", "core/Panels.kt", "core/CatalogModel.kt", "core/CatalogCursor.kt", "ssh/CatalogStream.kt", "ssh/CatalogHub.kt"],
+                "core/Snooze.kt", "core/SessionActions.kt", "core/SessionInfo.kt", "core/Panels.kt", "core/CatalogModel.kt", "core/CatalogCursor.kt", "ssh/CatalogStream.kt", "ssh/CatalogHub.kt", "core/Backoff.kt"],
          main=["HostDetailScreen"],
          tests=["SessionsScreenTest", "HostActionsTest", "HostsJourneyTest", "NewSessionSheetTest", "CloseDialogTest", "SessionActionsTest", "SessionInfoTest", "CatalogTest", "CatalogHubTest"] + [f"HostIntegrationTest.{t}" for t in (
              "streamShowsSessionsAndAnswersPings", "blockedSessionMovesToTop", "changedHostKeyStopsTheStreamWithThePresentedKey",
@@ -77,7 +77,7 @@ SCREENS = [
          shots=["build/coverage-map/shots/lock.png"], files=["ui/AppLock.kt", "core/LockRule.kt", "ssh/PresenceGate.kt", "ssh/DeviceKey.kt", "ssh/HostLogin.kt"],
          main=["unlock", "askPresence"], tests=["LockRuleTest", "PresenceGateTest", "AppLockTest"], e2e=["DeviceKeyTest"]),
     dict(id="notify", name="Уведомления в фоне", what="Служба наблюдения: агент ждёт, вопрос, мак свободен",
-         shots=[], files=["service/WatchService.kt", "service/BootReceiver.kt", "core/AlertRules.kt", "core/MacFeed.kt", "ssh/HostWatch.kt"],
+         shots=[], files=["service/WatchService.kt", "service/NetworkReturn.kt", "service/BootReceiver.kt", "core/AlertRules.kt", "core/MacFeed.kt", "ssh/HostWatch.kt"],
          main=[], tests=["AlertRulesTest", "BootReceiverTest", "WatchNotificationsTest", "WatchSyncTest", "HostIntegrationTest.watchAlertsOnlyWhenMacIsFree"], e2e=["NotificationE2ETest"]),
 ]
 

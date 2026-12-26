@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -225,6 +226,32 @@ class SessionsScreenTest {
             SessionRow.Header("two", SessionRow.Kind.WINDOW, key = "W2"), SessionRow.Header("QA"), waiting,
         )
         assertEquals(listOf(rows[0], rows[1], rows[2], rows[3], rows[4], rows[5]), visibleRows(rows, "", setOf(windowFold("W2"))))
+    }
+
+    // две папки с одним именем сворачивались вместе, а переименованная на маке раскрывалась
+    @Test fun aFoldBelongsToOneFolderAndSurvivesItsRename() {
+        fun state(name: String) = listOf("W1" to "F1", "W2" to "F2").map { (w, f) ->
+            dev.agdroid.core.MacFeed.Window(w, w) to CatalogSnapshot("e", 1, workspaces = listOf(CatalogWorkspace(f, name, sessions = listOf(CatalogSession("S-$f", "s", panes = pane)))))
+        }.let { CatalogStream.State(CatalogStream.Status.Live, dev.agdroid.core.SessionList.build(it), fresh = true, windows = it) }
+        var shown by androidx.compose.runtime.mutableStateOf(state("QA"))
+        var saved = emptySet<String>()
+        rule.setContent { MaterialTheme(colorScheme = darkColorScheme()) {
+            SessionsScreen("mac", shown, onOpen = {}, onRetry = {}, onForget = {}, onFolded = { saved = it })
+        } }
+        rule.onAllNodesWithTag("workspace:QA")[0].performClick()
+        rule.onNodeWithTag("session:S-F1").assertDoesNotExist()
+        rule.onNodeWithTag("session:S-F2").assertExists()
+        shown = state("Tests")
+        rule.onNodeWithTag("session:S-F1").assertDoesNotExist()
+        rule.onAllNodesWithTag("workspace:Tests")[0].performClick()
+        rule.onNodeWithTag("session:S-F1").assertExists()
+        assertEquals(emptySet<String>(), saved)
+    }
+
+    // после обновления приложения свёрнутое остаётся свёрнутым
+    @Test fun foldsKeptByNameMoveToTheFolders() {
+        val rows = listOf<SessionRow>(SessionRow.Header("QA", key = "f1"), SessionRow.Header("Dev", key = "f2"), SessionRow.Header("QA", key = "f3"))
+        assertEquals(setOf(windowFold("W"), folderFold("F1"), folderFold("F3")), foldsById(setOf(windowFold("W"), "QA", "Gone"), rows))
     }
 
     @Test fun homeFolderIsNotShown() {

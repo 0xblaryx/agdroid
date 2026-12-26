@@ -55,6 +55,8 @@ class HostStore(private val context: Context) : HostRegistry {
     override fun remove(host: Host) {
         prefs.edit().putString("hosts", json.encodeToString(all() - host)).apply()
         dev.agdroid.service.WatchService.sync(context)
+        dev.agdroid.service.WatchService.forget(context, host)
+        LastSeen.forget(context, host); PanelPrefs.forget(context, host); Folds.forget(context, host)
     }
 }
 
@@ -63,22 +65,25 @@ object LastSeen {
     private fun prefs(context: Context) = context.getSharedPreferences("last_seen", Context.MODE_PRIVATE)
     fun get(context: Context, host: Host): Long? = prefs(context).getLong(host.streamKey, 0L).takeIf { it > 0 }
     fun mark(context: Context, host: Host, at: Long = System.currentTimeMillis()) = prefs(context).edit().putLong(host.streamKey, at).apply()
+    fun forget(context: Context, host: Host) = prefs(context).edit().remove(host.streamKey).apply()
 }
 
-/** Свёрнутые окна и папки списка сессий хоста (iOS `HostSessions.saveFolds`). */
 /** Док панелей хоста: свёрнут ли (по умолчанию да, как в iOS) и какое окно выбрано. */
 object PanelPrefs {
     private fun prefs(context: Context) = context.getSharedPreferences("panels", Context.MODE_PRIVATE)
     fun folded(context: Context, host: Host) = prefs(context).getBoolean("folded.${host.streamKey}", true)
     fun setFolded(context: Context, host: Host, on: Boolean) = prefs(context).edit().putBoolean("folded.${host.streamKey}", on).apply()
+    fun forget(context: Context, host: Host) = prefs(context).edit().remove("folded.${host.streamKey}").remove("tab.${host.streamKey}").apply()
     fun tab(context: Context, host: Host): String? = prefs(context).getString("tab.${host.streamKey}", null)
     fun setTab(context: Context, host: Host, window: String?) = prefs(context).edit().apply {
         if (window == null) remove("tab.${host.streamKey}") else putString("tab.${host.streamKey}", window)
     }.apply()
 }
 
+/** Свёрнутые окна и папки списка сессий хоста (iOS `HostSessions.saveFolds`). */
 object Folds {
     private fun prefs(context: Context) = context.getSharedPreferences("folds", Context.MODE_PRIVATE)
     fun get(context: Context, host: Host): Set<String> = prefs(context).getStringSet(host.streamKey, null)?.toSet() ?: emptySet()
     fun set(context: Context, host: Host, folded: Set<String>) = prefs(context).edit().putStringSet(host.streamKey, folded).apply()
+    fun forget(context: Context, host: Host) = prefs(context).edit().remove(host.streamKey).apply()
 }

@@ -1,5 +1,8 @@
 package dev.agdroid.ssh
 
+import dev.agdroid.core.Backoff
+import dev.agdroid.service.Watching
+
 /**
  * Один поток каталога на мак для всего процесса: экран сессий и фоновая служба берут один и тот же
  * [CatalogStream] по ключу и отпускают его; последний отпустивший останавливает поток. Ключ включает host key,
@@ -22,5 +25,11 @@ class CatalogHub(private val make: (connect: () -> HostConnection) -> CatalogStr
         if (--e.refs == 0) { entries.remove(key); e.stream.stop() }
     }
 
-    companion object { val shared = CatalogHub() }
+    /** Сеть вернулась или приложение снова на экране: ждущие потоки пробуют сразу. */
+    @Synchronized
+    fun wakeAll() = entries.values.forEach { it.stream.wake() }
+
+    companion object {
+        val shared = CatalogHub { connect -> CatalogStream(connect, backoffMs = { Backoff.ms(it, late = !Watching.onScreen) }) }
+    }
 }

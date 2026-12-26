@@ -16,6 +16,7 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ### Changed
 
+- In the background agdroid asks a Mac that has been unreachable for a while less often, up to every 5 minutes, which saves battery. When the network returns or you open the app, it reconnects at once.
 - The bar over a web page shows the page's title and under it the site you are on now, also after a link or a redirect took you to another one. Local pages show only the title.
 - Pages over a terminal use the Mac's terminal theme when the Mac shares it, and a web page keeps what you typed when the theme changes.
 - The commands menu is hidden while a page covers the terminal, and off until the terminal takes input.
@@ -27,6 +28,8 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ### Fixed
 
+- Folders with the same name in different windows fold separately, and a folder renamed on the Mac stays folded.
+- Forgetting a host also removes its notifications and what the phone remembered about it.
 - Pairing asks for your fingerprint or PIN before it uses the code, so declining no longer spends it: tap again with the same code.
 - When the connection drops during pairing after the Mac took the phone, pairing still completes, or the same code finishes it on the next try. A Mac that goes silent no longer leaves the screen waiting forever.
 - Leaving the pairing screen stops pairing, and the host no longer opens by itself later.

@@ -25,7 +25,7 @@ class PresentStream(
     private val session: String,
     private val pane: String,
     private val silenceMs: Long = 30_000,
-    private val backoffMs: (Int) -> Long = { n -> (1000L shl (n - 1).coerceIn(0, 5)).coerceAtMost(30_000) },
+    private val backoffMs: (Int) -> Long = { dev.agdroid.core.Backoff.ms(it) },
 ) : AutoCloseable {
     enum class Link { CONNECTING, LIVE, NEEDS_UPDATE, ENDED }
 

@@ -29,7 +29,7 @@ import kotlin.concurrent.thread
 class CatalogStream(
     private val connect: () -> HostConnection,
     private val silenceMs: Long = 35_000,
-    private val backoffMs: (Int) -> Long = { n -> (1000L shl (n - 1).coerceIn(0, 5)).coerceAtMost(30_000) },
+    private val backoffMs: (Int) -> Long = { dev.agdroid.core.Backoff.ms(it) },
 ) {
     sealed interface Status {
         data object Connecting : Status
@@ -79,8 +79,14 @@ class CatalogStream(
     /** Повтор сразу (кнопка «Обновить», возврат в приложение). */
     fun retryNow() {
         if (!running) { start(); return }
-        synchronized(wake) { wake.notifyAll() }
+        synchronized(wake) { woken = true; wake.notifyAll() }
     }
+
+    /** Прервать паузу между попытками; отказ, который ждёт человека, это не трогает. */
+    fun wake() {
+        synchronized(wake) { if (_state.value.status is Status.Retrying) { woken = true; wake.notifyAll() } }
+    }
+    private var woken = false
 
     private fun loop() {
         var failures = 0
@@ -94,8 +100,8 @@ class CatalogStream(
             when (outcome) {
                 is Outcome.Retry -> {
                     failures++
-                    _state.value = _state.value.copy(status = Status.Retrying(outcome.reason), fresh = false)
-                    pause(backoffMs(failures))
+                    synchronized(wake) { woken = false; _state.value = _state.value.copy(status = Status.Retrying(outcome.reason), fresh = false) }
+                    if (pause(backoffMs(failures))) failures = 0
                 }
                 is Outcome.Silent -> { _state.value = _state.value.copy(fresh = false) } // переоткрыть сразу
                 is Outcome.Refused -> {
@@ -106,7 +112,11 @@ class CatalogStream(
         }
     }
 
-    private fun pause(ms: Long) = synchronized(wake) { runCatching { if (ms == Long.MAX_VALUE) wake.wait() else wake.wait(ms) } }
+    /** true — разбудил [wake], а не срок. */
+    private fun pause(ms: Long): Boolean = synchronized(wake) {
+        runCatching { if (ms == Long.MAX_VALUE) wake.wait() else if (!woken) wake.wait(ms) }
+        woken.also { woken = false }
+    }
 
     private sealed interface Outcome {
         data class Retry(val reason: UiText) : Outcome

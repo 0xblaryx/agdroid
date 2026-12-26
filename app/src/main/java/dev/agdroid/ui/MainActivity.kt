@@ -67,6 +67,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.Switch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.testTag
+import dev.agdroid.service.NetworkReturn
 import dev.agdroid.service.WatchService
 import dev.agdroid.service.Watching
 import android.os.Bundle
@@ -177,11 +178,17 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     override fun onStart() {
         super.onStart()
         Watching.onScreen = true
+        if (away) returned = true
+        NetworkReturn.watch(this)
         if (AppLock.started(this)) lockAsk = true
     }
 
+    private var away = false
+    private var returned = false
+
     override fun onStop() {
         Watching.onScreen = false
+        away = !DeviceKey.gate.asking // PIN на Android 10 — отдельный экран: возврат с него не повод спрашивать снова
         AppLock.stopped()
         super.onStop()
     }
@@ -204,6 +211,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         UpdateInstall.resume(this) // вернулись из настройки «Установка приложений»
         DeviceKey.gate.reset()
         DeviceKey.gate.asker = ::askPresence
+        if (returned) { returned = false; CatalogHub.shared.wakeAll() } // после asker: ключу может понадобиться отпечаток
         DeviceKey.dropLegacyUnless(store.all())
         // после onResume: окно отпечатка показывается только экрану в состоянии RESUMED, а оно наступает после возврата отсюда
         if (lockAsk) { lockAsk = false; window.decorView.post { unlock() } }

@@ -27,7 +27,7 @@ class PaneController(
     private val openDeadlineMs: Long = 10_000,
     private val redrawDelayMs: Long = 800,
     private val presenceEveryMs: Long = 10_000,
-    private val backoffMs: (Int) -> Long = { n -> (1000L shl (n - 1).coerceIn(0, 5)).coerceAtMost(30_000) },
+    private val backoffMs: (Int) -> Long = { dev.agdroid.core.Backoff.ms(it) },
     /** «Сохранять размер мака» (iOS `keepsHostSize`): читается перед каждым attach. */
     private val keepHostSize: () -> Boolean = { false },
     private val probeMs: Long = 8_000,
