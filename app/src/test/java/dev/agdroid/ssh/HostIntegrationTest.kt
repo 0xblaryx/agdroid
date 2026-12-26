@@ -2,6 +2,7 @@ package dev.agdroid.ssh
 
 import dev.agdroid.ssh.sessionAction
 import dev.agdroid.core.UiText
+import dev.agdroid.core.catalogJson
 import dev.agdroid.R
 import dev.agdroid.core.Remote
 import com.google.crypto.tink.subtle.Ed25519Sign
@@ -167,6 +168,69 @@ class HostIntegrationTest {
         val st = s.await { it.status is CatalogStream.Status.Refused }
         assertEquals(Remote.fingerprint(Base64.getDecoder().decode(mac.hostKeyLine.split(' ')[1])),
             (st.status as CatalogStream.Status.Refused).keyChanged)
+    }
+
+    // отказ ключу повтором не исправить, а каждая попытка приближает блокировку у OpenSSH
+    @Test fun aRefusedPhoneKeyStopsTheStream() {
+        val s = CatalogStream({
+            HostConnection.open("127.0.0.1", mac.port, "me", HostCheck.Pinned(mac.hostKeyLine), HostConnection.Auth.Key(phone))
+        }, backoffMs = { 50 }).also { streams += it; it.start() }
+        val st = s.await { it.status is CatalogStream.Status.Refused }
+        assertEquals(UiText.of(R.string.key_refused), (st.status as CatalogStream.Status.Refused).reason)
+    }
+
+    // сеть пропала, а сокет не порвался: команда ждала вечно, и с ней список, терминал и вопросы
+    @Test(timeout = 10_000) fun aSilentMacEndsTheCommandAndTheConnectionSurvives() {
+        val c = device()
+        mac.mute = { "version" in it }
+        try { c.run(Remote.agtermctl("version --json"), timeoutMs = 300); fail() } catch (e: NoAnswer) {}
+        mac.mute = { false }
+        assertTrue(c.run(Remote.agtermctl("version --json")).stdout.contains("macCatalog"))
+        c.close()
+    }
+
+    // молчит уже само соединение, а не команда: открытие канала держало замок sshlib, и закрыть соединение было нельзя
+    @Test(timeout = 15_000) fun aConnectionThatWentSilentCanStillBeClosed() {
+        mac.allowed += ecOpenSsh(phone)
+        val frozen = java.util.concurrent.atomic.AtomicBoolean()
+        java.net.ServerSocket(0, 5, java.net.InetAddress.getLoopbackAddress()).use { relay ->
+            fun pipe(from: java.net.Socket, to: java.net.Socket) = kotlin.concurrent.thread(isDaemon = true) {
+                runCatching {
+                    val buf = ByteArray(8192)
+                    while (true) { val n = from.getInputStream().read(buf); if (n < 0) break; if (!frozen.get()) to.getOutputStream().write(buf, 0, n) }
+                }
+            }
+            kotlin.concurrent.thread(isDaemon = true) {
+                runCatching { val a = relay.accept(); val b = java.net.Socket("127.0.0.1", mac.port); pipe(a, b); pipe(b, a) }
+            }
+            val c = HostConnection.open("127.0.0.1", relay.localPort, "me", HostCheck.Pinned(mac.hostKeyLine), HostConnection.Auth.Key(phone))
+            assertTrue(c.isAlive())
+            frozen.set(true)
+            try { c.run(Remote.agtermctl("version --json"), timeoutMs = 300); fail() } catch (e: NoAnswer) {}
+            c.close()
+        }
+    }
+
+    // после обрыва мак шлёт сначала список окон, потом сессии: ждущая сессия на миг пропадала, уведомление снималось, а
+    // тот же вопрос молчал 10 минут
+    @Test fun aReconnectDoesNotDropTheWaitingSession() {
+        val alerts = mutableListOf<dev.agdroid.core.AlertRules.Alert>()
+        val settled = mutableListOf<Set<String>>()
+        val w = HostWatch({ device() }, onAlert = { alerts += it }, assumeAway = true, onSettled = { settled += it })
+        val session = catalogJson.decodeFromString<dev.agdroid.core.CatalogSession>(
+            """{"id":"S1","name":"s","primary":"P1","lifecycle":"live","status":{"state":"blocked"}}""")
+        val live = CatalogStream.State(CatalogStream.Status.Live, listOf(SessionRow.Item(session, "", "W", 0)), fresh = true,
+            windows = listOf(dev.agdroid.core.MacFeed.Window("W", "") to dev.agdroid.core.CatalogSnapshot("E", 1, "C")))
+        kotlinx.coroutines.runBlocking {
+            w.take(live)
+            w.take(CatalogStream.State(CatalogStream.Status.Live, fresh = true, loading = true))
+            w.take(live)
+            assertEquals(listOf(setOf("S1"), setOf("S1")), settled)
+            assertEquals(1, alerts.size)
+            // а закрытая на маке сессия из списка ждущих уходит
+            w.take(live.copy(rows = emptyList()))
+            assertEquals(emptySet<String>(), settled.last())
+        }
     }
 
     @Test fun reconnectsAfterChannelClosed() {

@@ -52,7 +52,7 @@ class WatchService : Service() {
                     release = { CatalogHub.shared.release(h.streamKey, it) },
                     onAlert = { notify(h, it) },
                     onSettled = { waiting -> settle(h, waiting) },
-                    watching = { Watching.session },
+                    watching = { Watching.visible },
                     assumeAway = assumeAway,
                 )
                 watches[key(h)] = w
@@ -154,7 +154,9 @@ class WatchService : Service() {
     }
 }
 
-/** Какая сессия сейчас открыта терминалом на телефоне: по ней не уведомляем. */
+/** Какая сессия сейчас открыта терминалом на телефоне. По ней не уведомляем, но только пока приложение на экране. */
 object Watching {
     @Volatile var session: String? = null
+    @Volatile var onScreen = false
+    val visible get() = session.takeIf { onScreen }
 }

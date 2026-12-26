@@ -38,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -98,7 +99,11 @@ fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars(
             val isHidden = hidden[s.page.page] == true
             val ctl = controls.getOrPut(s.page.page) { PageControl() }
             // скрытая страница остаётся в композиции, но не видна и не ловит касания
-            Column(Modifier.fillMaxSize().alpha(if (isHidden) 0f else 1f).then(if (isHidden) Modifier.size(1.dp) else Modifier).testTag("pane-page")) {
+            Column(Modifier.fillMaxSize().alpha(if (isHidden) 0f else 1f).layout { m, c ->
+                // за краем экрана в полном размере: прозрачная, она забирала бы касания терминала, а сжатая — теряла прокрутку
+                val p = m.measure(c)
+                layout(p.width, p.height) { p.place(if (isHidden) p.width * 2 else 0, 0) }
+            }.testTag("pane-page")) {
                 if (!bars.hidden) {
                     PageBar(s, ctl,
                         onClose = { pages.closeByUser(s.page.page); controls.remove(s.page.page); texts.remove(s.page.page); hidden.remove(s.page.page) },

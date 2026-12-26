@@ -44,34 +44,22 @@ class HostWatch(
     private var away = false
     private var generation = 0L
     private var probeConn: HostConnection? = null
+    /** Поколение каталога, в котором мак отказал ключу: до нового соединения не спрашиваем снова. */
+    private var refusedIn = -1L
 
     fun start() {
         val stream = acquire().also { stream = it }
         scope.launch {
-            stream.state.collect { st ->
-                val settled = mutex.withLock {
-                    val fresh = st.status == CatalogStream.Status.Live && st.fresh
-                    if (st.server != server || !fresh) {
-                        generation++
-                        away = false
-                    }
-                    server = st.server
-                    liveFresh = fresh
-                    items = st.rows.filterIsInstance<SessionRow.Item>()
-                    if (!server || liveFresh) evaluateLocked()
-                    if (fresh) items.filter { it.session.needsYou && it.snooze?.held != true }.map { it.session.id }.toSet() else null
-                }
-                if (settled != null) onSettled(settled)
-            }
+            stream.state.collect { take(it) }
         }
         scope.launch {
             while (isActive) {
                 delay(awayEveryMs)
                 val gen = mutex.withLock {
-                    if (liveFresh && !server && rules.needsAwayCheck) generation else { away = false; null }
+                    if (liveFresh && !server && rules.needsAwayCheck && refusedIn != generation) generation else { away = false; null }
                 }
                 if (gen != null) {
-                    val free = probe()
+                    val free = probe { refusedIn = gen }
                     mutex.withLock {
                         if (gen == generation && liveFresh && !server) {
                             away = free
@@ -81,6 +69,28 @@ class HostWatch(
                 }
             }
         }
+    }
+
+    /**
+     * После переподключения мак сначала присылает список окон, а сессии — по окну. Пока окно в пути, его сессии ждут как
+     * ждали: иначе эпизод кончился бы, уведомление снялось, а тот же вопрос молчал бы 10 минут.
+     */
+    internal suspend fun take(st: CatalogStream.State) {
+        val came = st.rows.filterIsInstance<SessionRow.Item>()
+        val here = (st.windows.map { it.first.id } + st.refused.map { it.first.id }).toSet()
+        val settled = mutex.withLock {
+            val fresh = st.status == CatalogStream.Status.Live && st.fresh
+            if (st.server != server || !fresh) {
+                generation++
+                away = false
+            }
+            server = st.server
+            liveFresh = fresh
+            items = if (st.loading) came + items.filter { it.window !in here } else came
+            if (!server || liveFresh) evaluateLocked()
+            if (fresh && !st.loading) items.filter { it.session.needsYou && it.snooze?.held != true }.map { it.session.id }.toSet() else null
+        }
+        if (settled != null) onSettled(settled)
     }
 
     fun stop() {
@@ -95,11 +105,11 @@ class HostWatch(
         rules.update(items, away || assumeAway || server, clock(), watching()).forEach(onAlert)
     }
 
-    private fun probe(): Boolean {
+    private fun probe(onRefused: () -> Unit): Boolean {
         if (assumeAway) return true
         return runCatching {
             val c = probeConn?.takeIf { it.isAlive() } ?: connect().also { probeConn = it }
             MacAway.parse(c.run(MacAway.probe, timeoutMs = 5000).stdout) ?: false
-        }.getOrElse { runCatching { probeConn?.close() }; probeConn = null; false }
+        }.getOrElse { if (it.waitsForUser) onRefused(); runCatching { probeConn?.close() }; probeConn = null; false }
     }
 }

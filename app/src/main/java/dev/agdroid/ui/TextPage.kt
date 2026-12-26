@@ -288,12 +288,14 @@ fun TextPageView(
     val scope = rememberCoroutineScope()
     var loadedOnce by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    // система убила процесс страницы (память): создаём WebView заново и показываем текст ещё раз
+    var generation by remember { mutableStateOf(0) }
 
     Column(modifier.fillMaxSize()) {
         TextTools(controller, state, searchOpen, onSearch = { scope.launch { controller.search(it) } },
             onOpenSearch = { controller.searchOpen.value = true })
         Box(Modifier.weight(1f).fillMaxWidth().background(Color(android.graphics.Color.parseColor(colors.background)))) {
-            AndroidView(modifier = Modifier.fillMaxSize().testTag("page-text"), factory = { c ->
+            androidx.compose.runtime.key(generation) { AndroidView(modifier = Modifier.fillMaxSize().testTag("page-text"), factory = { c ->
                 WebView(c).apply {
                     settings.javaScriptEnabled = true
                     settings.blockNetworkLoads = true
@@ -307,25 +309,30 @@ fun TextPageView(
                     }, "Agdroid")
                     webViewClient = object : WebViewClient() {
                         override fun onPageFinished(view: WebView, url: String?) { controller.ready.complete(Unit) }
+                        // без ответа true система закрывает всё приложение
+                        override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+                            if (controller.web === view) { controller.web = null; controller.ready = CompletableDeferred(); loadedOnce = false; generation++ }
+                            return true
+                        }
                     }
                     controller.ready = CompletableDeferred()
                     controller.web = this
                     loadDataWithBaseURL("https://text.agterm-page.invalid/", textPageHtml(colors.css(styled = true)), "text/html", "utf-8", null)
                 }
-            }, onRelease = { controller.web = null; it.destroy() })
+            }, onRelease = { if (controller.web === it) controller.web = null; it.destroy() }) }
             error?.let { Text(it, Modifier.align(Alignment.Center).padding(24.dp), color = MaterialTheme.colorScheme.error) }
         }
     }
 
     // начальные перенос и слежение
-    LaunchedEffect(controller) {
+    LaunchedEffect(controller, generation) {
         controller.js("agWrap(${state.wrap})")
         if (controller.isLog) controller.js("agFollow(${state.following == true})")
     }
     // после перезагрузки страница новая: вернуть поиск
-    LaunchedEffect(controller, loadedOnce) { state.query?.let { if (loadedOnce || tail == null) controller.search(it) } }
+    LaunchedEffect(controller, loadedOnce, generation) { state.query?.let { if (loadedOnce || tail == null) controller.search(it) } }
 
-    if (tail == null) LaunchedEffect(page.page) {
+    if (tail == null) LaunchedEffect(page.page, generation) {
         try {
             val body = withContext(Dispatchers.IO) { fetch(src.path).body }
             require(body.size <= TextPage.MAX_BYTES) { "text is over 4 MiB" }
@@ -338,7 +345,7 @@ fun TextPageView(
     } else {
         val following = state.following == true
         val maxLines = page.textLog?.tail ?: TextPage.DEFAULT_TAIL
-        LaunchedEffect(page.page, following && active) {
+        LaunchedEffect(page.page, following && active, generation) {
             var stamp: kotlinx.serialization.json.JsonObject? = null
             var report = state.log ?: LogReport()
             // первый раз читаем всегда; дальше — раз в секунду, пока следим и страница видна

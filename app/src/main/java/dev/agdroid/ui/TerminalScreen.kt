@@ -154,7 +154,10 @@ fun TerminalChrome(
     onRetrySize: () -> Unit = {},
     onPhoneSize: () -> Unit = {},
     onCtrl: () -> Unit,
-    onCompose: (text: String, send: Boolean) -> Unit = { _, _ -> },
+    /** false — ввод закрыт: набранное остаётся в панели. */
+    onCompose: (text: String, send: Boolean) -> Boolean = { _, _ -> true },
+    /** Мак принимает ввод телефона ([PaneController.presence]). */
+    accepts: Boolean = true,
     subtitle: String? = null,
     /** Показанная половина, пока строка половин спрятана: «Левая ◆» перед хостом (iOS `PaneView.subtitle`). */
     side: String? = null,
@@ -263,8 +266,9 @@ fun TerminalChrome(
                         Box(Modifier.matchParentSize().onPlaced { slot = it; val at = it.boundsInRoot(); if (at != slotAt0[0]) { slotAt0[0] = at; placed++ } })
                     }
                     // спрятана, а не убрана: без неё терминал вырос бы, и панель на маке поменяла бы размер
-                    val off = compose.open
-                    Box(Modifier.onSizeChanged { keyBarHeight = it.height }.alpha(if (off) 0f else 1f)
+                    // под страницей клавиши видны, но не нажимаются: печатали бы в скрытый терминал
+                    val off = compose.open || covered
+                    Box(Modifier.onSizeChanged { keyBarHeight = it.height }.alpha(if (compose.open) 0f else if (covered) 0.38f else 1f)
                         .then(if (off) Modifier.clearAndSetSemantics {} else Modifier)) {
                         if (off) KeyBar(ctrl, {}, {}, onPaste = {}, onCompose = {}, onKeyboard = {})
                         else KeyBar(ctrl, onKey, onCtrl, onPaste = onPaste, onCompose = { compose.open = true }, onKeyboard = onKeyboard,
@@ -280,12 +284,12 @@ fun TerminalChrome(
                     Box(Modifier.matchParentSize().pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } } })
                     ComposePanel(
                         compose, colors = composeColors, sends = composeSends,
-                        reason = if (live) null else stringResource(R.string.compose_paused),
-                        enabled = live && compose.text.isNotEmpty(),
+                        reason = if (live && accepts) null else stringResource(R.string.compose_paused),
+                        enabled = live && accepts && compose.text.isNotEmpty(),
                         travel = { room -> maxOf(0, room - panelHeight) },
                         modifier = Modifier.align(if (compose.atBottom) Alignment.BottomCenter else Alignment.TopCenter)
                             .padding(8.dp).onSizeChanged { panelHeight = it.height },
-                        onSubmit = { onCompose(compose.text, composeSends); compose.text = ""; compose.open = false },
+                        onSubmit = { if (onCompose(compose.text, composeSends)) { compose.text = ""; compose.open = false } },
                     )
                 }
             }
@@ -626,7 +630,7 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     DisposableEffect(Unit) { onDispose { TerminalLook.background = null } }
 
     // страница поверх терминала: клавиатура не должна печатать в скрытую под ней строку
-    val covered = stream?.pages?.shown?.collectAsState()?.value?.isNotEmpty() == true
+    val covered = stream?.pages?.shown?.collectAsState()?.value?.any { !it.state.hidden } == true
     LaunchedEffect(covered) {
         val view = holder[0] ?: return@LaunchedEffect
         if (covered && view.hasFocus()) {
@@ -645,8 +649,10 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
             later = { ms, action -> val job = scope.launch { delay(ms); action() }; { job.cancel() } },
         )
     }
-    // Enter после вставки уходит, только пока панель всё ещё ведёт телефон
-    LaunchedEffect(phase) { if (phase != PaneController.Phase.Live) sender.drop() }
+    // Enter после вставки уходит, только пока панель всё ещё ведёт телефон и её не закрыла страница или вопрос
+    val questioned = stream?.ask?.collectAsState()?.value != null
+    LaunchedEffect(phase, covered, questioned) { if (phase != PaneController.Phase.Live || covered || questioned) sender.drop() }
+    val accepts by controller.presence.collectAsState()
     // курсор терминала прячется, пока каретка — в «Тексте» (iOS #1295)
     LaunchedEffect(compose.open) { holder[0]?.setCursorHidden(compose.open) }
     // схему Termux эффект выше обновит позже этой композиции: цвета мака берём из его темы напрямую
@@ -679,7 +685,12 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
             if (shown) imm.hideSoftInputFromWindow(view.windowToken, 0) else { view.requestFocus(); imm.showSoftInput(view, 0) }
         },
         onCtrl = { ctrl = !ctrl },
-        onCompose = { text, send -> hold.release(); if (send) sender.send(text) else session.emulator?.paste(text) },
+        accepts = accepts,
+        onCompose = { text, send ->
+            hold.release()
+            val emulator = session.emulator
+            if (!controller.typable || emulator == null) false else if (send) sender.send(text) else { emulator.paste(text); true }
+        },
         onKey = { key ->
             hold.release()
             val view = holder[0]

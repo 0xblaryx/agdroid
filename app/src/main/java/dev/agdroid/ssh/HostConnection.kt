@@ -7,6 +7,7 @@ import com.trilead.ssh2.ChannelCondition
 import com.trilead.ssh2.Connection
 import com.trilead.ssh2.ServerHostKeyVerifier
 import com.trilead.ssh2.Session
+import com.trilead.ssh2.transport.OwnedSocket
 import com.trilead.ssh2.auth.SignatureProxy
 import dev.agdroid.core.Remote
 import java.io.IOException
@@ -25,17 +26,28 @@ sealed interface HostCheck {
 class HostKeyMismatch(override val text: UiText, val presented: String = "") : IOException(text.toString()), HasUiText
 class KeyRefused : IOException("phone key refused"), HasUiText { override val text = UiText.of(R.string.key_refused) }
 
+/** Мак принял соединение и замолчал: команда не ответила в срок. */
+class NoAnswer : IOException("no answer in time"), HasUiText { override val text = UiText.of(R.string.mac_no_answer) }
+
+/** Повтор не поможет, пока человек не вмешается (iOS `LinkError.waitsForUser`); отказы ключа OpenSSH ещё и наказывает блокировкой. */
+val Throwable.waitsForUser get() = this is KeyRefused || this is HostKeyMismatch
+
 /**
  * Одно ssh-соединение с маком; на каждую команду свой канал (docs/protocol/01 §1).
  * Ключ предлагается ровно один раз и только publickey: повторные отказы OpenSSH наказывает блокировкой.
  */
-class HostConnection private constructor(private val conn: Connection, val hostKey: String) : AutoCloseable {
+class HostConnection private constructor(private val conn: Connection, private val socket: java.net.Socket?, val hostKey: String) : AutoCloseable {
 
     companion object {
         private const val CONNECT_TIMEOUT_MS = 10_000
+        private const val OPEN_TIMEOUT_MS = 15_000L
+        private val timer = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "ssh-deadline").apply { isDaemon = true } }
 
         fun open(host: String, port: Int, user: String, check: HostCheck, auth: Auth): HostConnection {
             val conn = Connection(host, port)
+            var socket: java.net.Socket? = null
+            // тот же способ соединения, что у sshlib по умолчанию, но сокет остаётся у нас: см. [close]
+            conn.setProxyData { h, p, timeout -> OwnedSocket.open(h, p, timeout).also { socket = it } }
             var presented = ""
             var mismatch: String? = null
             var presentedPrint = ""
@@ -70,7 +82,7 @@ class HostConnection private constructor(private val conn: Connection, val hostK
                 throw e
             }
             if (!ok) { conn.close(); throw KeyRefused() }
-            return HostConnection(conn, presented)
+            return HostConnection(conn, socket, presented)
         }
     }
 
@@ -83,25 +95,56 @@ class HostConnection private constructor(private val conn: Connection, val hostK
 
     class Result(val status: Int?, val stdout: String, val stderr: String)
 
-    /** Разовая команда без pty. stdin, если задан, отправляется целиком и закрывается (EOF). */
+    /**
+     * [work] не дольше [ms]. Чтение из канала само не прервётся: у пропавшей сети сокет молчит, а не рвётся. По сроку
+     * закрываем [channel], чтобы остальные каналы жили; если его ещё нет или закрытие не помогло — всё соединение.
+     */
+    private fun <T> within(ms: Long, channel: () -> Session?, work: () -> T): T {
+        val late = java.util.concurrent.atomic.AtomicBoolean()
+        val done = java.util.concurrent.CountDownLatch(1)
+        val deadline = timer.schedule({
+            late.set(true)
+            kotlin.concurrent.thread(name = "ssh-late", isDaemon = true) {
+                val s = channel()
+                if (s != null) kotlin.concurrent.thread(name = "ssh-late-close", isDaemon = true) { runCatching { s.close() } }
+                if (s == null || !done.await(2, java.util.concurrent.TimeUnit.SECONDS)) close()
+            }
+        }, ms, java.util.concurrent.TimeUnit.MILLISECONDS)
+        try {
+            val result = work()
+            if (late.get()) throw NoAnswer()
+            return result
+        } catch (e: Exception) {
+            throw if (late.get()) NoAnswer() else e
+        } finally {
+            done.countDown()
+            deadline.cancel(false)
+        }
+    }
+
+    /** Разовая команда без pty, целиком не дольше [timeoutMs]. stdin, если задан, отправляется целиком и закрывается (EOF). */
     fun run(command: String, stdin: String? = null, timeoutMs: Long = 15_000): Result {
-        val s = conn.openSession()
+        val opened = java.util.concurrent.atomic.AtomicReference<Session>()
+        return within(timeoutMs, opened::get) { runIn(conn.openSession().also(opened::set), command, stdin, timeoutMs) }
+    }
+
+    private fun runIn(s: Session, command: String, stdin: String?, timeoutMs: Long): Result {
         try {
             s.execCommand(wire(command))
             if (stdin != null) s.stdin.use { it.write(stdin.toByteArray()) } else s.stdin.close()
             val out = s.stdout.readBytes().toString(Charsets.UTF_8)
             val err = s.stderr.readBytes().toString(Charsets.UTF_8)
-            s.waitForCondition(ChannelCondition.EXIT_STATUS, timeoutMs)
+            s.waitForCondition(ChannelCondition.EXIT_STATUS, timeoutMs / 2) // вывод уже весь: без кода выхода ответ годится
             return Result(s.exitStatus, out, err)
         } finally { s.close() }
     }
 
     /** Канал для потоков (каталог, события сессии) и для redeem с построчным ответом. */
-    fun open(command: String, pty: Pty? = null): Session {
+    fun open(command: String, pty: Pty? = null): Session = within(OPEN_TIMEOUT_MS, { null }) {
         val s = conn.openSession()
         if (pty != null) s.requestPTY("xterm-256color", pty.cols, pty.rows, 0, 0, null)
         s.execCommand(wire(command))
-        return s
+        s
     }
 
     data class Pty(val cols: Int, val rows: Int)
@@ -122,5 +165,12 @@ class HostConnection private constructor(private val conn: Connection, val hostK
         }
     }
 
-    override fun close() = conn.close()
+    /**
+     * Сначала сокет: `Connection.close` и `openSession` в sshlib под одним замком, и пока канал ждёт ответа пропавшей
+     * сети, закрытие ждало бы вместе с ним.
+     */
+    override fun close() {
+        runCatching { socket?.close() }
+        conn.close()
+    }
 }

@@ -70,6 +70,33 @@ class PaneIntegrationTest {
         waitFor(what = "window-change") { mac.attachSizes.contains("60x30") }
     }
 
+    // отказ ключу: одна попытка и причина на экране, а не стук раз в две секунды до блокировки
+    @Test fun aRefusedKeyIsOfferedOnceUntilTakenBack() {
+        mac.allowed.clear()
+        val (c, _) = open()
+        waitFor(what = "Failed") { c.state.value is PaneController.Phase.Failed }
+        assertEquals(PaneController.Phase.Failed(dev.agdroid.core.UiText.of(dev.agdroid.R.string.key_refused)), c.state.value)
+        assertTrue("попыток входа: ${mac.authAttempts.get()}", mac.authAttempts.get() <= 1)
+        mac.allowed += ecOpenSsh(phone)
+        c.takeBack()
+        waitFor(what = "Live") { c.state.value == PaneController.Phase.Live && c.presenceOk }
+    }
+
+    // сеть пропала молча: терминал показывал «на связи», а ввод уходил в никуда
+    @Test(timeout = 30_000) fun aSilentMacShowsReconnecting() {
+        val up = java.util.concurrent.atomic.AtomicBoolean(true)
+        val c = PaneController(
+            { if (!up.get()) throw java.io.IOException("no route"); HostConnection.open("127.0.0.1", mac.port, "me", HostCheck.Pinned(mac.hostKeyLine), HostConnection.Auth.Key(phone)) },
+            pane, agent = false, presenceEveryMs = 200, backoffMs = { 100 },
+        ).also { controller = it }
+        c.start(50, 26, Screen(c))
+        waitFor(what = "Live") { c.typable }
+        up.set(false); mac.mute = { true }
+        waitFor(seconds = 15, what = "Reconnecting") { c.state.value is PaneController.Phase.Reconnecting }
+        up.set(true); mac.mute = { false }
+        waitFor(what = "снова Live") { c.typable }
+    }
+
     @Test fun followerCannotType() {
         mac.attachRole = "follower"
         val (c, _) = open(agent = false)

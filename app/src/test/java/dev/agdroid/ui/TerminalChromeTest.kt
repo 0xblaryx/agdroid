@@ -48,7 +48,7 @@ class TerminalChromeTest {
         rule.setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 TerminalChrome("agdroid-test", phase, ctrl, onTakeBack = { takes++ }, onKey = { keys += it }, onCtrl = { ctrlTaps++ },
-                    onCompose = { t, send -> composed += t to send }) { Box(it.testTag("term")) }
+                    onCompose = { t, send -> composed.add(t to send) }) { Box(it.testTag("term")) }
             }
         }
     }
@@ -106,7 +106,7 @@ class TerminalChromeTest {
         rule.setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 TerminalChrome("agdroid-test", PaneController.Phase.Live, false, onTakeBack = {}, onKey = { keys += it }, onCtrl = {},
-                    onCompose = { t, send -> composed += t to send }, composeSends = sends) { Box(it.testTag("term")) }
+                    onCompose = { t, send -> composed.add(t to send) }, composeSends = sends) { Box(it.testTag("term")) }
             }
         }
         rule.onNodeWithContentDescription("Текст").performClick()
@@ -123,6 +123,32 @@ class TerminalChromeTest {
         assertEquals(emptyList<TerminalKey>(), keys)
     }
 
+    // клавиши под страницей печатали в скрытый терминал: ^C останавливал программу, которой не видно
+    @Test fun keysUnderAPageDoNotType() {
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                TerminalChrome("agdroid-test", PaneController.Phase.Live, false, onTakeBack = {}, onKey = { keys += it }, onCtrl = {},
+                    covered = true) { Box(it.testTag("term")) }
+            }
+        }
+        rule.onNodeWithText("^C").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Enter").assertDoesNotExist()
+    }
+
+    // ввод закрылся в тот же миг: текст остаётся, а не пропадает
+    @Test fun aRefusedDraftStaysInThePanel() {
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                TerminalChrome("agdroid-test", PaneController.Phase.Live, false, onTakeBack = {}, onKey = {}, onCtrl = {},
+                    onCompose = { _, _ -> false }) { Box(it.testTag("term")) }
+            }
+        }
+        rule.onNodeWithContentDescription("Текст").performClick()
+        rule.onNodeWithTag("compose-field").performTextInput("миграцию не катим")
+        rule.onNodeWithText("Отправить").performClick()
+        rule.onNodeWithTag("compose-field").assertTextEquals("миграцию не катим")
+    }
+
     // набранное для Claude не теряется: ни системным «Назад», ни страницей поверх, ни концом сессии — тогда его можно скопировать
     @Test fun aDraftOutlivesBackAPageAndTheSessionEnding() {
         val compose = ComposeState()
@@ -133,7 +159,7 @@ class TerminalChromeTest {
             back = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
             MaterialTheme(colorScheme = darkColorScheme()) {
                 TerminalChrome("agdroid-test", phase, false, onTakeBack = {}, onKey = { keys += it }, onCtrl = {},
-                    onCompose = { t, send -> composed += t to send }, compose = compose, covered = covered) { Box(it.testTag("term")) }
+                    onCompose = { t, send -> composed.add(t to send) }, compose = compose, covered = covered) { Box(it.testTag("term")) }
             }
         }
         rule.onNodeWithContentDescription("Текст").performClick()
@@ -164,7 +190,7 @@ class TerminalChromeTest {
                 androidx.compose.runtime.key(screen) {
                     val compose = androidx.compose.runtime.remember { ComposeState(drafts = drafts, pane = "P", session = "S") }
                     TerminalChrome("agdroid-test", PaneController.Phase.Live, false, onTakeBack = {}, onKey = { keys += it }, onCtrl = {},
-                        onCompose = { t, send -> composed += t to send }, compose = compose) { Box(it.testTag("term")) }
+                        onCompose = { t, send -> composed.add(t to send) }, compose = compose) { Box(it.testTag("term")) }
                 }
             }
         }
@@ -218,7 +244,7 @@ class TerminalChromeTest {
         rule.setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 TerminalChrome("agdroid-test", PaneController.Phase.Live, false, onTakeBack = {}, onKey = { keys += it }, onCtrl = {},
-                    onCompose = { t, send -> composed += t to send }, compose = compose) { Box(it.testTag("term")) }
+                    onCompose = { t, send -> composed.add(t to send) }, compose = compose) { Box(it.testTag("term")) }
             }
         }
         rule.onNodeWithContentDescription("Текст").performClick()

@@ -57,6 +57,23 @@ class PageScreenTest {
         rule.onNodeWithText("Отчёт").assertExists()
     }
 
+    // система убивает процесс страницы, когда не хватает памяти; без ответа приложения она закрыла бы и его
+    @Test fun aKilledPageProcessOffersReloadInsteadOfClosingTheApp() {
+        mac.pageAttachReply = page("""{"url":{"_0":"https://example.com/"}}""")
+        val link = PageLink({ HostConnection.open("127.0.0.1", mac.port, "me", HostCheck.Pinned(mac.hostKeyLine), HostConnection.Auth.Key(phone)) }, "S", retryBaseMs = 50)
+        lateinit var root: android.view.View
+        rule.setContent { root = androidx.compose.ui.platform.LocalView.current; MaterialTheme(colorScheme = darkColorScheme()) { PageScreen("Отчёт", "mac", link, onBack = { backs++ }) } }
+        fun web(v: android.view.View = root): android.webkit.WebView? = v as? android.webkit.WebView
+            ?: (v as? android.view.ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { web(g.getChildAt(it)) } }
+        waitTag("page-web")
+        val first = web()!!
+        rule.runOnUiThread { assertTrue(org.robolectric.Shadows.shadowOf(first).webViewClient.onRenderProcessGone(first, null)) }
+        waitTag("page-error")
+        rule.onNodeWithText("Обновить").performClick()
+        waitTag("page-web")
+        assertTrue(web() !== first)
+    }
+
     @Test fun noNavigationBarWhenPageHasNone() {
         mac.pageAttachReply = page("""{"url":{"_0":"https://example.com/"}}""", nav = false)
         show()

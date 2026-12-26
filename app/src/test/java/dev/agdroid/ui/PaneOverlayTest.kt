@@ -1,11 +1,16 @@
 package dev.agdroid.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -46,13 +51,13 @@ class PaneOverlayTest {
 
     private fun send(kind: String, body: String) { mac.presentOut!!("""{"gen":7,"kind":"$kind","rev":${rev++},$body}""") }
 
-    private fun show() {
+    private fun show(under: @androidx.compose.runtime.Composable () -> Unit = {}) {
         stream = PresentStream({ HostConnection.open("127.0.0.1", mac.port, "me", HostCheck.Pinned(mac.hostKeyLine), HostConnection.Auth.Key(phone)) }, "S", pane, backoffMs = { 50 })
         stream.start()
         runBlocking { withTimeout(5000) { stream.link.first { it == PresentStream.Link.LIVE } } }
         stream.setLeading(true)
         mac.awaitPresent { it.contains("lead.report") && it.contains(pane) }
-        rule.setContent { MaterialTheme(colorScheme = darkColorScheme()) { Box(Modifier.fillMaxSize()) { PaneOverlay(stream.pages) }; AskDialog(stream) } }
+        rule.setContent { MaterialTheme(colorScheme = darkColorScheme()) { Box(Modifier.fillMaxSize()) { under(); PaneOverlay(stream.pages) }; AskDialog(stream) } }
     }
 
     private fun waitTag(tag: String) = rule.waitUntil(5000) { rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty() }
@@ -90,6 +95,19 @@ class PaneOverlayTest {
         rule.onNodeWithTag("page-show").performClick()
         waitGone("page-show")
         mac.awaitPresent { it.contains("page.state") && it.contains("\"hidden\":false") }
+    }
+
+    // скрытая страница оставалась прозрачной поверх терминала и забирала его касания
+    @Test fun aHiddenPageLetsTouchesThrough() {
+        var taps = 0
+        show { Box(Modifier.fillMaxSize().testTag("under").clickable { taps++ }) }
+        openUrlPage()
+        waitTag("pane-page")
+        rule.onNodeWithContentDescription("Показать терминал").performClick()
+        waitTag("page-show")
+        rule.onRoot().performTouchInput { click(center) }
+        rule.waitForIdle()
+        assertTrue("нажатий: $taps", taps == 1)
     }
 
     @Test fun macHideCommandIsAppliedAndAcknowledged() {

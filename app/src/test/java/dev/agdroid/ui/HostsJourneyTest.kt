@@ -53,6 +53,19 @@ class HostsJourneyTest {
         }
     }
 
+    // сессия осталась открытой, а приложение свернули: о ней надо уведомлять, на неё никто не смотрит
+    @Test fun anOpenSessionIsNotWatchedOnceTheAppIsInTheBackground() {
+        Welcome.done(ctx)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            dev.agdroid.service.Watching.session = "S"
+            try {
+                assertEquals("S", dev.agdroid.service.Watching.visible)
+                it.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+                assertEquals(null, dev.agdroid.service.Watching.visible)
+            } finally { dev.agdroid.service.Watching.session = null }
+        }
+    }
+
     @Test fun forgettingAMacAsksFirstAndCancelKeepsIt() {
         Welcome.done(ctx)
         // порт, где никто не слушает: строка и список сессий просто не подключатся

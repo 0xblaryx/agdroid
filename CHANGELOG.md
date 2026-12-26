@@ -18,6 +18,13 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 - A page's own reload request without `current` reloads the page shown now, as on the Mac and the iPhone; only an explicit `current: false` reloads the original page.
 - The session list no longer crashes when a session outside any workspace waits for you.
+- With a page open over the terminal, the keys below it no longer type into the terminal hidden under it, and a hidden page no longer takes the terminal's touches.
+- After a lost connection a session that still waits for you keeps its notification; it disappeared and the next one could be 10 minutes late.
+- A session left open on the phone sends notifications again once you leave the app.
+- Text from the Text panel stays there when the terminal cannot take it at that moment; it was lost.
+- When the network disappears without closing the connection, the app reconnects instead of waiting forever.
+- When the host refuses the phone's key, the app stops and says so instead of trying again and again, which could get the phone blocked.
+- The app no longer closes when a program resets a terminal color that does not exist, or when the phone runs low on memory with a page open: the page offers to reload.
 
 ## [0.13.0] - 2026-12-25
 

@@ -110,6 +110,8 @@ class FakeMac : AutoCloseable {
     @Volatile var windowRefusal: String? = null
     /** Не отвечать вообще (для сторожа тишины). */
     @Volatile var silentCatalog = false
+    /** Команды, на которые мак не отвечает вовсе: сеть пропала, а соединение не порвалось. */
+    @Volatile var mute: (String) -> Boolean = { false }
     /** Режим agterm-server: одиночный каталог без обёртки `catalog.window`; отказ на `windows:true`. */
     @Volatile var serverCatalog: List<String>? = null
 
@@ -156,6 +158,7 @@ class FakeMac : AutoCloseable {
             thread(isDaemon = true) {
                 try {
                     when {
+                        mute(command) -> {}
                         command.contains("version --json") -> { write(version); exit.onExit(0) }
                         command.contains("zmx tree --json") -> { write(tree); exit.onExit(0) }
                         command.contains("agdroid-away") -> { awayProbes.incrementAndGet(); write(awayReply); exit.onExit(0) }

@@ -289,6 +289,9 @@ fun PageWeb(
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var outside by remember { mutableStateOf<Uri?>(null) }
+    // система убила процесс страницы (память): этот WebView больше не годится, «Обновить» создаёт новый
+    var gone by remember { mutableStateOf(false) }
+    val stopped = stringResource(R.string.page_stopped)
     var canBack by remember { mutableStateOf(false) }
     var canForward by remember { mutableStateOf(false) }
     // включён только пока есть куда листать: иначе predictive back показал бы уход со страницы, а не случилось бы ничего
@@ -325,7 +328,7 @@ fun PageWeb(
     val bars = rememberUpdatedState(onBars)
     Column(modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth().background(Color(android.graphics.Color.parseColor(colors.background)))) {
-            AndroidView(modifier = Modifier.fillMaxSize().testTag("page-web"), factory = { c ->
+            if (!gone) AndroidView(modifier = Modifier.fillMaxSize().testTag("page-web"), factory = { c ->
                 WebView(c).apply {
                     PageProfiles.attach(this, page.page, page.persistent)
                     val scroll = dev.agdroid.core.ScrollBars((24 * c.resources.displayMetrics.density).toInt())
@@ -374,6 +377,12 @@ fun PageWeb(
                         } == true
                     }
                     webViewClient = object : WebViewClient() {
+                        // без ответа true система закрывает всё приложение
+                        override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+                            if (web === view) { web = null; control.web = null; canBack = false; canForward = false; loading = false; error = stopped; gone = true }
+                            return true
+                        }
+
                         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                             if (document) return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
                             if (request.url.host != origin) return null
@@ -471,7 +480,7 @@ fun PageWeb(
                     web = this
                     control.web = this
                 }
-            }, onRelease = { it.destroy(); if (!page.persistent && !stillOpen()) PageProfiles.drop(page.page) })
+            }, onRelease = { it.destroy(); if (!gone && !page.persistent && !stillOpen()) PageProfiles.drop(page.page) })
             if (error != null) {
                 Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(24.dp).testTag("page-error"),
                     verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -495,7 +504,7 @@ fun PageWeb(
     // Загрузка: заново только при смене страницы или темы. WebView — только из главного потока:
     // после IO корутина не обязана на него вернуться (E2E это поймал).
     var generation by remember { mutableStateOf(0) }
-    control.reloadOriginal = { error = null; generation++ }
+    control.reloadOriginal = { error = null; gone = false; generation++ }
     LaunchedEffect(web, page.source, colors, generation) {
         val w = web ?: return@LaunchedEffect
         val base = "https://$origin/"

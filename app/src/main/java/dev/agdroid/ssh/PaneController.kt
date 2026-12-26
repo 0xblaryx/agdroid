@@ -58,24 +58,31 @@ class PaneController(
     private var sink: RemotePty.Sink? = null
     private var attachSerial = 0
     private val viewer = java.util.UUID.randomUUID().toString()
-    @Volatile var presenceOk = false
-        private set
+    private val _presence = MutableStateFlow(false)
+    /** Мак подтвердил аренду: до этого [write] ввод не пропускает. */
+    val presence: StateFlow<Boolean> = _presence
+    val presenceOk get() = _presence.value
+    /** Ввод сейчас дойдёт до панели, а не пропадёт в [write]. */
+    val typable get() = _state.value == Phase.Live && presenceOk
     /** Сетка хоста, которую держит терминал; null — терминал по размеру телефона. */
     @Volatile private var fixed: Pair<Int, Int>? = null
     @Volatile private var phoneSize = false
+    /** Мак отказал ключу: сами больше не стучимся, пока человек не нажмёт «Забрать». */
+    @Volatile private var refusal: UiText? = null
     @Volatile private var pending: Pair<Boolean, String?>? = null
 
     override fun start(columns: Int, rows: Int, sink: RemotePty.Sink) {
         cols = columns; this.rows = rows; this.sink = sink
         thread(name = "pane-open") {
             renewPresence() // сначала аренда, потом attach
+            val refused = refusal
             thread(name = "pane-presence", isDaemon = true) {
                 while (!closing) {
                     Thread.sleep(if (presenceOk) presenceEveryMs else minOf(2000, presenceEveryMs))
-                    if (!closing) renewPresence()
+                    if (!closing && refusal == null) renewPresence()
                 }
             }
-            attach(claim = true, reclaim = null, failures = 0)
+            if (refused != null) _state.value = Phase.Failed(refused) else attach(claim = true, reclaim = null, failures = 0)
         }
     }
 
@@ -100,6 +107,7 @@ class PaneController(
         val old = session
         thread(name = "pane-take") {
             synchronized(lock) { attachSerial++ }
+            refusal = null
             runCatching { old?.close() }
             attach(claim = true, reclaim = null, failures = 0)
         }
@@ -112,8 +120,7 @@ class PaneController(
     @Volatile var onRedraw: (() -> Unit)? = null
 
     override fun write(data: ByteArray, offset: Int, count: Int) {
-        if (_state.value != Phase.Live) return // ввод не-лидера демон всё равно выбросит
-        if (!presenceOk) return
+        if (!typable) return // ввод не-лидера демон всё равно выбросит
         val bytes = data.copyOfRange(offset, offset + count)
         writeRaw(bytes)
         onTyped?.invoke(bytes)
@@ -159,7 +166,8 @@ class PaneController(
 
     private fun renewPresence() {
         // как iOS (QuestionPresence/PaneSession.acknowledged): ввод открыт, пока последний ответ мака держит метку
-        presenceOk = runCatching { connection().questionPresence(pane.identity, viewer) }.getOrDefault(false)
+        _presence.value = runCatching { connection().questionPresence(pane.identity, viewer) }
+            .getOrElse { if (it.waitsForUser) refusal = UiText.from(it); false }
     }
 
     /** Агент в панели сейчас: подсказка из каталога или первая программа переднего плана на маке. */
@@ -171,7 +179,8 @@ class PaneController(
     }
 
     private fun connection(): HostConnection = synchronized(lock) {
-        conn?.takeIf { it.isAlive() } ?: connect().also { runCatching { conn?.close() }; conn = it }
+        // мёртвое закрываем до нового: терминал читает из него и иначе показывал бы «на связи», пока сети нет
+        conn?.takeIf { it.isAlive() } ?: run { runCatching { conn?.close() }; conn = null; connect().also { conn = it } }
     }
 
     private fun attach(claim: Boolean, reclaim: String?, failures: Int) {
@@ -185,6 +194,7 @@ class PaneController(
         val s = try {
             connection().open(ZmxLead.attachCommand(pane, nonce, claim, reclaim), HostConnection.Pty(cols, rows))
         } catch (e: Exception) {
+            if (e.waitsForUser) { refusal = UiText.from(e); _state.value = Phase.Failed(UiText.from(e)); return }
             // attach даже не открылся: повторяем с теми же параметрами
             return retry(UiText.from(e), claim, reclaim, failures)
         }
@@ -219,7 +229,7 @@ class PaneController(
             tail.contains("agterm: remote session is gone") -> finish(Phase.Gone(UiText.of(R.string.session_gone)))
             exit != null -> finish(Phase.Gone(if (exit == 0) UiText.of(R.string.session_ended) else UiText.of(R.string.session_ended_code, exit)))
             // переподключение не делает claim, только reclaim (docs §3.4)
-            else -> retry(UiText.of(R.string.link_dropped), claim = false, reclaim = t.reclaimAfterDrop(claim, reclaim), failures = failures)
+            else -> retry(UiText.of(R.string.link_dropped), claim = false, reclaim = t.reclaimAfterDrop(claim, reclaim), failures = if (t.role != null) 0 else failures)
         }
     }
 
@@ -273,4 +283,4 @@ class PaneController(
     }
 }
 
-fun HostConnection.isAlive(): Boolean = runCatching { run(Remote.agtermctl("version --json"), timeoutMs = 3000); true }.getOrDefault(false)
+fun HostConnection.isAlive(): Boolean = runCatching { run(Remote.agtermctl("version --json"), timeoutMs = 8000); true }.getOrDefault(false)

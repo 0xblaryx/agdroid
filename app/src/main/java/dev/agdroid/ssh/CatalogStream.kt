@@ -86,9 +86,9 @@ class CatalogStream(
         var failures = 0
         while (running) {
             _state.value = _state.value.copy(status = if (_state.value.rows.isEmpty()) Status.Connecting else _state.value.status)
-            // чужой ключ хоста повтором не исправить: ждём человека, как iOS `waitsForUser`
+            // чужой ключ хоста и отказ ключу телефона повтором не исправить: ждём человека, как iOS `waitsForUser`
             val outcome = try { session { failures = 0 } } catch (e: HostKeyMismatch) { Outcome.Refused(e.text, e.presented) }
-                catch (e: Exception) { Outcome.Retry(UiText.from(e)) }
+                catch (e: Exception) { if (e.waitsForUser) Outcome.Refused(UiText.from(e)) else Outcome.Retry(UiText.from(e)) }
             runCatching { conn?.close() }; conn = null
             if (!running) break
             when (outcome) {

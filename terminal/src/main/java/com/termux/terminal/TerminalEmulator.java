@@ -1,6 +1,7 @@
 /*
  * Modified by the agdroid authors (2026) from Termux terminal-emulator v0.118.3 (Apache License 2.0):
- * kitty graphics commands in APC go to KittyImages, whose placeholder cells (U+10EEEE) the renderer draws as images.
+ * kitty graphics commands in APC go to KittyImages, whose placeholder cells (U+10EEEE) the renderer draws as images;
+ * OSC 104 with a color index that is no number or past the palette is ignored instead of throwing.
  */
 package com.termux.terminal;
 
@@ -2135,22 +2136,15 @@ public final class TerminalEmulator {
                     mColors.reset();
                     mSession.onColorsChanged();
                 } else {
-                    int lastIndex = 0;
-                    for (int charIndex = 0; ; charIndex++) {
-                        boolean endOfInput = charIndex == textParameter.length();
-                        if (endOfInput || textParameter.charAt(charIndex) == ';') {
-                            try {
-                                int colorToReset = Integer.parseInt(textParameter.substring(lastIndex, charIndex));
-                                mColors.reset(colorToReset);
-                                mSession.onColorsChanged();
-                                if (endOfInput) break;
-                                charIndex++;
-                                lastIndex = charIndex;
-                            } catch (NumberFormatException e) {
-                                // Ignore.
-                            }
+                    for (String index : textParameter.split(";")) {
+                        try {
+                            int colorToReset = Integer.parseInt(index);
+                            if (colorToReset >= 0 && colorToReset < 256) mColors.reset(colorToReset);
+                        } catch (NumberFormatException e) {
+                            // Ignore.
                         }
                     }
+                    mSession.onColorsChanged();
                 }
                 break;
             case 110: // Reset foreground color.

@@ -69,6 +69,7 @@ class PresentStream(
         while (!closing) {
             val gate = Presentation.Gate()
             var watchdog: Thread? = null
+            var refused = false
             try {
                 val c = synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }
                 val s = c.open(Remote.agtermctl(Presentation.cmd(session)))
@@ -94,7 +95,8 @@ class PresentStream(
                         if (handle(f)) return // ended
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                refused = e.waitsForUser
             } finally {
                 watchdog?.interrupt() // при любом выходе, и после ended тоже
             }
@@ -107,7 +109,7 @@ class PresentStream(
             if (_link.value == Link.LIVE) fails = 0
             _link.value = Link.CONNECTING
             fails++
-            try { Thread.sleep(backoffMs(fails)) } catch (_: InterruptedException) { return }
+            try { Thread.sleep(if (refused) REFUSED_PAUSE_MS else backoffMs(fails)) } catch (_: InterruptedException) { return }
             synchronized(lock) { conn?.takeIf { !it.isAlive() }?.let { runCatching { it.close() }; conn = null } }
         }
     }
@@ -257,6 +259,7 @@ class PresentStream(
     }
 
     companion object {
+        private const val REFUSED_PAUSE_MS = 300_000L
         fun isUuid(s: String) = runCatching { UUID.fromString(s) }.isSuccess && s.length == 36
     }
 }

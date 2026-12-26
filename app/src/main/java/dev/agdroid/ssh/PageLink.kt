@@ -50,6 +50,7 @@ class PageLink(
             PageAttach.expect(c.pageClaim(claim), expectPage)
         } catch (e: Exception) {
             dropConnection()
+            if (e.waitsForUser) { _state.value = Phase.Failed(UiText.from(e)); return }
             PageAttach.Result.NoAnswer
         }
         when (result) {

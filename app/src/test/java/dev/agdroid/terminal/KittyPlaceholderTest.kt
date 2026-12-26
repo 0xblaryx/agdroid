@@ -39,6 +39,16 @@ class KittyPlaceholderTest {
         assertEquals("ab   cd", e.screen.getSelectedText(0, 0, 19, 0).trimEnd())
     }
 
+    // программа сбрасывает цвет с номером, которого нет (OSC 104): приложение закрывалось
+    @Test fun resettingAColorThatDoesNotExistIsIgnored() {
+        val e = TerminalEmulator(out, 20, 3, 10, 20, 100, client)
+        val red = e.mColors.mCurrentColors[1]
+        val bytes = "\u001b]4;1;#010203\u0007\u001b]104;300;x;-1;;1;\u0007ok".toByteArray()
+        e.append(bytes, bytes.size)
+        assertEquals("ok", e.screen.getSelectedText(0, 0, 19, 0).trimEnd())
+        assertEquals(red, e.mColors.mCurrentColors[1])
+    }
+
     @Test fun aChunkedImageArrivesWithItsGridAndDeleteDropsIt() {
         val e = TerminalEmulator(out, 20, 3, 10, 20, 100, client)
         // 2×1 RGBA: красный и прозрачно-синий; передача двумя кусками, как шлёт Claude Code большие картинки

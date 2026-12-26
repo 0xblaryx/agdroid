@@ -171,10 +171,12 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onStart() {
         super.onStart()
+        Watching.onScreen = true
         if (AppLock.started(this)) lockAsk = true
     }
 
     override fun onStop() {
+        Watching.onScreen = false
         AppLock.stopped()
         super.onStop()
     }
