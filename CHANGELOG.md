@@ -9,12 +9,15 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 ### Added
 
 - `agterm-server` hosts now serve their session list, actions, terminal, pages and notifications, matching the iPhone app's single-catalog stream.
-### Fixed
 
-- A page's own reload request without `current` reloads the page shown now, as on the Mac and the iPhone; only an explicit `current: false` reloads the original page.
 ### Changed
 
 - Question cards opened from the session list now work like live ask cards and the iPhone app: single-choice questions pre-select the first option when none is checked, multi-select questions allow sending with none checked, the "Other" field stays inline and auto-selects as you type (restoring your previous radio choice when cleared), buttons wrap with default and destructive styling, and expired questions stop accepting answers locally. Text inputs in ask cards no longer autocorrect or autocapitalize.
+
+### Fixed
+
+- A page's own reload request without `current` reloads the page shown now, as on the Mac and the iPhone; only an explicit `current: false` reloads the original page.
+- The session list no longer crashes when a session outside any workspace waits for you.
 
 ## [0.13.0] - 2026-12-25
 
