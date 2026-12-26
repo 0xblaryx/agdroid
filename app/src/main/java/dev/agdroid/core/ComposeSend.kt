@@ -20,6 +20,12 @@ class ComposeSend(
     fun send(text: String): Boolean {
         if (pending != null) return false
         paste(text)
+        return scheduleEnter()
+    }
+
+    /** Запланировать Enter после уже подтверждённой вставки; false — предыдущий Enter ещё не ушёл. */
+    fun scheduleEnter(): Boolean {
+        if (pending != null) return false
         pending = later(GAP_MS) {
             pending = null
             enter()

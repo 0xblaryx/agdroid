@@ -32,7 +32,7 @@ import dev.agdroid.core.PaneSides
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PaneSwitcher(session: CatalogSession, shown: String, drafted: Set<String> = emptySet(), drafts: dev.agdroid.core.ComposeDrafts? = null,
-                 onSwitch: (String) -> Unit) {
+                 enabled: Boolean = true, onSwitch: (String) -> Unit) {
     val labels = PaneSides.labels(session)
     var stopped by remember { mutableStateOf<String?>(null) }
     stopped?.let { id ->
@@ -47,14 +47,15 @@ fun PaneSwitcher(session: CatalogSession, shown: String, drafted: Set<String> = 
         session.panes.forEachIndexed { i, p ->
             val l = labels[i]
             val side = sideName(l.side)
-            val draft = p.identity in drafted && p.identity != shown
+            val isShown = p.identity.equals(shown, ignoreCase = true)
+            val draft = drafted.any { it.equals(p.identity, ignoreCase = true) } && !isShown
             val base = when { l.stopped -> stringResource(R.string.pane_stopped, side); l.asking -> "$side ◆"; else -> side }
             val text = if (draft) "$base ✎" else base
             val stoppedDraft = l.stopped && draft
             SegmentedButton(
-                selected = p.identity == shown,
-                onClick = { if (stoppedDraft) stopped = p.identity else if (p.identity != shown) onSwitch(p.identity) },
-                enabled = stoppedDraft || (!l.stopped && p.endpoint != null),
+                selected = isShown,
+                onClick = { if (stoppedDraft) stopped = p.identity else if (!isShown) onSwitch(p.identity) },
+                enabled = enabled && (stoppedDraft || (!l.stopped && p.endpoint != null)),
                 shape = SegmentedButtonDefaults.itemShape(i, session.panes.size),
                 modifier = Modifier.testTag("pane-switch:$i"),
             ) { Text(text, maxLines = 1) }
@@ -71,7 +72,7 @@ private fun sideName(side: PaneSides.Side) = stringResource(when (side) {
 /** Имя показанной половины для подзаголовка, с ◆, если вопрос агента — в ней. */
 @Composable
 fun shownSideLabel(session: CatalogSession, shown: String): String? {
-    val i = session.panes.indexOfFirst { it.identity == shown }.takeIf { it >= 0 } ?: return null
+    val i = session.panes.indexOfFirst { it.identity.equals(shown, ignoreCase = true) }.takeIf { it >= 0 } ?: return null
     val l = PaneSides.labels(session)[i]
     return sideName(l.side) + if (l.asking) " ◆" else ""
 }

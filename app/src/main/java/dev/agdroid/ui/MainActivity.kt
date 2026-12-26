@@ -531,60 +531,50 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
 
     @Composable
     private fun PaneScreen(host: Host, session: CatalogSession, window: String?, keeping: Boolean?, onBack: () -> Unit) {
-        val first = session.attachPane()
-        if (first == null) { LaunchedEffect(Unit) { onBack() }; return } // список такую не открывает
-        // разделённая сессия: какая половина на экране; смена отпускает одну панель и берёт другую (как iOS switchPane)
-        var shown by remember(host, session.id) { mutableStateOf(first.identity) }
-        val pane = session.panes.firstOrNull { it.identity == shown && it.held != true && it.endpoint != null } ?: first
-        // свайп вбок по терминалу тоже переключает половину (iOS #1324)
-        val swipe: ((Int) -> Unit)? = if (session.panes.size > 1) { step -> dev.agdroid.core.PaneSides.beside(session, pane.identity, step)?.let { shown = it } } else null
+        val catalog = remember(host) { CatalogHub.shared.acquire(host.streamKey) { HostLogin.open(host) } }
+        DisposableEffect(catalog) { onDispose { CatalogHub.shared.release(host.streamKey, catalog) } }
+        DisposableEffect(session.id) { Watching.session = session.id; onDispose { if (Watching.session == session.id) Watching.session = null } }
         val drafts = dev.agdroid.core.ComposeDrafts.of(host.hostKey)
-        val kept by drafts.drafts.collectAsState()
-        // половина с черновиком закончилась и ушла из разделения: дотянуться до неё больше нельзя — скопировать или
-        // выбросить (iOS PaneView `stranded`)
-        val stranded = if (kept.isEmpty()) null else drafts.stranded(session.id, pane.identity, session.panes.map { it.identity })
-        if (stranded != null) {
-            val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
-            AlertDialog(onDismissRequest = {}, title = { Text(stringResource(R.string.split_other_ended)) },
-                dismissButton = { TextButton(onClick = { drafts.drop(stranded) }, modifier = Modifier.testTag("stranded-discard")) { Text(stringResource(R.string.discard)) } },
-                confirmButton = { TextButton(onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(drafts.text(stranded).orEmpty())); drafts.drop(stranded) },
-                    modifier = Modifier.testTag("stranded-copy")) { Text(stringResource(R.string.copy_draft)) } })
-        }
         // спрятанная строка половин (iOS «Hide split switch»): сторона уходит в подзаголовок, переключает свайп
         val hide = remember { ComposePrefs.hideSplitSwitch(this@MainActivity) }
-        val shownSide = if (hide && session.panes.size > 1) shownSideLabel(session, pane.identity) else null
-        key(pane.identity) { PaneTerminal(host, session, window, pane, keeping, onBack, swipe, drafts, shownSide) {
-            if (session.panes.size > 1 && !hide) PaneSwitcher(session, pane.identity, drafted = kept.keys, drafts = drafts) { shown = it } } }
-    }
-
-    @Composable
-    private fun PaneTerminal(host: Host, session: CatalogSession, window: String?, pane: dev.agdroid.core.CatalogPane, keeping: Boolean?, onBack: () -> Unit,
-                             switchPane: ((Int) -> Unit)?, drafts: dev.agdroid.core.ComposeDrafts, shownSide: String?, header: @Composable () -> Unit) {
-        val controller = remember(host, session.id) {
-            PaneController({ HostLogin.open(host) }, pane, session.hasAgent,
-                // выбор из меню строки держится и при смене половины, пока не вернулись к списку (iOS #1301)
-                keepHostSize = { keeping ?: ComposePrefs.keepHostSize(this@MainActivity) })
-        }
-        DisposableEffect(session.id) { Watching.session = session.id; onDispose { if (Watching.session == session.id) Watching.session = null } }
-        val stream = remember(host, session.id) {
-            dev.agdroid.ssh.PresentStream({ HostLogin.open(host) }, session.id, pane.identity)
-        }
-        // в разделённой сессии — половина, которую ведёт телефон: первая — primary
-        val side = if (session.panes.size > 1) (if (session.panes.indexOfFirst { it.identity == pane.identity } == 0) "primary" else "split") else null
-        val openOriginal: (String, (Boolean) -> Unit) -> Unit = { path, done ->
-            thread {
-                val reply = runCatching {
-                    val c = HostLogin.open(host)
-                    try { c.sessionAction(SessionAction.imageArguments(session.id, window, side, path)) } finally { c.close() }
-                }.getOrElse { ActionReply.Unanswered }
-                done(reply is ActionReply.Ok)
-            }
-        }
-        TerminalScreen(session.name, controller, subtitle = host.name, side = shownSide, onBack = onBack, stream = stream, header = header, switchPane = switchPane,
-            drafts = drafts, draftPane = pane.identity, draftSession = session.id, openOriginal = openOriginal, actions = {
-            // в разделённой сессии — в показанной половине (`--pane-id`, новый мак)
-            CustomCommandsMenu(host, session.id, window, pane.identity.takeIf { session.panes.size > 1 })
-        })
+        LivePaneScreen(
+            hostName = host.name,
+            initialSession = session,
+            window = window,
+            catalogStateFlow = catalog.state,
+            lookupFresh = { id, win -> catalog.lookupFresh(id, win) },
+            drafts = drafts,
+            hideSplitSwitch = hide,
+            createController = { pane, agent, initialClaim, initialUnknown, siblings, lookupFresh, onFallbackSibling ->
+                PaneController(
+                    connect = { HostLogin.open(host) },
+                    pane = pane,
+                    agent = agent,
+                    // выбор из меню строки держится и при смене половины, пока не вернулись к списку (iOS #1301)
+                    keepHostSize = { keeping ?: ComposePrefs.keepHostSize(this@MainActivity) },
+                    initialClaim = initialClaim,
+                    initialUnknown = initialUnknown,
+                    initialSiblings = siblings,
+                    lookupFresh = lookupFresh,
+                    onFallbackSibling = onFallbackSibling,
+                )
+            },
+            onBack = onBack,
+            createStream = { pane -> dev.agdroid.ssh.PresentStream({ HostLogin.open(host) }, session.id, pane.identity) },
+            openOriginal = { side, path, done ->
+                thread {
+                    val reply = runCatching {
+                        val c = HostLogin.open(host)
+                        try { c.sessionAction(SessionAction.imageArguments(session.id, window, side, path)) } finally { c.close() }
+                    }.getOrElse { ActionReply.Unanswered }
+                    done(reply is ActionReply.Ok)
+                }
+            },
+            actions = { pane, split, enabled, resolveCommand ->
+                // в разделённой сессии — в показанной половине (`--pane-id`, новый мак), и только при свежем каталоге
+                CustomCommandsMenu(host, session.id, window, pane.identity.takeIf { split }, enabled = enabled, resolveCommand = resolveCommand)
+            },
+        )
     }
 
     /**
@@ -592,13 +582,22 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
      * `keymap run` в окне сессии. У agterm-server своих команд нет — меню не показываем; [enabled] — канал живой.
      */
     @Composable
-    private fun CustomCommandsMenu(host: Host, session: String, window: String?, pane: String?, enabled: Boolean = true) {
+    private fun CustomCommandsMenu(
+        host: Host,
+        session: String,
+        window: String?,
+        pane: String?,
+        enabled: Boolean = true,
+        resolveCommand: (() -> dev.agdroid.core.LiveTerminal.CommandTarget?)? = null,
+    ) {
         if (host.kind == "server" || window == null) return
         var commands by remember { mutableStateOf(false) }
         var names by remember { mutableStateOf<List<String>?>(null) }
         var failure by remember { mutableStateOf<String?>(null) }
         var commandOutcome by remember { mutableStateOf<String?>(null) }
         var menu by remember { mutableStateOf(false) }
+        val enabledNow = androidx.compose.runtime.rememberUpdatedState(enabled)
+        val resolveNow = androidx.compose.runtime.rememberUpdatedState(resolveCommand)
         LaunchedEffect(enabled) { if (!enabled) { commands = false; menu = false } }
         fun request(arguments: List<String>, operands: List<String> = emptyList(), done: (ActionReply) -> Unit) = thread {
             val reply = runCatching {
@@ -608,10 +607,12 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             runOnUiThread { done(reply) }
         }
         Box {
-            IconButton(onClick = { menu = true }, enabled = enabled, modifier = Modifier.testTag("terminal-more")) { Icon(Icons.Outlined.MoreVert, stringResource(R.string.more)) }
+            IconButton(onClick = { if (enabledNow.value && (resolveNow.value == null || resolveNow.value!!() != null)) menu = true }, enabled = enabled, modifier = Modifier.testTag("terminal-more")) { Icon(Icons.Outlined.MoreVert, stringResource(R.string.more)) }
             DropdownMenu(menu, { menu = false }) {
                 DropdownMenuItem(text = { Text(stringResource(R.string.custom_commands)) }, modifier = Modifier.testTag("custom-commands-open"), onClick = {
-                    menu = false; commands = true; names = null; failure = null
+                    menu = false
+                    if (!enabledNow.value || (resolveNow.value != null && resolveNow.value!!() == null)) return@DropdownMenuItem
+                    commands = true; names = null; failure = null
                     request(listOf("keymap", "list")) { r ->
                         when (r) {
                             is ActionReply.Ok -> names = ActionReply.commandNames(r.result)
@@ -625,12 +626,28 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         }
         if (commands) CustomCommandsSheet(host.name, names, failure, onDismiss = { commands = false }, onRun = { name ->
             commands = false
-            request(SessionAction.runArguments(session, window, pane), listOf(name)) { r ->
-                commandOutcome = when (r) {
-                    is ActionReply.Ok -> null
-                    is ActionReply.Refused -> r.reason.get(this@MainActivity)
-                    ActionReply.TooOld -> getString(R.string.action_too_old, host.name)
-                    ActionReply.Unanswered -> getString(R.string.custom_command_unanswered, host.name, name)
+            val resolver = resolveNow.value
+            if (!enabledNow.value || (resolver != null && resolver() == null)) return@CustomCommandsSheet
+            thread {
+                val reply = runCatching {
+                    val c = HostLogin.open(host)
+                    try {
+                        // перепроверяем актуальный каталог и `--pane-id` прямо перед отправкой по ssh;
+                        // у одиночной сессии CommandTarget.pane == null — это валидная команда без `--pane-id`
+                        val targetPane = if (resolver != null) {
+                            val target = resolver() ?: return@thread
+                            target.pane
+                        } else pane
+                        c.sessionAction(SessionAction.runArguments(session, window, targetPane), listOf(name))
+                    } finally { c.close() }
+                }.getOrElse { ActionReply.Unanswered }
+                runOnUiThread {
+                    commandOutcome = when (reply) {
+                        is ActionReply.Ok -> null
+                        is ActionReply.Refused -> reply.reason.get(this@MainActivity)
+                        ActionReply.TooOld -> getString(R.string.action_too_old, host.name)
+                        ActionReply.Unanswered -> getString(R.string.custom_command_unanswered, host.name, name)
+                    }
                 }
             }
         })

@@ -123,6 +123,61 @@ class TerminalChromeTest {
         assertEquals(emptyList<TerminalKey>(), keys)
     }
 
+    @Test fun rejectedComposeSubmitKeepsDraftIntact() {
+        var finish: ((Boolean) -> Unit)? = null
+        val compose = ComposeState()
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                TerminalChrome("agdroid-test", PaneController.Phase.Live, false, onTakeBack = {}, onKey = {}, onCtrl = {},
+                    onComposeSubmit = { _, _, done -> finish = done }, compose = compose) { Box(it.testTag("term")) }
+            }
+        }
+        rule.onNodeWithContentDescription("Текст").performClick()
+        rule.onNodeWithTag("compose-field").performTextInput("не терять")
+        rule.onNodeWithTag("compose-send").performClick()
+        // пока запись не подтверждена, черновик не стёрт
+        assertEquals("не терять", compose.text)
+        assertTrue(compose.open)
+        rule.runOnUiThread { finish!!.invoke(false) }
+        rule.waitForIdle()
+        assertEquals("не терять", compose.text)
+        assertTrue(compose.open)
+        // при подтверждении записи черновик очищается и панель закрывается
+        rule.onNodeWithTag("compose-send").performClick()
+        rule.runOnUiThread { finish!!.invoke(true) }
+        rule.waitForIdle()
+        assertEquals("", compose.text)
+        assertTrue(!compose.open)
+    }
+
+    @Test fun hidingAndReopeningComposeKeepsPendingSubmitAndLateAckNeverErasesNewerDraft() {
+        var finish: ((Boolean) -> Unit)? = null
+        val compose = ComposeState()
+        var covered by mutableStateOf(false)
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                TerminalChrome("agdroid-test", PaneController.Phase.Live, false, onTakeBack = {}, onKey = {}, onCtrl = {},
+                    onComposeSubmit = { _, _, done -> finish = done }, compose = compose, covered = covered) { Box(it.testTag("term")) }
+            }
+        }
+        rule.onNodeWithContentDescription("Текст").performClick()
+        rule.onNodeWithTag("compose-field").performTextInput("первый")
+        rule.onNodeWithTag("compose-send").performClick()
+        // спрятали и снова открыли «Текст», пока запись ещё в очереди — кнопка «Отправить» остаётся выключена
+        covered = true
+        rule.waitForIdle()
+        covered = false
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("Текст").performClick()
+        rule.onNodeWithTag("compose-send").assertIsNotEnabled()
+        // если текст сменил ревизию, запоздалый ответ первой отправки не стирает новый черновик
+        rule.runOnUiThread { compose.text = "новый черновик" }
+        rule.runOnUiThread { finish!!.invoke(true) }
+        rule.waitForIdle()
+        assertEquals("новый черновик", compose.text)
+        assertTrue(compose.open)
+    }
+
     // набранное для Claude не теряется: ни системным «Назад», ни страницей поверх, ни концом сессии — тогда его можно скопировать
     @Test fun aDraftOutlivesBackAPageAndTheSessionEnding() {
         val compose = ComposeState()

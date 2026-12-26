@@ -29,8 +29,11 @@ class ComposeDrafts {
      * есть: она может снова запуститься под тем же именем.
      */
     fun stranded(session: String, shown: String, listed: Collection<String>): String? {
-        if (shown !in listed) return null
-        return kept.value.entries.firstOrNull { (pane, d) -> d.session == session && pane !in listed }?.key
+        val listedNorm = listed.map { it.uppercase() }.toSet()
+        if (shown.uppercase() !in listedNorm) return null
+        return kept.value.entries.firstOrNull { (pane, d) ->
+            d.session.equals(session, ignoreCase = true) && pane.uppercase() !in listedNorm
+        }?.key
     }
 
     companion object {

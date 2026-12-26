@@ -69,11 +69,13 @@ class FakeMac : AutoCloseable {
     val attachInput = LinkedBlockingQueue<Int>()
     val typed = CopyOnWriteArrayList<String>()
     @Volatile var attachRole = "leader"
+    @Volatile var attachRoleFor: ((String) -> String)? = null
     @Volatile var attachDrop: (() -> Unit)? = null
     @Volatile var attachExit: ((Int) -> Unit)? = null
     /** question presence / answer: строки команд, ответы мака, что пришло на stdin. */
     val presences = CopyOnWriteArrayList<String>()
     @Volatile var presenceReply = """{"ok":true}"""
+    @Volatile var presenceHandler: ((String) -> String)? = null
     val answers = CopyOnWriteArrayList<String>()
     @Volatile var answerReply = """{"ok":true}"""
     /** Действия из меню строки (`agtermctl session …`): команды без кавычек оболочки и ответ мака; null — оборвал, не ответив. */
@@ -108,6 +110,7 @@ class FakeMac : AutoCloseable {
     /** Что мак отвечает вместо `catalog.windows` и каталога окна: пустой список, отказ окна. */
     @Volatile var windowsReply: String? = null
     @Volatile var windowRefusal: String? = null
+    @Volatile var catalogWindowReply: (() -> List<String>)? = null
     /** Не отвечать вообще (для сторожа тишины). */
     @Volatile var silentCatalog = false
 
@@ -157,7 +160,11 @@ class FakeMac : AutoCloseable {
                         command.contains("version --json") -> { write(version); exit.onExit(0) }
                         command.contains("zmx tree --json") -> { write(tree); exit.onExit(0) }
                         command.contains("agdroid-away") -> { awayProbes.incrementAndGet(); write(awayReply); exit.onExit(0) }
-                        command.contains("question presence") -> { presences += command; write(presenceReply); exit.onExit(if (presenceReply.contains("\"ok\":true")) 0 else 1) }
+                        command.contains("question presence") -> {
+                            presences += command
+                            val reply = presenceHandler?.invoke(command) ?: presenceReply
+                            write(reply); exit.onExit(if (reply.contains("\"ok\":true")) 0 else 1)
+                        }
                         command.contains("question answer") -> {
                             answers += input.bufferedReader().readLine()
                             write(answerReply); exit.onExit(if (answerReply.contains("\"ok\":true")) 0 else 1)
@@ -170,7 +177,7 @@ class FakeMac : AutoCloseable {
                         command.contains("' 'attach' '") -> attach(channel, env)
                         command.contains("' 'screen' '") -> screenReply?.let { write(it); exit.onExit(0) } ?: exit.onExit(1)
                         command.contains("' 'type' '") -> { typed += input.readBytes().toString(Charsets.ISO_8859_1); exit.onExit(0) }
-                        command.contains("agtermctl '\\''session'") -> {
+                        command.contains("agtermctl '\\''session'") || command.contains("agtermctl '\\''keymap'") -> {
                             val plain = command.substringAfter("agtermctl ").replace("'", "").replace("\\", "")
                             sessionCommands += plain
                             when (val r = sessionReply(plain)) {
@@ -203,7 +210,8 @@ class FakeMac : AutoCloseable {
             val nonce = Regex("'ZMX_MANAGED=([0-9a-f]+)'").find(command)!!.groupValues[1]
             attachDrop = { channel.session.close(true) } // обрыв = соединение пропало
             attachExit = { code -> exit.onExit(code) }
-            synchronized(output) { output.write("hello\u001b]2;zmx-role;$nonce:$attachRole:${attaches.size}\u001b\\".toByteArray()); output.flush() }
+            val role = attachRoleFor?.invoke(command) ?: attachRole
+            synchronized(output) { output.write("hello\u001b]2;zmx-role;$nonce:$role:${attaches.size}\u001b\\".toByteArray()); output.flush() }
             while (true) {
                 val b = input.read()
                 if (b < 0) break
@@ -283,7 +291,7 @@ class FakeMac : AutoCloseable {
                     line.startsWith("""{"hello"""") -> { write(if (checkedClose) fixture[0].replace("\"live\":true", "\"checkedClose\":true,\"live\":true") else fixture[0]); write(windowsReply ?: fixture[1]) }
                     line.contains("\"catalog.window\"") && line.contains("\"hello\"") -> windowRefusal?.let {
                         write("""{"frame":{"kind":"refused","reason":"$it"},"kind":"catalog.window","window":"7AD05211-9E89-434B-BA33-41F431BE096D"}""")
-                    } ?: fixture.drop(2).forEach { write(it) }
+                    } ?: (catalogWindowReply?.invoke() ?: fixture.drop(2)).forEach { write(it) }
                 }
             }
             exit.onExit(0)

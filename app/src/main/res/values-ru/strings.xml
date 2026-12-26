@@ -403,4 +403,13 @@
     <string name="presence_key_invalidated">Ключ телефона больше не действует (снята блокировка экрана). Сопрягите хост заново.</string>
     <string name="presence_no_lock">Сначала включите блокировку экрана: ключу телефона для подключения нужен отпечаток или PIN.</string>
     <string name="presence_repair_row">Сопрягите заново: подключается без отпечатка и PIN</string>
+    <string name="phase_unknown">Не удалось узнать, работает ли ещё эта сессия</string>
+    <string name="short_unknown">неизвестно</string>
+    <string name="phase_checking">проверяю сессию…</string>
+    <string name="pane_gate_held">Эта панель остановлена: ввод приостановлен</string>
+    <string name="pane_gate_snoozed">Эта сессия усыплена: ввод приостановлен</string>
+    <string name="pane_gate_daemon_changed">Эта панель перезапустилась с другим демоном: ввод приостановлен</string>
+    <string name="pane_gate_disappeared">Этой панели больше нет в сессии: ввод приостановлен</string>
+    <string name="short_paused">ввод на паузе</string>
+    <string name="split_other_ended_draft">Текст, набранный там, не был отправлен.</string>
 </resources>

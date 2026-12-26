@@ -17,7 +17,7 @@ object PaneSides {
      * или нижняя, -1 — левая или верхняя. null — за краем или панель не открыть (остановлена, нет адреса).
      */
     fun beside(s: CatalogSession, shown: String, step: Int): String? {
-        val i = s.panes.indexOfFirst { it.identity == shown }
+        val i = s.panes.indexOfFirst { it.identity.equals(shown, ignoreCase = true) }
         val p = s.panes.getOrNull(i + step)?.takeIf { i >= 0 && it.held != true && it.endpoint != null } ?: return null
         return p.identity
     }

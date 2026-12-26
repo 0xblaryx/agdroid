@@ -6,6 +6,10 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Fixed
+
+- An open terminal now follows live session changes from the Mac (renames, splits and unsplits, stopped sides, snooze, and daemon updates) without leaving the session or restarting the terminal, never steals a sibling pane on its own, pauses input right away when the shown pane stops or changes, and tells an unreachable catalog apart from a session that actually ended before surfacing an unsent draft (as on the iPhone).
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed
