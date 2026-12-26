@@ -126,6 +126,13 @@ import kotlin.concurrent.thread
 
 class MainActivity : androidx.fragment.app.FragmentActivity() {
 
+    companion object {
+        /** Тестовый хук перед чтением живого состояния в навигационных эффектах (created/notification). */
+        @Volatile internal var beforeNavigationEffect: ((kind: String, capturedHasFresh: Boolean) -> Unit)? = null
+        /** Тестовый хук на входе в snooze(row, ...) до чтения живого состояния (проверка привязки к показанной строке). */
+        @Volatile internal var beforeSnooze: ((row: SessionRow.Item) -> Unit)? = null
+    }
+
     private lateinit var store: HostStore
 
     private sealed interface Screen {
@@ -133,8 +140,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         data object AddHost : Screen
         data object Settings : Screen
         data object Welcome : Screen
-        /** [focus] — сессия из уведомления: открыть её вопрос или терминал, когда придёт список. */
-        data class HostDetail(val host: Host, val focus: String? = null) : Screen
+        /** [focus] — сессия из уведомления (и её [focusWindow]): открыть вопрос или терминал, когда окно станет свежим. */
+        data class HostDetail(val host: Host, val focus: String? = null, val focusWindow: String? = null) : Screen
         /** [window] — окно каталога сессии: его ждут команды мака (`keymap run --window`). */
         /** [keeping] — размер на это открытие из меню строки (iOS `open(keeping:)`); null — настройка «Сохранять текущий размер». */
         data class Terminal(val host: Host, val session: CatalogSession, val window: String? = null, val keeping: Boolean? = null) : Screen
@@ -155,7 +162,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     private fun fromNotification(i: Intent?): Screen? {
         val key = i?.getStringExtra(WatchService.EXTRA_HOST) ?: return null
         val host = store.all().firstOrNull { "${it.user}@${it.address}:${it.port}" == key } ?: return null
-        return Screen.HostDetail(host, i.getStringExtra(WatchService.EXTRA_SESSION))
+        return Screen.HostDetail(host, i.getStringExtra(WatchService.EXTRA_SESSION), i.getStringExtra(WatchService.EXTRA_WINDOW))
     }
 
     private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -284,12 +291,17 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                         Screen.Welcome -> WelcomeScreen(notifications = { NotificationsRow() }, onDone = { screen = Screen.Hosts })
                         Screen.AddHost -> AddHostScreen(onBack = back, onDone = { screen = Screen.HostDetail(it); hosts = store.all() })
                         // свой экран на хост: окно с ответом одного хоста не остаётся над другим, открытым из уведомления
-                        is Screen.HostDetail -> key(s.host.streamKey) { HostDetailScreen(s.host, s.focus, onBack = back,
+                        is Screen.HostDetail -> key(s.host.streamKey) { HostDetailScreen(s.host, s.focus, s.focusWindow, onBack = back,
                             onOpen = { row, keeping -> screen = if (row.session.isPage) Screen.Page(s.host, row.session, row.window) else Screen.Terminal(s.host, row.session, row.window, keeping) },
                             onRemoved = { store.remove(s.host); hosts = store.all(); screen = Screen.Hosts },
                             onRenamed = { renamed -> store.save(renamed); hosts = store.all(); screen = s.copy(host = renamed) }) }
                         is Screen.Terminal -> PaneScreen(s.host, s.session, s.window, s.keeping, onBack = back)
                         is Screen.Page -> {
+                            val pageTarget = Watching.Target(dev.agdroid.service.WatchNotifications.hostTag(s.host), s.window, s.session.id)
+                            DisposableEffect(pageTarget) {
+                                Watching.target = pageTarget
+                                onDispose { if (Watching.target == pageTarget) Watching.target = null }
+                            }
                             val link = remember(s.host, s.session.id) {
                                 PageLink({ HostLogin.open(s.host) }, s.session.id)
                             }
@@ -410,16 +422,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     style = MaterialTheme.typography.bodySmall, modifier = Modifier.testTag("repair-host"))
             } },
             trailingContent = {
-                if (state.status == CatalogStream.Status.Live) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("host-summary")) {
-                    // число окон знает только мак; пока каталог не свежий, худший статус может быть неполным
-                    val windows = state.windows.size.takeIf { h.kind != "server" && it > 0 }
-                        ?.let { pluralStringResource(R.plurals.host_windows, it, it) }
-                    val text = listOfNotNull(windows, stringResource(R.string.host_incomplete).takeIf { !state.fresh }).joinToString(" · ")
-                    if (text.isNotEmpty()) Text(text, style = MaterialTheme.typography.labelMedium, color = muted)
-                    SessionList.worst(state.windows.map { it.second })?.let { w ->
-                        Spacer(Modifier.width(6.dp))
-                        StatusMark(w)
-                    }
+                if (state.status == CatalogStream.Status.Live) {
+                    HostSummaryRow(dev.agdroid.core.HostSummary.of(h.kind != "server", state.listed, state.catalogs))
                 }
             },
         )
@@ -565,7 +569,11 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 // выбор из меню строки держится и при смене половины, пока не вернулись к списку (iOS #1301)
                 keepHostSize = { keeping ?: ComposePrefs.keepHostSize(this@MainActivity) })
         }
-        DisposableEffect(session.id) { Watching.session = session.id; onDispose { if (Watching.session == session.id) Watching.session = null } }
+        val watchTarget = Watching.Target(dev.agdroid.service.WatchNotifications.hostTag(host), window, session.id)
+        DisposableEffect(watchTarget) {
+            Watching.target = watchTarget
+            onDispose { if (Watching.target == watchTarget) Watching.target = null }
+        }
         val stream = remember(host, session.id) {
             dev.agdroid.ssh.PresentStream({ HostLogin.open(host) }, session.id, pane.identity)
         }
@@ -638,7 +646,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     @Composable
-    private fun HostDetailScreen(host: Host, focus: String?, onBack: () -> Unit, onOpen: (SessionRow.Item, Boolean?) -> Unit, onRemoved: () -> Unit,
+    private fun HostDetailScreen(host: Host, focus: String?, focusWindow: String?, onBack: () -> Unit, onOpen: (SessionRow.Item, Boolean?) -> Unit, onRemoved: () -> Unit,
                                  onRenamed: (Host) -> Unit = {}) {
         // тот же поток, что у фоновой службы: второй catalog subscribe на тот же мак не открываем
         val stream = remember(host) {
@@ -650,8 +658,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         var confirmForget by remember { mutableStateOf(false) }
         var renamingHost by remember { mutableStateOf(false) }
         val context = LocalContext.current
-        // карточка вопроса: id сессии, отправка, итог
-        var asking by remember { mutableStateOf<String?>(null) }
+        // карточка вопроса: (window, sessionId), отправка, итог
+        var asking by remember { mutableStateOf<Pair<String, String>?>(null) }
         var busy by remember { mutableStateOf(false) }
         var note by remember { mutableStateOf<String?>(null) }
         // действия с сессиями (iOS SessionsView, #1272): один запрос за раз, без повтора — мак мог его уже выполнить
@@ -660,16 +668,50 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         var closingGroup by remember { mutableStateOf<Closing?>(null) }
         var working by remember { mutableStateOf<String?>(null) }
         var outcome by remember { mutableStateOf<String?>(null) }
-        var created by remember { mutableStateOf<String?>(null) }
-        val acting = state.status == CatalogStream.Status.Live && state.fresh && working == null
-        fun perform(label: String, unanswered: String, arguments: List<String>, operands: List<String> = emptyList(), onOk: (ActionReply.Ok) -> Unit = {},
-                    onRefused: (ActionReply.Refused) -> Unit = { outcome = it.reason.get(this@MainActivity) }) {
+        // (window, sessionId) свежесозданной сессии: открывается только из свежего снапшота её окна
+        var created by remember { mutableStateOf<Pair<String, String>?>(null) }
+        fun isWindowFresh(st: CatalogStream.State, window: String): Boolean =
+            st.status == CatalogStream.Status.Live && (st.isFresh(window) || (!st.listed && st.fresh))
+        fun freshRow(st: CatalogStream.State, window: String, sessionId: String): SessionRow.Item? {
+            if (!isWindowFresh(st, window)) return null
+            return st.rows.firstOrNull {
+                it is SessionRow.Item && !it.stale &&
+                    it.window.equals(window, ignoreCase = true) &&
+                    it.session.id.equals(sessionId, ignoreCase = true)
+            } as? SessionRow.Item
+        }
+        fun windowUnavailableReason(st: CatalogStream.State, window: String): String {
+            st.refused.firstOrNull { it.first.id.equals(window, ignoreCase = true) }?.second?.let { return it.get(this@MainActivity) }
+            if (st.listed && st.listedWindows.none { it.id.equals(window, ignoreCase = true) }) return getString(R.string.session_not_listed)
+            return getString(R.string.action_catching_up, host.name)
+        }
+        val serving = state.status == CatalogStream.Status.Live && !state.noOpenWindows && (state.listed || state.fresh)
+        val acting = serving && working == null
+        fun perform(
+            label: String,
+            unanswered: String,
+            arguments: List<String>,
+            operands: List<String> = emptyList(),
+            admit: (() -> String?)? = null,
+            onOk: (ActionReply.Ok) -> Unit = {},
+            onRefused: (ActionReply.Refused) -> Unit = { outcome = it.reason.get(this@MainActivity) },
+        ) {
+            admit?.invoke()?.let { outcome = it; return }
             working = label
             thread {
-                val reply = runCatching {
+                val reply = try {
                     val c = HostLogin.open(host)
-                    try { c.sessionAction(arguments, operands) } finally { c.close() }
-                }.getOrElse { ActionReply.Unanswered }
+                    try {
+                        // Проверка авторитативности до CHANNEL_OPEN и ещё раз прямо перед EXEC (CommandDenied ≠ Unanswered)
+                        admit?.invoke()?.let { throw dev.agdroid.ssh.CommandDenied(it) }
+                        c.sessionAction(arguments, operands, beforeExec = admit)
+                    } finally { c.close() }
+                } catch (denied: dev.agdroid.ssh.CommandDenied) {
+                    runOnUiThread { working = null; outcome = denied.reason }
+                    return@thread
+                } catch (_: Exception) {
+                    ActionReply.Unanswered
+                }
                 runOnUiThread {
                     working = null
                     when (reply) {
@@ -681,38 +723,111 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 }
             }
         }
-        fun create(action: SessionAction, window: String) = perform(getString(R.string.working_creating),
-            getString(R.string.action_unanswered_create, host.name), action.arguments(window),
-            onOk = { ok -> ok.id?.let { created = it } ?: run { outcome = getString(R.string.action_not_yet) } })
-        fun close(group: Closing) = perform(getString(R.string.working_closing, group.name),
+        // Повторная проверка свежести окна и точной цели (папка, родитель, владелец snooze) на входе и перед EXEC
+        fun create(action: SessionAction, window: String) = perform(
+            getString(R.string.working_creating),
+            getString(R.string.action_unanswered_create, host.name),
+            action.arguments(window),
+            admit = {
+                val cur = stream.state.value
+                val snap = cur.catalogs.firstOrNull { it.window.id.equals(window, ignoreCase = true) && it.fresh }?.snapshot
+                when {
+                    !isWindowFresh(cur, window) -> windowUnavailableReason(cur, window)
+                    action is SessionAction.New && snap != null && snap.workspaces.none { it.id.equals(action.workspace, ignoreCase = true) } ->
+                        getString(R.string.session_not_listed)
+                    action is SessionAction.Duplicate && freshRow(cur, window, action.id) == null ->
+                        getString(R.string.session_not_listed)
+                    action is SessionAction.CompanionOf && freshRow(cur, window, action.parent) == null ->
+                        getString(R.string.session_not_listed)
+                    else -> null
+                }
+            },
+            onOk = { ok -> ok.id?.let { created = window to it } ?: run { outcome = getString(R.string.action_not_yet) } },
+        )
+        fun close(group: Closing) = perform(
+            getString(R.string.working_closing, group.name),
             getString(R.string.action_unanswered_close, host.name, group.name),
             SessionAction.closeArguments(group.id, group.catalog, group.companions.map { it.id }),
+            admit = {
+                val cur = stream.state.value
+                if (isWindowFresh(cur, group.window) && freshRow(cur, group.window, group.id) != null) null
+                else windowUnavailableReason(cur, group.window)
+            },
             onRefused = { refused ->
                 // группа могла измениться, пока спрашивали: тогда спросить заново с новым списком компаньонов
                 val now = closing(stream.state.value.windows, group.id, group.window)
                 if (now != null && now.companions.map { it.id } != group.companions.map { it.id }) closingGroup = now
                 else outcome = refused.reason.get(this@MainActivity)
-            })
-        fun snooze(row: SessionRow.Item, preset: String?, wake: dev.agdroid.core.SnoozeWake?) = perform(
-            if (preset == null) getString(R.string.working_wake_mode) else getString(R.string.working_snoozing, row.session.name),
-            getString(R.string.action_unanswered_snooze, host.name),
-            dev.agdroid.core.Snooze.snoozeArguments(row.snooze?.owner ?: row.session.id, row.window, preset, wake))
-        fun unsnooze(row: SessionRow.Item, then: () -> Unit = {}) = perform(getString(R.string.working_unsnoozing, row.session.name),
-            getString(R.string.action_unanswered_unsnooze, host.name, row.session.name),
-            dev.agdroid.core.Snooze.unsnoozeArguments(row.session.id, row.window), onOk = { then() })
+            },
+        )
+        fun sameNullableId(a: String?, b: String?): Boolean =
+            (a == null && b == null) || (a != null && b != null && a.equals(b, ignoreCase = true))
+
+        fun snooze(row: SessionRow.Item, preset: String?, wake: dev.agdroid.core.SnoozeWake?) {
+            beforeSnooze?.invoke(row)
+            // Привязываем цель к показанной строке и сравниваем nullable-владельца до fallback на id:
+            // пробуждение собственной сессии на маке (owner != null -> null) не должно заново её усыплять.
+            val expectedSnoozeOwner: String? = row.snooze?.owner
+            val targetId = expectedSnoozeOwner ?: row.session.id
+            val cur = stream.state.value
+            val live = freshRow(cur, row.window, row.session.id)
+            if (live == null) { outcome = windowUnavailableReason(cur, row.window); return }
+            if (!sameNullableId(live.snooze?.owner, expectedSnoozeOwner) ||
+                freshRow(cur, live.window, targetId) == null
+            ) {
+                outcome = getString(R.string.action_catching_up, host.name)
+                return
+            }
+            perform(
+                if (preset == null) getString(R.string.working_wake_mode) else getString(R.string.working_snoozing, live.session.name),
+                getString(R.string.action_unanswered_snooze, host.name),
+                dev.agdroid.core.Snooze.snoozeArguments(targetId, live.window, preset, wake),
+                admit = {
+                    val now = stream.state.value
+                    val currentRow = freshRow(now, live.window, live.session.id)
+                    when {
+                        currentRow == null -> windowUnavailableReason(now, live.window)
+                        !sameNullableId(currentRow.snooze?.owner, expectedSnoozeOwner) ->
+                            getString(R.string.action_catching_up, host.name)
+                        freshRow(now, live.window, targetId) == null ->
+                            getString(R.string.session_not_listed)
+                        else -> null
+                    }
+                },
+            )
+        }
+        fun unsnooze(row: SessionRow.Item, then: () -> Unit = {}) {
+            val cur = stream.state.value
+            val live = freshRow(cur, row.window, row.session.id)
+            if (live == null) { outcome = windowUnavailableReason(cur, row.window); return }
+            perform(
+                getString(R.string.working_unsnoozing, live.session.name),
+                getString(R.string.action_unanswered_unsnooze, host.name, live.session.name),
+                dev.agdroid.core.Snooze.unsnoozeArguments(live.session.id, live.window),
+                admit = {
+                    val now = stream.state.value
+                    if (freshRow(now, live.window, live.session.id) != null) null else windowUnavailableReason(now, live.window)
+                },
+                onOk = { then() },
+            )
+        }
         // не открылась — говорим почему, окном поверх списка, где бы он ни был прокручен (iOS #1423)
         fun open(row: SessionRow.Item, keeping: Boolean?) {
-            val why = row.session.notOpening(host.name)
+            val cur = stream.state.value
+            val live = freshRow(cur, row.window, row.session.id)
+            if (live == null) { outcome = windowUnavailableReason(cur, row.window); return }
+            val why = live.session.notOpening(host.name)
             when {
                 why != null -> outcome = why.get(this@MainActivity)
                 // усыплённую, чьи уведомления мак держит, сначала будим, как клик на маке (iOS `HostSessions.reach`)
-                row.snooze?.held == true && acting -> unsnooze(row) {
-                    // пока будили, сессия могла закончиться
-                    val now = stream.state.value.rows.firstOrNull { it is SessionRow.Item && it.session.id == row.session.id } as? SessionRow.Item
-                    val gone = if (now == null) getString(R.string.session_not_listed) else now.session.notOpening(host.name)?.get(this@MainActivity)
+                live.snooze?.held == true && acting -> unsnooze(live) {
+                    // пока будили, сессия могла закончиться или окно потерять свежесть
+                    val after = stream.state.value
+                    val now = freshRow(after, live.window, live.session.id)
+                    val gone = if (now == null) windowUnavailableReason(after, live.window) else now.session.notOpening(host.name)?.get(this@MainActivity)
                     if (gone != null) outcome = gone else onOpen(now!!, keeping)
                 }
-                else -> onOpen(row, keeping)
+                else -> onOpen(live, keeping)
             }
         }
         val keyChanged = (state.status as? CatalogStream.Status.Refused)?.keyChanged
@@ -727,10 +842,13 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             onRetry = { stream.retryNow() },
             onForget = { confirmForget = true },
             onRenameHost = { renamingHost = true },
-            onQuestion = { asking = it.session.id; note = null },
+            onQuestion = { row ->
+                val cur = stream.state.value
+                if (freshRow(cur, row.window, row.session.id) != null) { asking = row.window to row.session.id; note = null }
+            },
             onBack = onBack,
             rowActions = { row ->
-                if (!acting) emptyList()
+                if (!acting || row.stale) emptyList()
                 else {
                     // как iOS `offered`: snooze-действия усыплённой, потом действия живой; «Усыпить» — у неусыплённой
                     val snoozed = if (row.snooze != null) listOf(RowAction.UNSNOOZE, RowAction.SNOOZE, RowAction.WAKE_MODE) else emptyList()
@@ -744,74 +862,178 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             },
             onSnooze = { row, preset, wake -> snooze(row, preset, wake) },
             onRowAction = { action, row ->
-                when (action) {
-                    RowAction.RENAME -> renaming = row
-                    RowAction.DUPLICATE -> create(SessionAction.Duplicate(row.session.id, row.session.cwd), row.window)
-                    RowAction.COMPANION -> create(SessionAction.CompanionOf(row.session.id), row.window)
-                    RowAction.CLOSE -> closingGroup = closing(state.windows, row.session.id, row.window)
+                val cur = stream.state.value
+                val live = freshRow(cur, row.window, row.session.id)
+                if (live == null) {
+                    outcome = windowUnavailableReason(cur, row.window)
+                } else when (action) {
+                    RowAction.RENAME -> renaming = live
+                    RowAction.DUPLICATE -> create(SessionAction.Duplicate(live.session.id, live.session.cwd), live.window)
+                    RowAction.COMPANION -> create(SessionAction.CompanionOf(live.session.id), live.window)
+                    RowAction.CLOSE -> closingGroup = closing(cur.windows, live.session.id, live.window)
                         ?: run { outcome = getString(R.string.action_catching_up, host.name); null }
-                    RowAction.UNSNOOZE -> unsnooze(row)
+                    RowAction.UNSNOOZE -> unsnooze(live)
                     RowAction.FLAG -> {
-                        val on = row.session.flagged != true
-                        perform(getString(if (on) R.string.working_flagging else R.string.working_unflagging, row.session.name),
-                            getString(R.string.action_unanswered_flag, host.name), SessionAction.flagArguments(row.session, row.window))
+                        val on = live.session.flagged != true
+                        perform(
+                            getString(if (on) R.string.working_flagging else R.string.working_unflagging, live.session.name),
+                            getString(R.string.action_unanswered_flag, host.name),
+                            SessionAction.flagArguments(live.session, live.window),
+                            admit = {
+                                val now = stream.state.value
+                                if (freshRow(now, live.window, live.session.id) != null) null else windowUnavailableReason(now, live.window)
+                            },
+                        )
                     }
                     RowAction.SNOOZE, RowAction.WAKE_MODE -> {} // подменю в строке
                 }
             },
-            onNewSession = if (acting) ({ creating = true }) else null,
+            onNewSession = if (state.status == CatalogStream.Status.Live && working == null) ({ creating = true }) else null,
+            canCreateSession = acting,
             initialFolded = remember(host) { dev.agdroid.hosts.Folds.get(this@MainActivity, host) },
             onFolded = { dev.agdroid.hosts.Folds.set(this@MainActivity, host, it) },
             panelLink = { tab ->
-                PageLink({ HostLogin.open(host) },
-                    tab.window, claim = dev.agdroid.core.PageAttach.panelArgs(tab.window), expectPage = tab.panel.page)
+                PageLink(
+                    { HostLogin.open(host) },
+                    tab.window,
+                    claim = dev.agdroid.core.PageAttach.panelArgs(tab.window),
+                    expectPage = tab.panel.page,
+                    admitBridge = {
+                        val cur = stream.state.value
+                        val cat = cur.catalogs.firstOrNull { it.window.id.equals(tab.window, ignoreCase = true) && it.fresh }
+                        if (isWindowFresh(cur, tab.window) && cat != null &&
+                            cat.admissionId == tab.admissionId &&
+                            cat.snapshot?.panel?.page == tab.panel.page
+                        ) null
+                        else windowUnavailableReason(cur, tab.window)
+                    },
+                )
             },
             onPanelCommand = if (acting) ({ verb, tab ->
-                perform(getString(if (verb == "close") R.string.working_panel_close else R.string.working_panel_reload),
-                    getString(R.string.action_unanswered_panel, host.name), SessionAction.panelArguments(verb, tab.window, tab.panel.page))
+                perform(
+                    getString(if (verb == "close") R.string.working_panel_close else R.string.working_panel_reload),
+                    getString(R.string.action_unanswered_panel, host.name),
+                    SessionAction.panelArguments(verb, tab.window, tab.panel.page),
+                    admit = {
+                        val cur = stream.state.value
+                        val cat = cur.catalogs.firstOrNull { it.window.id.equals(tab.window, ignoreCase = true) && it.fresh }
+                        if (isWindowFresh(cur, tab.window) && (cat == null || cat.snapshot?.panel?.page == tab.panel.page)) null
+                        else windowUnavailableReason(cur, tab.window)
+                    },
+                )
             }) else null,
             initialPanelFolded = remember(host) { dev.agdroid.hosts.PanelPrefs.folded(this@MainActivity, host) },
             onPanelFolded = { dev.agdroid.hosts.PanelPrefs.setFolded(this@MainActivity, host, it) },
             initialPanelTab = remember(host) { dev.agdroid.hosts.PanelPrefs.tab(this@MainActivity, host) },
             onPanelTab = { dev.agdroid.hosts.PanelPrefs.setTab(this@MainActivity, host, it) },
         )
-        if (creating) NewSessionSheet(state.windows, state.refused, state.loading, onPick = { action, window -> creating = false; create(action, window) }, onDismiss = { creating = false })
+        if (creating) NewSessionSheet(state.windows, state.refused, state.loading,
+            onPick = { action, window -> creating = false; create(action, window) },
+            onDismiss = { creating = false },
+            listedWindows = state.listedWindows)
         renaming?.let { row ->
-            RenameDialog(row.session.name, onDismiss = { renaming = null }, onRename = { name ->
-                renaming = null
-                perform(getString(R.string.working_renaming, row.session.name), getString(R.string.action_unanswered_rename, host.name, row.session.name),
-                    SessionAction.renameArguments(row.session.id, row.window), listOf(name))
-            })
+            val renameLive = freshRow(state, row.window, row.session.id) != null
+            val renameUnavailable = if (renameLive) null else windowUnavailableReason(state, row.window)
+            RenameDialog(row.session.name, enabled = renameLive, unavailable = renameUnavailable,
+                onDismiss = { renaming = null },
+                onRename = { name ->
+                    val cur = stream.state.value
+                    val live = freshRow(cur, row.window, row.session.id)
+                    renaming = null
+                    if (live == null) { outcome = windowUnavailableReason(cur, row.window); return@RenameDialog }
+                    perform(
+                        getString(R.string.working_renaming, live.session.name),
+                        getString(R.string.action_unanswered_rename, host.name, live.session.name),
+                        SessionAction.renameArguments(live.session.id, live.window),
+                        listOf(name),
+                        admit = {
+                            val now = stream.state.value
+                            if (freshRow(now, live.window, live.session.id) != null) null else windowUnavailableReason(now, live.window)
+                        },
+                    )
+                })
         }
-        closingGroup?.let { group -> CloseDialog(group, host.name, onClose = { closingGroup = null; close(group) }, onDismiss = { closingGroup = null }) }
-        // созданная сессия открывается, как только каталог покажет её живой; не дождались за 10 с — говорим об этом
-        created?.let { id ->
+        closingGroup?.let { group ->
+            val closeLive = freshRow(state, group.window, group.id) != null
+            val closeUnavailable = if (closeLive) null else windowUnavailableReason(state, group.window)
+            CloseDialog(group, host.name, enabled = closeLive, unavailable = closeUnavailable,
+                onClose = { closingGroup = null; close(group) },
+                onDismiss = { closingGroup = null })
+        }
+        // созданная сессия открывается, только если на момент эффекта свежий stream.state.value всё ещё держит её в её окне
+        created?.let { (win, id) ->
             WorkingDialog(stringResource(R.string.working_creating))
-            val item = state.rows.firstOrNull { it is SessionRow.Item && it.session.id.equals(id, ignoreCase = true) && it.session.openable } as? SessionRow.Item
-            LaunchedEffect(item != null) { if (item != null) { created = null; onOpen(item, null) } }
-            LaunchedEffect(id) { kotlinx.coroutines.delay(10_000); if (created == id) { created = null; outcome = getString(R.string.action_not_yet) } }
+            LaunchedEffect(state, win, id) {
+                if (freshRow(state, win, id)?.session?.openable != true) return@LaunchedEffect
+                beforeNavigationEffect?.invoke("created", true)
+                val cur = stream.state.value
+                val live = freshRow(cur, win, id)?.takeIf { it.session.openable } ?: return@LaunchedEffect
+                created = null
+                onOpen(live, null)
+            }
+            LaunchedEffect(win, id) { kotlinx.coroutines.delay(10_000); if (created == (win to id)) { created = null; outcome = getString(R.string.action_not_yet) } }
         }
         working?.let { WorkingDialog(it) }
         outcome?.let { OutcomeDialog(host.name, it) { outcome = null } }
-        // из уведомления: как только сессия появится в списке — её вопрос или терминал
-        var focusDone by remember(focus) { mutableStateOf(focus == null) }
-        if (!focusDone) {
-            val target = state.rows.firstOrNull { it is SessionRow.Item && it.session.id == focus } as? SessionRow.Item
-            if (target != null) LaunchedEffect(target.session.id) {
-                focusDone = true
-                if (target.session.question != null) asking = target.session.id
-                else target.session.notOpening(host.name)?.let { outcome = it.get(this@MainActivity) } ?: onOpen(target, null)
-            } else if (state.fresh) LaunchedEffect(Unit) {
-                // окна мака приходят по одному: сессия может быть в том, что ещё не дошло
-                kotlinx.coroutines.delay(3_000)
-                focusDone = true; outcome = getString(R.string.session_not_listed)
+        // из уведомления: перепроверяем stream.state.value внутри эффекта; legacy без окна ждёт полного свежего списка и уникального совпадения
+        var focusDone by remember(focus, focusWindow) { mutableStateOf(focus == null) }
+        if (!focusDone && focus != null) {
+            LaunchedEffect(state, focus, focusWindow) {
+                if (focusWindow != null) {
+                    val composedFresh = freshRow(state, focusWindow, focus) != null
+                    val composedUnlisted = state.listed && state.listedWindows.none { it.id.equals(focusWindow, ignoreCase = true) }
+                    val composedCheckedEmpty = isWindowFresh(state, focusWindow) && !composedFresh
+                    if (!composedFresh && !composedUnlisted && !composedCheckedEmpty) return@LaunchedEffect
+                    beforeNavigationEffect?.invoke("notification", composedFresh)
+                }
+                val cur = stream.state.value
+                if (focusWindow != null) {
+                    val live = freshRow(cur, focusWindow, focus)
+                    val windowUnlisted = cur.listed && cur.listedWindows.none { it.id.equals(focusWindow, ignoreCase = true) }
+                    val windowCheckedEmpty = isWindowFresh(cur, focusWindow) && live == null
+                    when {
+                        live != null -> {
+                            focusDone = true
+                            if (live.session.question != null) { asking = live.window to live.session.id; note = null }
+                            else live.session.notOpening(host.name)?.let { outcome = it.get(this@MainActivity) } ?: onOpen(live, null)
+                        }
+                        windowUnlisted || windowCheckedEmpty -> {
+                            focusDone = true
+                            outcome = getString(R.string.session_not_listed)
+                        }
+                    }
+                } else if (cur.status == CatalogStream.Status.Live && cur.fresh) {
+                    val matches = cur.rows.filterIsInstance<SessionRow.Item>()
+                        .filter { !it.stale && it.session.id.equals(focus, ignoreCase = true) }
+                        .distinctBy { it.window.uppercase() to it.session.id.uppercase() }
+                    focusDone = true
+                    when (matches.size) {
+                        0 -> outcome = getString(R.string.session_not_listed)
+                        1 -> {
+                            val live = matches.single()
+                            if (live.session.question != null) { asking = live.window to live.session.id; note = null }
+                            else live.session.notOpening(host.name)?.let { outcome = it.get(this@MainActivity) } ?: onOpen(live, null)
+                        }
+                        else -> {} // неоднозначный legacy-тап (одинаковый id в нескольких окнах): остаёмся на списке
+                    }
+                }
             }
         }
-        val row = asking?.let { id -> state.rows.firstOrNull { it is SessionRow.Item && it.session.id == id } as? SessionRow.Item }
-        val question = row?.session?.question
-        if (asking != null && question == null && !busy) {
-            // вопрос ушёл из каталога: ответили, вернули Claude или истёк
-            LaunchedEffect(asking) {
+        val askingRow = asking?.let { (win, id) ->
+            state.rows.firstOrNull {
+                it is SessionRow.Item &&
+                    it.window.equals(win, ignoreCase = true) &&
+                    it.session.id.equals(id, ignoreCase = true)
+            } as? SessionRow.Item
+        }
+        val askingWindowLive = asking?.let { (win, _) -> isWindowFresh(state, win) } == true
+        val askingWindowUnlisted = asking?.let { (win, _) ->
+            state.listed && state.listedWindows.none { it.id.equals(win, ignoreCase = true) }
+        } == true
+        val question = askingRow?.session?.question
+        if (asking != null && !busy && ((askingWindowLive && question == null) || askingWindowUnlisted)) {
+            // вопрос ушёл из свежего каталога или его окно закрылось: ответили, вернули Claude или истёк
+            LaunchedEffect(asking, askingWindowLive, askingWindowUnlisted) {
                 if (note == null) Toast.makeText(context, context.getString(R.string.question_gone), Toast.LENGTH_SHORT).show()
                 asking = null
             }
@@ -819,29 +1041,66 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         // следующий шаг AskUserQuestion — новый ask: старая подпись к нему не относится
         val askId = question?.ask?.get("id")?.toString()
         LaunchedEffect(askId) { if (!busy) note = null }
-        if (row != null && question != null) QuestionCard(
-            session = row.session.name, question = question, busy = busy, note = note,
-            onAnswer = { _, answer ->
-                busy = true; note = null
-                thread {
-                    val outcome = runCatching {
-                        val c = HostLogin.open(host)
-                        try { c.answerQuestion(question.pane, answer) } finally { c.close() }
-                    }.getOrElse { AnswerOutcome.Unknown(UiText.from(it)) }
-                    runOnUiThread {
-                        busy = false
-                        when (outcome) {
-                            AnswerOutcome.Accepted -> { note = getString(R.string.answer_sent); Toast.makeText(context, getString(R.string.answer_sent), Toast.LENGTH_SHORT).show() }
-                            AnswerOutcome.Ended -> { note = getString(R.string.answer_ended) }
-                            AnswerOutcome.Misfit -> note = getString(R.string.answer_misfit)
-                            is AnswerOutcome.Unknown -> note = getString(R.string.answer_unknown, outcome.reason.get(this@MainActivity))
+        if (askingRow != null && question != null) {
+            val unavailable = if (askingWindowLive) null else windowUnavailableReason(state, askingRow.window)
+            QuestionCard(
+                session = askingRow.session.name, question = question, busy = busy, note = note,
+                live = askingWindowLive, unavailable = unavailable,
+                onAnswer = { _, answer ->
+                    val cur = stream.state.value
+                    val liveRow = freshRow(cur, askingRow.window, askingRow.session.id)
+                    val liveQ = liveRow?.session?.question
+                    if (liveQ == null || liveQ.pane != question.pane || liveQ.ask["id"] != question.ask["id"]) {
+                        note = windowUnavailableReason(cur, askingRow.window)
+                        return@QuestionCard
+                    }
+                    val checkQuestion: () -> String? = {
+                        val curCheck = stream.state.value
+                        val freshCheck = freshRow(curCheck, askingRow.window, askingRow.session.id)
+                        val qCheck = freshCheck?.session?.question
+                        if (qCheck != null && qCheck.pane == question.pane && qCheck.ask["id"] == question.ask["id"]) null
+                        else windowUnavailableReason(curCheck, askingRow.window)
+                    }
+                    checkQuestion()?.let { note = it; return@QuestionCard }
+                    busy = true; note = null
+                    thread {
+                        val answerOutcome = try {
+                            val c = HostLogin.open(host)
+                            try {
+                                // Проверяем свежесть и идентичность вопроса после входа, перед EXEC и перед записью ответа в stdin
+                                checkQuestion()?.let { throw dev.agdroid.ssh.CommandDenied(it) }
+                                c.answerQuestion(question.pane, answer, beforeExec = checkQuestion, beforeStdin = checkQuestion)
+                            } finally { c.close() }
+                        } catch (denied: dev.agdroid.ssh.CommandDenied) {
+                            runOnUiThread { busy = false; note = denied.reason }
+                            return@thread
+                        } catch (e: Exception) {
+                            AnswerOutcome.Unknown(UiText.from(e))
+                        }
+                        runOnUiThread {
+                            busy = false
+                            when (answerOutcome) {
+                                AnswerOutcome.Accepted -> { note = getString(R.string.answer_sent); Toast.makeText(context, getString(R.string.answer_sent), Toast.LENGTH_SHORT).show() }
+                                AnswerOutcome.Ended -> { note = getString(R.string.answer_ended) }
+                                AnswerOutcome.Misfit -> note = getString(R.string.answer_misfit)
+                                is AnswerOutcome.Unknown -> note = getString(R.string.answer_unknown, answerOutcome.reason.get(this@MainActivity))
+                            }
                         }
                     }
-                }
-            },
-            onOpenSession = { asking = null; open(row, null) },
-            onDismiss = { asking = null },
-        )
+                },
+                onOpenSession = {
+                    val cur = stream.state.value
+                    val liveRow = freshRow(cur, askingRow.window, askingRow.session.id)
+                    if (liveRow == null) {
+                        note = windowUnavailableReason(cur, askingRow.window)
+                    } else {
+                        asking = null
+                        open(liveRow, null)
+                    }
+                },
+                onDismiss = { asking = null },
+            )
+        }
         // имя хоста живёт только на телефоне (на iPhone оно задаётся при добавлении): мак об этом не знает
         if (renamingHost) HostNameDialog(host.name, onDismiss = { renamingHost = false }, onSave = { renamingHost = false; onRenamed(host.copy(name = it.ifEmpty { Host.nameAt(host.address) })) })
         if (confirmForget) AlertDialog(

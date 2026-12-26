@@ -18,16 +18,18 @@ import kotlin.concurrent.thread
 fun HostConnection.pageAttach(session: String): PageAttach.Result = pageClaim(PageAttach.args(session))
 
 /** Захват страницы по разовой команде [args] (`page-attach` строки или `sidebar panel attach` окна). */
-fun HostConnection.pageClaim(args: String): PageAttach.Result = try {
-    val r = run(Remote.agtermctl(args))
+fun HostConnection.pageClaim(args: String, beforeExec: (() -> String?)? = null): PageAttach.Result = try {
+    val r = run(Remote.agtermctl(args), beforeExec = beforeExec)
     PageAttach.parse(r.status, r.stdout)
+} catch (e: CommandDenied) {
+    throw e
 } catch (e: Exception) {
     PageAttach.Result.NoAnswer
 }
 
-/** Канал файлов страницы по токену: `exec agtermctl session overlay page-serve <token>`, без pty (04 §4.1). */
-fun HostConnection.pageServe(token: String, onClosed: () -> Unit = {}): PageServeClient =
-    PageServeClient(open(Remote.agtermctl("session overlay page-serve ${Remote.shQuote(token)}")), onClosed)
+/** Канал файлов страницы по токену: `exec agtermctl session overlay page-serve <token>`, без pty (04 §4.1). [beforeExec] отменяет exec до траты токена. */
+fun HostConnection.pageServe(token: String, beforeExec: (() -> String?)? = null, onClosed: () -> Unit = {}): PageServeClient =
+    PageServeClient(open(Remote.agtermctl("session overlay page-serve ${Remote.shQuote(token)}"), beforeExec = beforeExec), onClosed)
 
 /**
  * Клиент канала `page-serve`: [fetch] просит файл по абсолютному пути на маке и ждёт ответ целиком.
@@ -107,19 +109,34 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
 
     /**
      * Запрос страницы к маку (`bridge`): ответ мака строкой JSON; [Failed] — отказ мака (`failure`) или обрыв.
-     * Ответ может ждать человека на маке (`ask.open`), поэтому срок долгий; отмены у bridge нет.
+     * [beforeSend] проверяется до ожидания слота, после захвата одного из 8 слотов и внутри монитора записи.
      */
-    fun bridge(request: String, timeoutMs: Long = BRIDGE_TIMEOUT_MS): String =
-        request(timeoutMs, bridges, cancel = false) { id -> PageServeFrame.bridge(id, request) }.reply ?: throw Failed("no reply")
+    fun bridge(request: String, timeoutMs: Long = BRIDGE_TIMEOUT_MS, beforeSend: (() -> String?)? = null): String =
+        request(timeoutMs, bridges, cancel = false, beforeSend = beforeSend) { id -> PageServeFrame.bridge(id, request) }
+            .reply ?: throw Failed("no reply")
 
-    private fun request(timeoutMs: Long, slots: Semaphore = inFlight, cancel: Boolean = true, frame: (Int) -> String): Pending {
+    private fun request(
+        timeoutMs: Long,
+        slots: Semaphore = inFlight,
+        cancel: Boolean = true,
+        beforeSend: (() -> String?)? = null,
+        frame: (Int) -> String,
+    ): Pending {
         if (closed) throw Failed("channel closed")
+        beforeSend?.invoke()?.let { throw Failed(it) }
         if (!slots.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) throw Failed("timeout")
         try {
+            if (closed) throw Failed("channel closed")
+            beforeSend?.invoke()?.let { throw Failed(it) }
             val id = nextId.getAndIncrement()
             val p = Pending()
             pending[id] = p
-            send(frame(id))
+            try {
+                send(frame(id), beforeSend)
+            } catch (e: Throwable) {
+                pending.remove(id)
+                throw e
+            }
             if (!p.done.await(timeoutMs, TimeUnit.MILLISECONDS)) {
                 pending.remove(id)
                 if (cancel) runCatching { send(PageServeFrame.cancel(id)) }
@@ -130,7 +147,12 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
         } finally { slots.release() }
     }
 
-    private fun send(line: String) = synchronized(out) { out.write((line + "\n").toByteArray()); out.flush() }
+    private fun send(line: String, beforeSend: (() -> String?)? = null) = synchronized(out) {
+        if (closed) throw Failed("channel closed")
+        beforeSend?.invoke()?.let { throw Failed(it) }
+        out.write((line + "\n").toByteArray())
+        out.flush()
+    }
 
     override fun close() { closed = true; runCatching { session.close() } }
 

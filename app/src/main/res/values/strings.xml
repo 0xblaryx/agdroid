@@ -87,6 +87,9 @@
     <string name="more">More</string>
     <string name="refresh">Refresh</string>
     <string name="sessions_none">No open sessions on the Mac</string>
+    <string name="sessions_no_windows">No open windows</string>
+    <string name="sessions_no_windows_sub">Open a window on %1$s to see its sessions here.</string>
+    <string name="window_loading">Loading %1$s…</string>
     <string name="search_nothing">Nothing found for “%1$s”</string>
     <string name="banner_connecting">Connecting…</string>
     <string name="banner_retrying">No connection: %1$s. Sessions keep running on the Mac; I will retry.</string>
@@ -260,6 +263,7 @@
     <string name="new_session_window">Window</string>
     <string name="new_session_no_windows">No open windows on the Mac. Open one there to start a session.</string>
     <string name="new_session_loading">Loading workspaces…</string>
+    <string name="new_session_window_unavailable">The selected window is catching up. Wait a moment or pick another window.</string>
     <string name="workspace_name">Workspace name</string>
     <string name="workspace_root">Top-Level Sessions</string>
     <string name="session_rename">Rename…</string>

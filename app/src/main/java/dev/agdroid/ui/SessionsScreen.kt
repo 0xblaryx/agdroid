@@ -66,6 +66,7 @@ import androidx.compose.material.icons.outlined.ViewAgenda
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
@@ -90,6 +91,8 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -215,6 +218,12 @@ fun visibleRows(rows: List<SessionRow>, query: String, folded: Set<String>, cuto
             header?.let { out += it }; header = null
             out += item
         }
+        is SessionRow.Loading -> {
+            if (windowFolded) continue
+            window?.let { out += it }; window = null
+            header?.let { out += it }; header = null
+            out += r
+        }
     }
     return out
 }
@@ -235,6 +244,7 @@ fun SessionsScreen(
     /** Срок ([preset]) или режим ([wake]) snooze строки; меняется snooze владельца (своей или родителя). */
     onSnooze: (SessionRow.Item, String?, dev.agdroid.core.SnoozeWake?) -> Unit = { _, _, _ -> },
     onNewSession: (() -> Unit)? = null,
+    canCreateSession: Boolean = !state.noOpenWindows && state.status == CatalogStream.Status.Live,
     /** Пункт меню строки «открыть в другом размере» (iOS #1301): его надпись и действие; null — пункта нет. */
     otherSize: Int? = null,
     onOpenOtherSize: (SessionRow.Item) -> Unit = {},
@@ -327,27 +337,52 @@ fun SessionsScreen(
         },
         // док панелей в нижней панели: кнопка «Новая сессия» встаёт над ним, а не на нём
         bottomBar = {
-            val tabs = if (sidebarPanels && panelLink != null && state.status is CatalogStream.Status.Live) dev.agdroid.core.Panels.tabs(state.windows) else emptyList()
+            val allowPanels = sidebarPanels && panelLink != null && state.status !is CatalogStream.Status.Refused && !state.noOpenWindows
+            val tabs = if (allowPanels) dev.agdroid.core.Panels.tabs(state.catalogs) else emptyList()
             var panelTab by remember { mutableStateOf(initialPanelTab) }
             var panelFolded by remember { mutableStateOf(initialPanelFolded) }
-            // окна, которого мак больше не показывает, нет и среди вкладок
-            LaunchedEffect(state.windows.map { it.first.id }) {
-                if (panelTab != null && state.windows.isNotEmpty() && state.windows.none { it.first.id.equals(panelTab, ignoreCase = true) }) {
+            // окна, которого мак больше не показывает в актуальном списке, нет и среди вкладок
+            LaunchedEffect(state.listed, state.listedWindows.map { it.id }) {
+                if (panelTab != null && state.listed && state.listedWindows.none { it.id.equals(panelTab, ignoreCase = true) }) {
                     panelTab = null; onPanelTab(null)
                 }
             }
-            dev.agdroid.core.Panels.shown(tabs, panelTab, emptySet())?.let { shown ->
-                PanelDock(tabs, shown, named = state.windows.size > 1, folded = panelFolded, live = true, hidden = searching,
+            dev.agdroid.core.Panels.shown(tabs, panelTab, state.pendingWindows)?.let { shown ->
+                val panelLive = state.status is CatalogStream.Status.Live && state.isFresh(shown.window)
+                PanelDock(tabs, shown, named = state.listedWindows.size > 1, folded = panelFolded, live = panelLive, hidden = searching,
                     onToggle = { panelFolded = !panelFolded; onPanelFolded(panelFolded) },
                     onChoose = { panelTab = it; onPanelTab(it) },
-                    onCommand = onPanelCommand?.let { cmd -> { verb: String -> cmd(verb, shown) } },
+                    onCommand = if (panelLive) onPanelCommand?.let { cmd -> { verb: String -> cmd(verb, shown) } } else null,
                     link = panelLink!!)
             }
         },
         floatingActionButton = {
-            if (onNewSession != null) androidx.compose.material3.ExtendedFloatingActionButton(onClick = onNewSession,
-                icon = { Icon(Icons.Outlined.Add, null) }, text = { Text(stringResource(R.string.new_session)) },
-                modifier = Modifier.testTag("sessions-new"))
+            if (onNewSession != null) {
+                if (canCreateSession) {
+                    androidx.compose.material3.ExtendedFloatingActionButton(
+                        onClick = onNewSession,
+                        icon = { Icon(Icons.Outlined.Add, null) },
+                        text = { Text(stringResource(R.string.new_session)) },
+                        modifier = Modifier.testTag("sessions-new"),
+                    )
+                } else {
+                    Surface(
+                        shape = FloatingActionButtonDefaults.extendedFabShape,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f),
+                        contentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
+                        modifier = Modifier.heightIn(min = 56.dp).semantics(mergeDescendants = true) { disabled() }.testTag("sessions-new"),
+                    ) {
+                        Row(
+                            Modifier.padding(start = 16.dp, end = 20.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(Icons.Outlined.Add, null)
+                            Text(stringResource(R.string.new_session), style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+            }
         },
     ) { inner ->
         PullToRefreshBox(isRefreshing = false, onRefresh = onRetry, modifier = Modifier.padding(inner).fillMaxSize()) {
@@ -380,16 +415,30 @@ fun SessionsScreen(
                     }
                 }
                 // сессии этих окон не показаны: без причины их сочли бы закрытыми (iOS SessionsView `sessions-refusal`)
+                val totalWindows = maxOf(state.listedWindows.size, state.windows.size + state.refused.size)
                 items(state.refused, key = { "refused:${it.first.id}" }) { (window, reason) ->
                     val text = reason.get(LocalContext.current)
-                    Text(if (state.windows.size + state.refused.size > 1) "${window.name}: $text" else text,
+                    Text(if (totalWindows > 1) "${window.name}: $text" else text,
                         Modifier.padding(16.dp).testTag("window-refused"), color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if (state.status == CatalogStream.Status.Live && state.rows.none { it is SessionRow.Item }) {
-                    if (state.loading) item {
-                        Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { androidx.compose.material3.CircularProgressIndicator() }
+                if (state.noOpenWindows) {
+                    item {
+                        Column(Modifier.fillMaxWidth().padding(24.dp).testTag("sessions-no-windows"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(stringResource(R.string.sessions_no_windows), style = MaterialTheme.typography.titleMedium)
+                            Text(stringResource(R.string.sessions_no_windows_sub, title), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
-                    else if (state.refused.isEmpty()) item { Text(stringResource(R.string.sessions_none), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                } else if (state.status == CatalogStream.Status.Live && state.rows.none { it is SessionRow.Item }) {
+                    if (state.loading) {
+                        if (rows.none { it is SessionRow.Loading }) item {
+                            Box(Modifier.fillMaxWidth().padding(24.dp).testTag("sessions-loading"), contentAlignment = Alignment.Center) {
+                                androidx.compose.material3.CircularProgressIndicator()
+                            }
+                        }
+                    } else if (state.refused.isEmpty()) item {
+                        Text(stringResource(R.string.sessions_none), Modifier.padding(16.dp).testTag("sessions-none"),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
                 if (query.isNotBlank() && rows.none { it is SessionRow.Item }) {
                     item { Text(stringResource(R.string.search_nothing, query), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -410,23 +459,46 @@ fun SessionsScreen(
                             }
                             val isFolded = if (row.kind == SessionRow.Kind.SNOOZED) key !in folded else key in folded
                             val narrowing = query.isNotBlank() || cutoff != null || flaggedOnly
-                            SectionHeader(row, isFolded, foldable = !(narrowing && row.kind != SessionRow.Kind.WORKSPACE), fresh = state.fresh) {
+                            val headerLive = state.status == CatalogStream.Status.Live && !row.stale && (state.listed || state.fresh)
+                            val foldable = when (row.kind) {
+                                SessionRow.Kind.WORKSPACE -> headerLive
+                                SessionRow.Kind.WINDOW -> !narrowing && headerLive
+                                else -> !narrowing
+                            }
+                            SectionHeader(row, isFolded, foldable = foldable, fresh = headerLive) {
                                 folded = if (key in folded) folded - key else folded + key
                                 onFolded(folded - SNOOZED_OPEN)
+                            }
+                        }
+                        is SessionRow.Loading -> {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 12.dp)
+                                    .testTag("window-loading:${row.window}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                androidx.compose.material3.CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Text(
+                                    if (row.title.isNotBlank()) stringResource(R.string.window_loading, row.title)
+                                    else stringResource(R.string.sessions_connecting),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
                             }
                         }
                         is SessionRow.Item -> {
                             val section = sectionOf(rows, i)?.kind
                             val needs = section == SessionRow.Kind.NEEDS_YOU
+                            val rowLive = state.status == CatalogStream.Status.Live && !row.stale && (state.listed || state.fresh)
                             // под Flagged отмечены все строки: без флажка, как на маке; «Ждут вас» свой держит
                             SessionItem(row, needs, groups[i], onOpen, onQuestion, plainIcon = flaggedOnly && !needs,
-                                actions = rowActions(row), onAction = { onRowAction(it, row) },
+                                actions = if (rowLive) rowActions(row) else emptyList(), onAction = { onRowAction(it, row) },
                                 snoozedAt = if (section == SessionRow.Kind.SNOOZED) now / 1000.0 else null,
                                 changedSince = cutoff, nowMs = now,
                                 onSnooze = { preset, wake -> onSnooze(row, preset, wake) },
                                 // терминальная, живая, из свежего каталога (iOS `sizable`)
-                                otherSize = otherSize?.takeIf { row.session.openable && state.fresh }, onOtherSize = { onOpenOtherSize(row) },
-                                fresh = state.fresh)
+                                otherSize = otherSize?.takeIf { row.session.openable && rowLive }, onOtherSize = { onOpenOtherSize(row) },
+                                fresh = rowLive)
                         }
                     }
                 }
@@ -483,7 +555,8 @@ private fun SectionHeader(h: SessionRow.Header, folded: Boolean, foldable: Boole
             modifier = Modifier.padding(start = 28.dp, top = 12.dp, bottom = 6.dp),
         )
         SessionRow.Kind.WINDOW -> Row(
-            Modifier.fillMaxWidth().clickable(enabled = foldable, onClick = onToggle).padding(start = 16.dp, end = 24.dp, top = 20.dp, bottom = 4.dp)
+            Modifier.fillMaxWidth().alpha(if (fresh) 1f else 0.5f).clickable(enabled = foldable, onClick = onToggle)
+                .padding(start = 16.dp, end = 24.dp, top = 20.dp, bottom = 4.dp)
                 .testTag("window:${h.key}"),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -499,7 +572,8 @@ private fun SectionHeader(h: SessionRow.Header, folded: Boolean, foldable: Boole
                 Modifier.size(20.dp).rotate(if (folded) -90f else 0f), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         SessionRow.Kind.WORKSPACE -> Row(
-            Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(start = 28.dp, end = 24.dp, top = 12.dp, bottom = 6.dp).testTag("workspace:${h.title}"),
+            Modifier.fillMaxWidth().alpha(if (fresh) 1f else 0.5f).clickable(enabled = foldable, onClick = onToggle)
+                .padding(start = 28.dp, end = 24.dp, top = 12.dp, bottom = 6.dp).testTag("workspace:${h.title}"),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val tint = tintColor(h.tint)
@@ -534,6 +608,13 @@ private fun SessionItem(row: SessionRow.Item, needs: Boolean, group: Pair<Int, I
     var menu by remember { mutableStateOf(false) }
     // подменю: сроки snooze или режим пробуждения — на месте основного меню, как вложенное меню Material
     var sub by remember { mutableStateOf<RowAction?>(null) }
+    var subOwner by remember { mutableStateOf<String?>(null) }
+    val currentOwner = row.snooze?.owner
+    val subValid = sub == null ||
+        (currentOwner == null && subOwner == null) ||
+        (currentOwner != null && subOwner != null && currentOwner.equals(subOwner, ignoreCase = true))
+    // Как только окно теряет свежесть или у открытого подменю Snooze/Wake меняется владелец, меню сразу закрывается
+    LaunchedEffect(fresh, subValid) { if (!fresh || !subValid) { menu = false; sub = null } }
     val parent = row.snooze != null && !row.snooze.owner.equals(row.session.id, ignoreCase = true)
     // меню привязано к точке нажатия, а не ко всей строке: строка во всю ширину прижимала его к краю экрана,
     // а от точки Compose открывает меню вправо или, если не помещается, влево от пальца
@@ -545,19 +626,22 @@ private fun SessionItem(row: SessionRow.Item, needs: Boolean, group: Pair<Int, I
         changedSince = changedSince, nowMs = nowMs, fresh = fresh)
     // долгое нажатие: действия с сессией на маке (iOS contextMenu)
     Box(Modifier.offset { IntOffset(press.x.toInt(), press.y.toInt()) }) {
-    DropdownMenu(menu, { menu = false }) {
+    DropdownMenu(menu && fresh && subValid, { menu = false; sub = null }) {
         when (sub) {
             RowAction.SNOOZE -> dev.agdroid.core.Snooze.PRESETS.forEach { preset ->
-                DropdownMenuItem(text = { Text(stringResource(presetLabel(preset))) }, onClick = { menu = false; onSnooze(preset, null) },
+                DropdownMenuItem(text = { Text(stringResource(presetLabel(preset))) }, enabled = fresh && subValid,
+                    onClick = { menu = false; val ok = fresh && subValid; sub = null; if (ok) onSnooze(preset, null) },
                     modifier = Modifier.testTag("snooze:$preset"))
             }
             RowAction.WAKE_MODE -> dev.agdroid.core.SnoozeWake.entries.forEach { mode ->
-                DropdownMenuItem(text = { Text(stringResource(wakeLabel(mode))) }, onClick = { menu = false; onSnooze(null, mode) },
+                DropdownMenuItem(text = { Text(stringResource(wakeLabel(mode))) }, enabled = fresh && subValid,
+                    onClick = { menu = false; val ok = fresh && subValid; sub = null; if (ok) onSnooze(null, mode) },
                     leadingIcon = { androidx.compose.material3.RadioButton(row.snooze?.mode == mode, null) }, modifier = Modifier.testTag("wake:$mode"))
             }
             else -> {
               otherSize?.let { label ->
-                DropdownMenuItem(text = { Text(stringResource(label)) }, onClick = { menu = false; onOtherSize() }, modifier = Modifier.testTag("row-other-size"),
+                DropdownMenuItem(text = { Text(stringResource(label)) }, enabled = fresh,
+                    onClick = { menu = false; if (fresh) onOtherSize() }, modifier = Modifier.testTag("row-other-size"),
                     leadingIcon = { Icon(if (label == R.string.open_phone_size_once) Icons.Outlined.CloseFullscreen else Icons.Outlined.OpenInFull, null) })
                 if (actions.isNotEmpty()) androidx.compose.material3.HorizontalDivider()
               }
@@ -576,7 +660,8 @@ private fun SessionItem(row: SessionRow.Item, needs: Boolean, group: Pair<Int, I
                     }), color = if (a == RowAction.CLOSE) MaterialTheme.colorScheme.error else androidx.compose.ui.graphics.Color.Unspecified) },
                     leadingIcon = { Icon(rowActionIcon(a), null, tint = if (a == RowAction.CLOSE) MaterialTheme.colorScheme.error else androidx.compose.material3.LocalContentColor.current) },
                     trailingIcon = if (submenu) ({ Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null) }) else null,
-                    onClick = { if (submenu) sub = a else { menu = false; onAction(a) } },
+                    enabled = fresh,
+                    onClick = { if (!fresh) { menu = false; sub = null } else if (submenu) { subOwner = row.snooze?.owner; sub = a } else { menu = false; onAction(a) } },
                     modifier = Modifier.testTag("row-action:$a"),
                 )
               }
@@ -651,10 +736,13 @@ private fun SessionItemRow(row: SessionRow.Item, needs: Boolean, group: Pair<Int
     Row(
         Modifier
             .groupedItem(group.first, group.second, dividerInset = 48.dp)
+            .alpha(if (fresh) 1f else 0.5f)
             .background(if (needs) StatusColors.blocked.copy(alpha = 0.12f) else Color.Transparent)
             // сессия с удержанным вопросом открывает карточку, а не терминал: открытие панели вернуло бы вопрос в Claude
-            // бледная строка тоже нажимается: экран скажет, почему сессия не открылась
-            .combinedClickable(onLongClick = onLongClick) { if (s.question != null) onQuestion(row) else onOpen(row) }
+            // бледная строка в свежем каталоге нажимается; кэшированная (fresh == false) приглушена и неактивна (iOS `live`)
+            .combinedClickable(enabled = fresh, onLongClick = if (fresh) onLongClick else null) {
+                if (s.question != null) onQuestion(row) else onOpen(row)
+            }
             .heightIn(min = 48.dp)
             .padding(start = 16.dp + (row.indent * 20).dp, end = 16.dp, top = 10.dp, bottom = 10.dp)
             .testTag("session:${s.id}"),
@@ -722,5 +810,6 @@ private fun rowKey(rows: List<SessionRow>, index: Int, row: SessionRow): String 
     return when (row) {
         is SessionRow.Header -> "h:${row.kind}:${row.title}:$index"
         is SessionRow.Item -> "s:$section:${row.window}:${row.session.id}"
+        is SessionRow.Loading -> "l:${row.window}"
     }
 }

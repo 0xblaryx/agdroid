@@ -5,13 +5,21 @@ package dev.agdroid.core
  * в порядке окон мака. Панель, которую мак отдать не может, остаётся вкладкой с его причиной вместо страницы.
  */
 object Panels {
-    data class Tab(val window: String, val name: String, val panel: CatalogPanel)
+    data class Tab(val window: String, val name: String, val panel: CatalogPanel, val admissionId: Long = 0L)
 
     /** Доля высоты списка, выше которой страница не растёт, как у колонки мака (`SidebarPanel.maxShare`). */
     const val MAX_SHARE = 0.4f
 
     fun tabs(windows: List<Pair<MacFeed.Window, CatalogSnapshot>>): List<Tab> =
         windows.mapNotNull { (w, snap) -> snap.panel?.let { Tab(w.id, w.name.ifBlank { it.title }, it) } }
+
+    /** Вкладки панелей по состоянию окон: окно в отказе вкладку не даёт (iOS `SessionsView.panelTabs`). */
+    @JvmName("tabsFromCatalogs")
+    fun tabs(catalogs: List<MacFeed.WindowCatalog>): List<Tab> =
+        catalogs.mapNotNull { c ->
+            if (c.refusal != null) null
+            else c.snapshot?.panel?.let { Tab(c.window.id, c.window.name.ifBlank { it.title }, it, admissionId = c.admissionId) }
+        }
 
     /**
      * Выбранная на телефоне вкладка, а пока у её окна панели нет — первая. Выбранное окно, чей первый каталог ещё не пришёл,

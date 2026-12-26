@@ -8,6 +8,7 @@ import com.trilead.ssh2.Connection
 import com.trilead.ssh2.ServerHostKeyVerifier
 import com.trilead.ssh2.Session
 import com.trilead.ssh2.auth.SignatureProxy
+import com.trilead.ssh2.transport.TransportManager
 import dev.agdroid.core.Remote
 import java.io.IOException
 import java.util.Base64
@@ -24,15 +25,25 @@ sealed interface HostCheck {
 /** [presented] — отпечаток ключа, что показал хост сейчас (`SHA256:…`). */
 class HostKeyMismatch(override val text: UiText, val presented: String = "") : IOException(text.toString()), HasUiText
 class KeyRefused : IOException("phone key refused"), HasUiText { override val text = UiText.of(R.string.key_refused) }
+/** Команда отклонена на телефоне до отправки (потеряна свежесть окна/вопроса); отличие от неопределённой доставки. */
+class CommandDenied(val reason: String) : IOException(reason)
 
 /**
  * Одно ssh-соединение с маком; на каждую команду свой канал (docs/protocol/01 §1).
  * Ключ предлагается ровно один раз и только publickey: повторные отказы OpenSSH наказывает блокировкой.
  */
-class HostConnection private constructor(private val conn: Connection, val hostKey: String) : AutoCloseable {
+class HostConnection private constructor(
+    private val conn: Connection,
+    val hostKey: String,
+    private val transport: TransportManager? = extractTransport(conn),
+) : AutoCloseable {
 
     companion object {
         private const val CONNECT_TIMEOUT_MS = 10_000
+
+        private fun extractTransport(conn: Connection): TransportManager? = runCatching {
+            Connection::class.java.getDeclaredField("tm").apply { isAccessible = true }.get(conn) as? TransportManager
+        }.getOrNull()
 
         fun open(host: String, port: Int, user: String, check: HostCheck, auth: Auth): HostConnection {
             val conn = Connection(host, port)
@@ -83,12 +94,27 @@ class HostConnection private constructor(private val conn: Connection, val hostK
 
     class Result(val status: Int?, val stdout: String, val stderr: String)
 
-    /** Разовая команда без pty. stdin, если задан, отправляется целиком и закрывается (EOF). */
-    fun run(command: String, stdin: String? = null, timeoutMs: Long = 15_000): Result {
+    /**
+     * Разовая команда без pty. stdin, если задан, отправляется целиком и закрывается (EOF).
+     * [beforeExec] проверяется после CHANNEL_OPEN непосредственно перед execCommand;
+     * [beforeStdin] — после execCommand и получения stdin непосредственно перед записью полезной нагрузки.
+     */
+    fun run(
+        command: String,
+        stdin: String? = null,
+        timeoutMs: Long = 15_000,
+        beforeExec: (() -> String?)? = null,
+        beforeStdin: (() -> String?)? = null,
+    ): Result {
         val s = conn.openSession()
         try {
+            beforeExec?.invoke()?.let { throw CommandDenied(it) }
             s.execCommand(wire(command))
-            if (stdin != null) s.stdin.use { it.write(stdin.toByteArray()) } else s.stdin.close()
+            if (stdin != null) {
+                val out = s.stdin
+                beforeStdin?.invoke()?.let { throw CommandDenied(it) }
+                out.use { it.write(stdin.toByteArray()) }
+            } else s.stdin.close()
             val out = s.stdout.readBytes().toString(Charsets.UTF_8)
             val err = s.stderr.readBytes().toString(Charsets.UTF_8)
             s.waitForCondition(ChannelCondition.EXIT_STATUS, timeoutMs)
@@ -96,12 +122,18 @@ class HostConnection private constructor(private val conn: Connection, val hostK
         } finally { s.close() }
     }
 
-    /** Канал для потоков (каталог, события сессии) и для redeem с построчным ответом. */
-    fun open(command: String, pty: Pty? = null): Session {
+    /** Канал для потоков (каталог, события сессии, page-serve); [beforeExec] проверяется после CHANNEL_OPEN перед EXEC. */
+    fun open(command: String, pty: Pty? = null, beforeExec: (() -> String?)? = null): Session {
         val s = conn.openSession()
-        if (pty != null) s.requestPTY("xterm-256color", pty.cols, pty.rows, 0, 0, null)
-        s.execCommand(wire(command))
-        return s
+        try {
+            beforeExec?.invoke()?.let { throw CommandDenied(it) }
+            if (pty != null) s.requestPTY("xterm-256color", pty.cols, pty.rows, 0, 0, null)
+            s.execCommand(wire(command))
+            return s
+        } catch (e: Throwable) {
+            runCatching { s.close() }
+            throw e
+        }
     }
 
     data class Pty(val cols: Int, val rows: Int)
@@ -120,6 +152,15 @@ class HostConnection private constructor(private val conn: Connection, val hostK
             override val output = f.outputStream
             override fun close() { runCatching { f.close() } }
         }
+    }
+
+    /**
+     * Немедленно обрывает нижележащий транспорт (`TransportManager.close(..., false)`), не дожидаясь монитора
+     * `Connection` (который в sshlib удерживается во время `CHANNEL_OPEN` или отправки). Затем вызывает [close].
+     */
+    fun abort() {
+        runCatching { transport?.close(IOException("aborted"), false) }
+        runCatching { conn.close() }
     }
 
     override fun close() = conn.close()

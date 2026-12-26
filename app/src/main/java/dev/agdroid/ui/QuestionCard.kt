@@ -83,12 +83,14 @@ fun QuestionCard(
     onAnswer: (button: String, answer: JsonObject) -> Unit,
     onOpenSession: () -> Unit,
     onDismiss: () -> Unit,
+    live: Boolean = true,
+    unavailable: String? = null,
 ) {
     val ask = PresentationAsk.of(question.ask)
     if (ask == null) {
         AlertDialog(onDismissRequest = onDismiss, title = { Text(stringResource(R.string.question_in, dev.agdroid.core.TextSymbols.plain(session))) },
-            text = { Text(stringResource(R.string.question_cannot_show)) },
-            confirmButton = { TextButton(onClick = onOpenSession) { Text(stringResource(R.string.open_session)) } },
+            text = { Text(unavailable ?: stringResource(R.string.question_cannot_show)) },
+            confirmButton = { TextButton(onClick = onOpenSession, enabled = live) { Text(stringResource(R.string.open_session)) } },
             dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.close)) } })
         return
     }
@@ -109,7 +111,7 @@ fun QuestionCard(
                     val head = listOfNotNull(dev.agdroid.core.TextSymbols.plain(session), ask.message?.let { stepLabel(it, of) }, left)
                     Text(head.joinToString(" · "), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f))
-                    TextButton(onClick = onOpenSession) { Text(stringResource(R.string.open_session)) }
+                    TextButton(onClick = onOpenSession, enabled = live, modifier = Modifier.testTag("question-open-session")) { Text(stringResource(R.string.open_session)) }
                 }
                 Text(ask.title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(bottom = 8.dp))
                 question.context?.takeIf { it.isNotBlank() }?.let { QuestionExcerpt(it) }
@@ -126,14 +128,18 @@ fun QuestionCard(
                     singleLine = ask.input.mode == "line", placeholder = { ask.input.placeholder?.let { Text(it) } })
                 val main = ask.buttons.firstOrNull { it.id != ask.cancelID }?.id
                 val why = main?.let(draft::problem)?.get(LocalContext.current)
+                unavailable?.let {
+                    Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.padding(top = 6.dp).testTag("question-unavailable"))
+                }
                 val status = note ?: if (busy) stringResource(R.string.sending) else why
-                status?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.tertiary,
+                status?.takeIf { it != unavailable }?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.tertiary,
                     modifier = Modifier.padding(top = 6.dp).testTag("question-note")) }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 4.dp))
                 Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
                     ask.buttons.forEach { b ->
-                        val enabled = !busy && draft.problem(b.id) == null
-                        val send = { draft.answer(b.id)?.let { onAnswer(b.id, it) }; Unit }
+                        val enabled = live && !busy && draft.problem(b.id) == null
+                        val send = { if (live) draft.answer(b.id)?.let { onAnswer(b.id, it) }; Unit }
                         if (b.id == ask.cancelID) OutlinedButton(onClick = send, enabled = enabled) { Text(buttonLabel(b.label)) }
                         else Button(onClick = send, enabled = enabled) { Text(buttonLabel(b.label)) }
                     }

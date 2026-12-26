@@ -62,6 +62,7 @@ class FakeMac : AutoCloseable {
     var redeemCalls = 0
     /** Подписка: что делать после ответа снапшотом (пусто — держать поток). */
     @Volatile var catalogOut: ((String) -> Unit)? = null
+    @Volatile var eofCatalog: (() -> Unit)? = null
     @Volatile var closeCatalog: (() -> Unit)? = null
     /** Attach: строки команд, размеры pty, принятый ввод, ручки для обрыва и выхода. */
     val attaches = CopyOnWriteArrayList<String>()
@@ -76,6 +77,13 @@ class FakeMac : AutoCloseable {
     @Volatile var presenceReply = """{"ok":true}"""
     val answers = CopyOnWriteArrayList<String>()
     @Volatile var answerReply = """{"ok":true}"""
+    /** Тестовые хуки для удержания реального SSH CHANNEL_OPEN (синхронно или асинхронно без блокировки NIO) и EXEC ответа. */
+    @Volatile var onChannelOpen: (() -> Unit)? = null
+    @Volatile var onChannelOpenAsync: ((complete: () -> Unit) -> Boolean)? = null
+    @Volatile var onAnswerExecStart: (() -> Unit)? = null
+    /** Закрытые серверные SSH-сессии (для проверки реального выхода после abort). */
+    val sessionsClosed = AtomicInteger()
+    @Volatile var onSessionClosed: (() -> Unit)? = null
     /** Действия из меню строки (`agtermctl session …`): команды без кавычек оболочки и ответ мака; null — оборвал, не ответив. */
     val sessionCommands = CopyOnWriteArrayList<String>()
     @Volatile var sessionReply: (String) -> String? = { """{"ok":true}""" }
@@ -83,6 +91,7 @@ class FakeMac : AutoCloseable {
     @Volatile var checkedClose = false
     /** Ответ проверки «мак свободен». */
     @Volatile var awayReply = "agdroid-away 0 3 none"
+    @Volatile var onAwayProbe: (() -> String)? = null
     /** Ответ `zmx screen`: заголовок и текст; null — команда падает. */
     @Volatile var screenReply: String? = "78 142 56 2 9 0\nprompt"
     val awayProbes = AtomicInteger()
@@ -108,6 +117,8 @@ class FakeMac : AutoCloseable {
     /** Что мак отвечает вместо `catalog.windows` и каталога окна: пустой список, отказ окна. */
     @Volatile var windowsReply: String? = null
     @Volatile var windowRefusal: String? = null
+    /** Пользовательский обработчик строк `catalog subscribe` (возвращает true, если кадр обработан). */
+    @Volatile var onCatalogLine: ((line: String, write: (String) -> Unit, subscribeIndex: Int) -> Boolean)? = null
     /** Не отвечать вообще (для сторожа тишины). */
     @Volatile var silentCatalog = false
 
@@ -124,6 +135,41 @@ class FakeMac : AutoCloseable {
             PublicKeyEntry.toString(key) in allowed
         }
         setCommandFactory { _, command -> commands += command; FakeCommand(command) }
+        addSessionListener(object : org.apache.sshd.common.session.SessionListener {
+            override fun sessionClosed(session: org.apache.sshd.common.session.Session) {
+                sessionsClosed.incrementAndGet()
+                onSessionClosed?.invoke()
+            }
+        })
+        channelFactories = listOf(
+            object : org.apache.sshd.server.channel.ChannelSessionFactory() {
+                override fun createChannel(session: org.apache.sshd.common.session.Session): org.apache.sshd.common.channel.Channel {
+                    onChannelOpen?.invoke()
+                    val asyncHook = onChannelOpenAsync
+                    if (asyncHook != null) {
+                        return object : ChannelSession() {
+                            override fun doInit(buffer: org.apache.sshd.common.util.buffer.Buffer): org.apache.sshd.client.future.OpenFuture {
+                                val f = org.apache.sshd.client.future.DefaultOpenFuture(this, this)
+                                val held = asyncHook {
+                                    runCatching {
+                                        if (!isClosing && !isClosed) {
+                                            signalChannelOpenSuccess()
+                                            f.setOpened()
+                                            notifyStateChanged("doInit")
+                                        }
+                                    }
+                                }
+                                return if (held) f else super.doInit(buffer)
+                            }
+                        }
+                    }
+                    return super.createChannel(session)
+                }
+            },
+            org.apache.sshd.common.forward.TcpipClientChannel.Type.Direct.let {
+                org.apache.sshd.server.forward.DirectTcpipFactory.INSTANCE
+            },
+        )
         // как sshd мака с permitopen: direct-tcpip только к loopback
         forwardingFilter = object : org.apache.sshd.server.forward.ForwardingFilter by org.apache.sshd.server.forward.RejectAllForwardingFilter.INSTANCE {
             override fun canConnect(type: org.apache.sshd.server.forward.TcpForwardingFilter.Type, address: org.apache.sshd.common.util.net.SshdSocketAddress, session: org.apache.sshd.common.session.Session) =
@@ -151,22 +197,24 @@ class FakeMac : AutoCloseable {
         override fun destroy(channel: ChannelSession) {}
 
         override fun start(channel: ChannelSession, env: Environment) {
+            if (command.contains("question answer")) onAnswerExecStart?.invoke()
             thread(isDaemon = true) {
                 try {
                     when {
                         command.contains("version --json") -> { write(version); exit.onExit(0) }
                         command.contains("zmx tree --json") -> { write(tree); exit.onExit(0) }
-                        command.contains("agdroid-away") -> { awayProbes.incrementAndGet(); write(awayReply); exit.onExit(0) }
+                        command.contains("agdroid-away") -> { awayProbes.incrementAndGet(); write(onAwayProbe?.invoke() ?: awayReply); exit.onExit(0) }
                         command.contains("question presence") -> { presences += command; write(presenceReply); exit.onExit(if (presenceReply.contains("\"ok\":true")) 0 else 1) }
                         command.contains("question answer") -> {
-                            answers += input.bufferedReader().readLine()
+                            val line = input.bufferedReader().readLine()
+                            if (line != null) answers += line
                             write(answerReply); exit.onExit(if (answerReply.contains("\"ok\":true")) 0 else 1)
                         }
                         command.contains("page-attach") || command.contains("sidebar panel attach") -> { pageAttaches += command; write(pageAttachReply); exit.onExit(if (pageAttachReply.contains("\"ok\":true")) 0 else 1) }
                         command.contains("page-serve") -> pageServe()
                         command.contains("zmx present") -> present()
                         command.contains("phone redeem") -> redeem()
-                        command.contains("catalog subscribe") -> catalog()
+                        command.contains("catalog subscribe") -> catalog(channel)
                         command.contains("' 'attach' '") -> attach(channel, env)
                         command.contains("' 'screen' '") -> screenReply?.let { write(it); exit.onExit(0) } ?: exit.onExit(1)
                         command.contains("' 'type' '") -> { typed += input.readBytes().toString(Charsets.ISO_8859_1); exit.onExit(0) }
@@ -270,15 +318,25 @@ class FakeMac : AutoCloseable {
             exit.onExit(0)
         }
 
-        private fun catalog() {
-            subscribes.incrementAndGet()
+        private fun catalog(channel: ChannelSession) {
+            val subIdx = subscribes.incrementAndGet()
             if (silentCatalog) { Thread.sleep(60_000); return }
             catalogOut = { write(it) }
-            closeCatalog = { exit.onExit(0) }
+            eofCatalog = {
+                runCatching {
+                    synchronized(output) { output.flush() }
+                    org.apache.sshd.common.channel.AbstractChannel::class.java
+                        .getDeclaredMethod("sendEof").apply { isAccessible = true }.invoke(channel)
+                }
+            }
+            val holdExit = java.util.concurrent.CountDownLatch(1)
+            var manualExit = false
+            closeCatalog = { manualExit = true; holdExit.countDown(); exit.onExit(0) }
             val reader = input.bufferedReader()
             while (true) {
                 val line = reader.readLine() ?: break
                 catalogReceived += line
+                if (onCatalogLine?.invoke(line, ::write, subIdx) == true) continue
                 when {
                     line.startsWith("""{"hello"""") -> { write(if (checkedClose) fixture[0].replace("\"live\":true", "\"checkedClose\":true,\"live\":true") else fixture[0]); write(windowsReply ?: fixture[1]) }
                     line.contains("\"catalog.window\"") && line.contains("\"hello\"") -> windowRefusal?.let {
@@ -286,7 +344,7 @@ class FakeMac : AutoCloseable {
                     } ?: fixture.drop(2).forEach { write(it) }
                 }
             }
-            exit.onExit(0)
+            if (!manualExit) exit.onExit(0)
         }
     }
 

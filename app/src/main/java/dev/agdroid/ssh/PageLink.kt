@@ -13,6 +13,8 @@ import kotlin.concurrent.thread
  * Page-строка каталога на телефоне (04 §2): `page-attach` даёт страницу и токен, по токену — канал файлов.
  * Обрыв канала страницу не убирает: открываем заново через секунду (новый токен), WebView остаётся.
  * Мак недоступен — повтор 1, 2, 4 … 30 с; отказ мака — конец, с его причиной.
+ * [admitBridge] проверяет авторитативность окна/панели при захвате (`pageClaim`), открытии `pageServe` и
+ * непосредственно перед записью каждого `bridge`-запроса после получения слота.
  */
 class PageLink(
     private val connect: () -> HostConnection,
@@ -22,6 +24,8 @@ class PageLink(
     private val claim: String = PageAttach.args(session),
     /** Страница панели из каталога: мак отдал другую — отказ, новая придёт своим кадром. */
     private val expectPage: String? = null,
+    /** Проверка авторитативности окна/панели при захвате и отправке bridge-запроса (null — разрешено). */
+    private val admitBridge: (() -> String?)? = null,
 ) : AutoCloseable {
     sealed interface Phase {
         data object Opening : Phase
@@ -35,7 +39,7 @@ class PageLink(
 
     private val _state = MutableStateFlow<Phase>(Phase.Opening)
     val state: StateFlow<Phase> = _state
-    private val lock = Object()
+    private val lock = Any()
     @Volatile private var closing = false
     private var conn: HostConnection? = null
     @Volatile private var client: PageServeClient? = null
@@ -45,30 +49,61 @@ class PageLink(
 
     private fun open(failures: Int) {
         if (closing) return
+        admitBridge?.invoke()?.let { return }
         val result = try {
-            val c = synchronized(lock) { conn ?: connect().also { conn = it } }
-            PageAttach.expect(c.pageClaim(claim), expectPage)
-        } catch (e: Exception) {
+            val c = acquireConnection() ?: return
+            val beforeClaim: (() -> String?) = { if (closing) "closed" else admitBridge?.invoke() }
+            PageAttach.expect(c.pageClaim(claim, beforeExec = beforeClaim), expectPage)
+        } catch (_: CommandDenied) {
+            return
+        } catch (_: Exception) {
             dropConnection()
             PageAttach.Result.NoAnswer
         }
+        if (closing) return
         when (result) {
             is PageAttach.Result.Ok -> {
                 val page = result.page
                 shown = page
                 if (page.source.usesChannel) {
+                    val beforeServe: () -> String? = { if (closing) "closed" else admitBridge?.invoke() }
+                    if (beforeServe() != null) return
+                    val c = synchronized(lock) { conn } ?: return
                     try {
-                        client = synchronized(lock) { conn!! }.pageServe(page.token) { onChannelLost() }
+                        val serve = c.pageServe(page.token, beforeExec = beforeServe) { onChannelLost() }
+                        val adopted = synchronized(lock) {
+                            if (beforeServe() != null) false
+                            else { client = serve; true }
+                        }
+                        if (!adopted) { runCatching { serve.close() }; return }
+                    } catch (_: CommandDenied) {
+                        return
                     } catch (e: Exception) {
                         dropConnection(); return retry(failures + 1, UiText.from(e))
                     }
                 }
-                _state.value = Phase.Live(page)
+                if (!closing && admitBridge?.invoke() == null) _state.value = Phase.Live(page)
             }
             PageAttach.Result.NoAnswer -> { dropConnection(); retry(failures + 1, UiText.of(R.string.mac_no_answer)) }
             is PageAttach.Result.Refused -> _state.value = if (result.reason.startsWith("no such session")) Phase.Gone else Phase.Failed(
                 if (result.loopback) UiText.of(R.string.page_loopback) else UiText.raw(result.reason))
         }
+    }
+
+    private fun acquireConnection(): HostConnection? {
+        synchronized(lock) {
+            if (closing) return null
+            conn?.let { return it }
+        }
+        val opened = connect()
+        val adopted = synchronized(lock) {
+            if (closing || conn != null) false else { conn = opened; true }
+        }
+        if (!adopted) {
+            runCatching { opened.abort() }
+            return synchronized(lock) { if (closing) null else conn }
+        }
+        return opened
     }
 
     private fun retry(failures: Int, reason: UiText) {
@@ -88,7 +123,10 @@ class PageLink(
         }
     }
 
-    private fun dropConnection() = synchronized(lock) { runCatching { conn?.close() }; conn = null }
+    private fun dropConnection() {
+        val old = synchronized(lock) { conn.also { conn = null } }
+        if (old != null) runCatching { old.abort() }
+    }
 
     /** Файл страницы по абсолютному пути на маке; во время переподключения ждёт новый канал до [timeoutMs]. */
     fun fetch(path: String, timeoutMs: Long = 30_000): PageServeClient.Response {
@@ -101,22 +139,33 @@ class PageLink(
         }
     }
 
-    /** Запрос страницы к маку ([PageServeClient.bridge]); во время переподключения ждёт новый канал. */
+    /** Запрос страницы к маку ([PageServeClient.bridge]); проверяет авторитативность до слота, после слота и перед записью. */
     fun bridge(request: String): String {
+        val check: () -> String? = { if (closing) "channel closed" else admitBridge?.invoke() }
+        check()?.let { throw PageServeClient.Failed(it) }
         val until = System.currentTimeMillis() + 30_000
         while (true) {
+            check()?.let { throw PageServeClient.Failed(it) }
             val c = client
-            if (c != null && !c.closed) return c.bridge(request)
+            if (c != null && !c.closed) {
+                return c.bridge(request, beforeSend = check)
+            }
             if (closing || System.currentTimeMillis() > until) throw PageServeClient.Failed("no channel")
             Thread.sleep(100)
         }
     }
 
-    /** Уход с экрана: снимаем каналы, страница на маке остаётся. */
+    /** Уход с экрана: немедленно отвязывает ресурсы и закрывает каналы в фоне, никогда не блокируя Main. */
     override fun close() {
         closing = true
-        runCatching { client?.close() }
-        dropConnection()
+        val oldClient = client.also { client = null }
+        val oldConn = synchronized(lock) { conn.also { conn = null } }
+        if (oldClient != null || oldConn != null) {
+            thread(name = "page-link-close", isDaemon = true) {
+                runCatching { oldConn?.abort() }
+                runCatching { oldClient?.close() }
+            }
+        }
     }
 
     companion object {

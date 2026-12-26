@@ -86,6 +86,9 @@
     <string name="more">Ещё</string>
     <string name="refresh">Обновить</string>
     <string name="sessions_none">На маке нет открытых сессий</string>
+    <string name="sessions_no_windows">Нет открытых окон</string>
+    <string name="sessions_no_windows_sub">Откройте окно на %1$s, чтобы увидеть его сессии здесь.</string>
+    <string name="window_loading">Загружаю «%1$s»…</string>
     <string name="search_nothing">Ничего не нашлось по «%1$s»</string>
     <string name="banner_connecting">Подключаюсь…</string>
     <string name="banner_retrying">Нет связи: %1$s. Сессии на маке работают, повторю сам.</string>
@@ -259,6 +262,7 @@
     <string name="new_session_window">Окно</string>
     <string name="new_session_no_windows">На маке нет открытых окон. Откройте там окно, чтобы начать сессию.</string>
     <string name="new_session_loading">Загружаю папки…</string>
+    <string name="new_session_window_unavailable">Выбранное окно обновляется. Подождите немного или выберите другое окно.</string>
     <string name="workspace_name">Имя папки</string>
     <string name="workspace_root">Сессии верхнего уровня</string>
     <string name="session_rename">Переименовать…</string>

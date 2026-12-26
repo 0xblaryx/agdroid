@@ -5,7 +5,14 @@ import dev.agdroid.core.UiText
 import dev.agdroid.R
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelected
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -274,5 +281,273 @@ class SessionsScreenTest {
         rule.onNodeWithText("Заняты или менялись за 15 минут").performClick()
         rule.onNodeWithTag("session:B").assertExists()
         rule.onNodeWithTag("session:H").assertDoesNotExist()
+    }
+
+    @Test fun pendingWindowIsInertWhileFreshWindowWorksAndPanelTabStaysOnPendingB() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        SessionsShown.setSidebarPanels(ctx, true)
+        val winA = dev.agdroid.core.MacFeed.Window("WIN-A", "Работа")
+        val winB = dev.agdroid.core.MacFeed.Window("WIN-B", "Дом")
+        val snapA = dev.agdroid.core.CatalogSnapshot("ea", 1, panel = dev.agdroid.core.CatalogPanel("P-A", "Панель A", 200),
+            workspaces = listOf(dev.agdroid.core.CatalogWorkspace("WA", "api", sessions = listOf(done.copy(id = "SA", name = "Alpha")))))
+        val snapB = dev.agdroid.core.CatalogSnapshot("eb", 1, panel = dev.agdroid.core.CatalogPanel("P-B", "Панель B", 200),
+            workspaces = listOf(dev.agdroid.core.CatalogWorkspace("WB", "web", sessions = listOf(blocked.copy(id = "SB", name = "Beta")))))
+
+        val catalogs = listOf(
+            dev.agdroid.core.MacFeed.WindowCatalog(winA, snapA, fresh = true),
+            dev.agdroid.core.MacFeed.WindowCatalog(winB, snapB, fresh = false),
+        )
+        val state = CatalogStream.State(
+            status = CatalogStream.Status.Live,
+            rows = dev.agdroid.core.SessionList.buildCatalogs(catalogs),
+            fresh = false,
+            windows = listOf(winA to snapA),
+            loading = true,
+            listed = true,
+            listedWindows = listOf(winA, winB),
+            catalogs = catalogs,
+            pendingWindows = setOf("WIN-B"),
+        )
+        val opened = mutableListOf<String>()
+        val claimed = mutableListOf<String>()
+        val tabChanges = mutableListOf<String?>()
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                SessionsScreen("mac", state, onOpen = { opened += it.session.id }, onRetry = {}, onForget = {},
+                    panelLink = { tab -> claimed += "${tab.window}/${tab.panel.page}"; dev.agdroid.ssh.PageLink({ error("offline") }, tab.window) },
+                    initialPanelFolded = false,
+                    initialPanelTab = "WIN-B",
+                    onPanelTab = { tabChanges += it })
+            }
+        }
+        rule.waitForIdle()
+        // A свежее — открывается; B кэшированное — неактивно, а заголовок окна B не сворачивается
+        rule.onNodeWithTag("sessions").performScrollToNode(hasTestTag("window:WIN-A"))
+        rule.onNodeWithTag("window:WIN-A").assertIsEnabled()
+        rule.onNodeWithTag("sessions").performScrollToNode(hasTestTag("session:SA"))
+        rule.onNodeWithTag("session:SA").assertIsEnabled()
+        rule.onNodeWithTag("session:SA").performClick()
+        assertEquals(listOf("SA"), opened)
+        rule.onNodeWithTag("sessions").performScrollToNode(hasTestTag("window:WIN-B"))
+        rule.onNodeWithTag("window:WIN-B").assertIsNotEnabled()
+        rule.onNodeWithTag("sessions").performScrollToNode(hasTestTag("session:SB"))
+        val bNode = rule.onAllNodesWithTag("session:SB")[0]
+        bNode.assertIsNotEnabled()
+        bNode.performClick()
+        assertEquals(listOf("SA"), opened)
+        // Вкладка B остаётся выбранной в доке, панель A не захватывается, предпочтение не сбрасывается
+        rule.onNode(hasText("Дом") and isSelected() and hasAnyAncestor(hasTestTag("panel-tabs"))).assertExists()
+        assertTrue(tabChanges.isEmpty())
+        assertTrue(claimed.isEmpty())
+    }
+
+    // Окно B без кэша в списке окон мака видно в порядке окон со строкой загрузки, а после кэширования его заголовок не сворачивается
+    @Test fun listedPendingWindowWithoutCacheShowsLoadingInOrderAndCachedWindowHeaderIsDisabled() {
+        val winA = dev.agdroid.core.MacFeed.Window("WIN-A", "Работа")
+        val winB = dev.agdroid.core.MacFeed.Window("WIN-B", "Дом")
+        val snapA = dev.agdroid.core.CatalogSnapshot("ea", 1,
+            workspaces = listOf(dev.agdroid.core.CatalogWorkspace("WA", "api", sessions = listOf(done.copy(id = "SA", name = "Alpha")))))
+        val snapB = dev.agdroid.core.CatalogSnapshot("eb", 1,
+            workspaces = listOf(dev.agdroid.core.CatalogWorkspace("WB", "web", sessions = listOf(blocked.copy(id = "SB", name = "Beta")))))
+
+        val initialCatalogs = listOf(
+            dev.agdroid.core.MacFeed.WindowCatalog(winA, snapA, fresh = true),
+            dev.agdroid.core.MacFeed.WindowCatalog(winB, null, fresh = false),
+        )
+        var state by androidx.compose.runtime.mutableStateOf(
+            CatalogStream.State(
+                status = CatalogStream.Status.Live,
+                rows = dev.agdroid.core.SessionList.buildCatalogs(initialCatalogs),
+                fresh = false,
+                windows = listOf(winA to snapA),
+                loading = true,
+                listed = true,
+                listedWindows = listOf(winA, winB),
+                catalogs = initialCatalogs,
+                pendingWindows = setOf("WIN-B"),
+            ),
+        )
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                SessionsScreen("mac", state, onOpen = {}, onRetry = {}, onForget = {})
+            }
+        }
+        rule.onNodeWithTag("window:WIN-A").assertIsEnabled()
+        rule.onNodeWithTag("session:SA").assertIsEnabled()
+        rule.onNodeWithTag("sessions").performScrollToNode(hasTestTag("window:WIN-B"))
+        rule.onNodeWithTag("window:WIN-B").assertIsNotEnabled()
+        rule.onNodeWithTag("sessions").performScrollToNode(hasTestTag("window-loading:WIN-B"))
+        rule.onNodeWithTag("window-loading:WIN-B").assertExists()
+
+        // Переподключение с кэшированным B: loading уходит, кэшированные строки B и заголовок окна B приглушены и неактивны
+        val cachedCatalogs = listOf(
+            dev.agdroid.core.MacFeed.WindowCatalog(winA, snapA, fresh = true),
+            dev.agdroid.core.MacFeed.WindowCatalog(winB, snapB, fresh = false),
+        )
+        state = state.copy(
+            rows = dev.agdroid.core.SessionList.buildCatalogs(cachedCatalogs),
+            catalogs = cachedCatalogs,
+        )
+        rule.waitForIdle()
+        rule.onNodeWithTag("window-loading:WIN-B").assertDoesNotExist()
+        rule.onNodeWithTag("sessions").performScrollToNode(hasTestTag("window:WIN-B"))
+        rule.onNodeWithTag("window:WIN-B").assertIsNotEnabled()
+        rule.onNodeWithTag("sessions").performScrollToNode(hasTestTag("session:SB"))
+        rule.onAllNodesWithTag("session:SB")[0].assertIsNotEnabled()
+    }
+
+    @Test fun listedEmptyDisablesNewSessionAndDistinguishesFromAllPendingSummary() {
+        var created = 0
+        var state by androidx.compose.runtime.mutableStateOf(
+            CatalogStream.State(
+                status = CatalogStream.Status.Live,
+                rows = emptyList(),
+                fresh = true,
+                windows = emptyList(),
+                loading = false,
+                listed = true,
+                listedWindows = emptyList(),
+                catalogs = emptyList(),
+                pendingWindows = emptySet(),
+            ),
+        )
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                androidx.compose.foundation.layout.Column {
+                    HostSummaryRow(dev.agdroid.core.HostSummary.of(isMac = true, listed = state.listed, catalogs = state.catalogs))
+                    SessionsScreen("mac", state, onOpen = {}, onRetry = {}, onForget = {}, onNewSession = { created++ })
+                }
+            }
+        }
+        rule.onNodeWithText("0 окон").assertExists()
+        rule.onNodeWithTag("sessions-no-windows").assertExists()
+        rule.onNodeWithTag("sessions-new").assertIsNotEnabled()
+        rule.onNodeWithTag("sessions-new").performClick()
+        assertEquals(0, created)
+
+        val winA = dev.agdroid.core.MacFeed.Window("WIN-A", "Работа")
+        val winB = dev.agdroid.core.MacFeed.Window("WIN-B", "Дом")
+        val pendingCatalogs = listOf(
+            dev.agdroid.core.MacFeed.WindowCatalog(winA, null, fresh = false),
+            dev.agdroid.core.MacFeed.WindowCatalog(winB, null, fresh = false),
+        )
+        state = CatalogStream.State(
+            status = CatalogStream.Status.Live,
+            rows = dev.agdroid.core.SessionList.buildCatalogs(pendingCatalogs),
+            fresh = false,
+            windows = emptyList(),
+            loading = true,
+            listed = true,
+            listedWindows = listOf(winA, winB),
+            catalogs = pendingCatalogs,
+            pendingWindows = setOf("WIN-A", "WIN-B"),
+        )
+        rule.waitForIdle()
+        rule.onNodeWithText("2 окна · неполный").assertExists()
+        rule.onNodeWithTag("window-loading:WIN-A").assertExists()
+        rule.onNodeWithTag("window-loading:WIN-B").assertExists()
+        rule.onNodeWithTag("sessions-no-windows").assertDoesNotExist()
+    }
+
+    // Открытое меню PanelDock закрывается при потере авторитативности, а QuestionCard показывает недоступность рядом со старой заметкой
+    @Test fun openPanelMenuClosesAndQuestionCardShowsUnavailableAlongsidePriorNote() {
+        var canCmd by androidx.compose.runtime.mutableStateOf(true)
+        val tab = dev.agdroid.core.Panels.Tab("WIN-1", "Работа", dev.agdroid.core.CatalogPanel("P-1", "Деплои", 200))
+        val cmds = mutableListOf<String>()
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                PanelDock(
+                    tabs = listOf(tab),
+                    shown = tab,
+                    named = false,
+                    folded = true,
+                    live = canCmd,
+                    hidden = false,
+                    onToggle = {},
+                    onChoose = {},
+                    onCommand = if (canCmd) ({ cmds += it }) else null,
+                    link = { dev.agdroid.ssh.PageLink({ error("offline") }, it.window) },
+                )
+            }
+        }
+        rule.onNodeWithTag("panel-menu").performClick()
+        rule.onNodeWithTag("panel-reload").assertExists()
+        canCmd = false
+        rule.waitForIdle()
+        rule.onNodeWithTag("panel-reload").assertDoesNotExist()
+        assertTrue(cmds.isEmpty())
+    }
+
+    @Test fun questionCardShowsUnavailableAlongsidePriorNote() {
+        val q = dev.agdroid.core.CatalogQuestion(
+            dev.agdroid.core.catalogJson.parseToJsonElement(
+                """{"id":"q1","title":"Ship it?","buttons":[{"id":"y","label":"Send"}]}"""
+            ) as kotlinx.serialization.json.JsonObject,
+            "P1",
+        )
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                QuestionCard(
+                    session = "api",
+                    question = q,
+                    busy = false,
+                    note = "Прошлый ответ не подошёл",
+                    onAnswer = { _, _ -> },
+                    onOpenSession = {},
+                    onDismiss = {},
+                    live = false,
+                    unavailable = "Список догоняет Mac Studio.",
+                )
+            }
+        }
+        rule.onNodeWithTag("question-note").assertExists()
+        rule.onNodeWithTag("question-unavailable").assertExists()
+        rule.onNodeWithTag("question-open-session").assertIsNotEnabled()
+        rule.onNodeWithText("Отправить").assertIsNotEnabled()
+    }
+
+    // Если окно быстро переподписалось с тем же panel.page до того, как Compose отрендерил pending-кадр,
+    // PanelDock по новому admissionId создаёт новый PageLink вместо застрявшего в Opening старого.
+    @Test fun panelDockRecreatesPageLinkOnNewWindowAdmissionEvenWithoutIntermediatePendingFrame() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        SessionsShown.setSidebarPanels(ctx, true)
+        val winB = dev.agdroid.core.MacFeed.Window("WIN-B", "Дом")
+        val snapB = dev.agdroid.core.CatalogSnapshot("eb", 1, panel = dev.agdroid.core.CatalogPanel("P-B", "Панель B", 200),
+            workspaces = listOf(dev.agdroid.core.CatalogWorkspace("WB", "web", sessions = listOf(done.copy(id = "SB", name = "Beta")))))
+        fun stateFor(admissionId: Long): CatalogStream.State {
+            val cat = dev.agdroid.core.MacFeed.WindowCatalog(winB, snapB, fresh = true, admissionId = admissionId)
+            return CatalogStream.State(
+                status = CatalogStream.Status.Live,
+                rows = dev.agdroid.core.SessionList.buildCatalogs(listOf(cat)),
+                fresh = true,
+                windows = listOf(winB to snapB),
+                listed = true,
+                listedWindows = listOf(winB),
+                catalogs = listOf(cat),
+            )
+        }
+
+        val st = androidx.compose.runtime.mutableStateOf(stateFor(admissionId = 1L))
+        val createdAdmissions = mutableListOf<Long>()
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                SessionsScreen(
+                    "mac", st.value, onOpen = {}, onRetry = {}, onForget = {},
+                    panelLink = { tab ->
+                        createdAdmissions += tab.admissionId
+                        dev.agdroid.ssh.PageLink({ error("offline") }, tab.window, admitBridge = { "denied" })
+                    },
+                    initialPanelFolded = false,
+                    initialPanelTab = "WIN-B",
+                )
+            }
+        }
+        rule.waitForIdle()
+        assertEquals(listOf(1L), createdAdmissions)
+
+        // Переходим сразу к свежему admissionId = 2L с тем же panel.page = "P-B" без промежуточного pending-кадра!
+        st.value = stateFor(admissionId = 2L)
+        rule.waitForIdle()
+        assertEquals("новый admissionId обязан пересоздать PageLink даже без pending-кадра", listOf(1L, 2L), createdAdmissions)
     }
 }

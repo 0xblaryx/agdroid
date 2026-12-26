@@ -104,6 +104,7 @@ fun PanelDock(
 @Composable
 private fun Header(title: String, folded: Boolean, onToggle: () -> Unit, onCommand: ((String) -> Unit)?) {
     var menu by remember { mutableStateOf(false) }
+    LaunchedEffect(onCommand == null) { if (onCommand == null) menu = false }
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f).clickable(onClick = onToggle).padding(vertical = 12.dp).testTag("panel-title"),
             style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -112,10 +113,12 @@ private fun Header(title: String, folded: Boolean, onToggle: () -> Unit, onComma
             IconButton(onClick = { menu = true }, enabled = onCommand != null, modifier = Modifier.testTag("panel-menu")) {
                 Icon(Icons.Outlined.MoreVert, stringResource(R.string.panel_actions))
             }
-            DropdownMenu(menu, onDismissRequest = { menu = false }) {
+            DropdownMenu(menu && onCommand != null, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text(stringResource(R.string.page_reload)) }, leadingIcon = { Icon(Icons.Outlined.Refresh, null) },
+                    enabled = onCommand != null,
                     onClick = { menu = false; onCommand?.invoke("reload") }, modifier = Modifier.testTag("panel-reload"))
                 DropdownMenuItem(text = { Text(stringResource(R.string.panel_close)) }, leadingIcon = { Icon(Icons.Outlined.Close, null) },
+                    enabled = onCommand != null,
                     onClick = { menu = false; onCommand?.invoke("close") }, modifier = Modifier.testTag("panel-close"))
             }
         }
@@ -129,8 +132,9 @@ private fun Header(title: String, folded: Boolean, onToggle: () -> Unit, onComma
 /** Страница панели: свой захват на каждую страницу панели и каждую попытку; перезагрузка на маке грузит файл заново. */
 @Composable
 private fun PanelPage(tab: Panels.Tab, makeLink: (Panels.Tab) -> PageLink, onCommand: ((String) -> Unit)?, onTitle: (String?) -> Unit) {
-    var attempt by remember(tab.window, tab.panel.page) { mutableIntStateOf(0) }
-    val link = remember(tab.window, tab.panel.page, attempt) { makeLink(tab) }
+    // Привязываем ссылку и к admissionId окна: быстрая переподписка с тем же page создаст новый PageLink вместо застрявшего Opening
+    var attempt by remember(tab.window, tab.panel.page, tab.admissionId) { mutableIntStateOf(0) }
+    val link = remember(tab.window, tab.panel.page, tab.admissionId, attempt) { makeLink(tab) }
     DisposableEffect(link) { link.start(); onDispose { link.close() } }
     val phase by link.state.collectAsState()
     var refusal by remember(link) { mutableStateOf<String?>(null) }

@@ -79,11 +79,22 @@ fun closing(windows: List<Pair<MacFeed.Window, CatalogSnapshot>>, id: String, wi
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NewSessionSheet(windows: List<Pair<MacFeed.Window, CatalogSnapshot>>, refused: List<Pair<MacFeed.Window, UiText>>, loading: Boolean,
-                    onPick: (SessionAction, String) -> Unit, onDismiss: () -> Unit) {
+fun NewSessionSheet(
+    windows: List<Pair<MacFeed.Window, CatalogSnapshot>>,
+    refused: List<Pair<MacFeed.Window, UiText>>,
+    loading: Boolean,
+    onPick: (SessionAction, String) -> Unit,
+    onDismiss: () -> Unit,
+    listedWindows: List<MacFeed.Window> = windows.map { it.first },
+) {
     var name by remember { mutableStateOf("") }
-    var picked by remember { mutableStateOf(windows.firstOrNull()?.first?.id) }
-    val destination = windows.firstOrNull { it.first.id == picked }?.first?.id ?: windows.firstOrNull()?.first?.id
+    // Выбранное окно не подменяется молча на другое, если стало ожидающим/недоступным:
+    // пользователь либо ждёт его возврата, либо явно выбирает другое окно.
+    val chipWindows = if (listedWindows.isNotEmpty()) listedWindows else windows.map { it.first }
+    var picked by remember { mutableStateOf(windows.firstOrNull()?.first?.id ?: chipWindows.firstOrNull()?.id) }
+    val freshIds = windows.map { it.first.id.uppercase() }.toSet()
+    val destination = picked?.takeIf { it.uppercase() in freshIds }
+    val chosenUnavailable = picked != null && destination == null
     val trimmed = name.trim()
     val createNamed = { if (trimmed.isNotEmpty() && destination != null) onPick(SessionAction.NewWorkspace(trimmed), destination) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -105,7 +116,7 @@ fun NewSessionSheet(windows: List<Pair<MacFeed.Window, CatalogSnapshot>>, refuse
                 }
             }
             for ((window, snapshot) in windows) {
-                if (windows.size > 1) item { SheetTitle(window.name) }
+                if (chipWindows.size > 1) item { SheetTitle(window.name) }
                 val ordered = snapshot.workspaces.sortedBy { if (it.root == true) 0 else 1 }
                 items(ordered, key = { "${window.id}:${it.id}" }) { w ->
                     val tint = tintColor(w.tint)
@@ -118,10 +129,28 @@ fun NewSessionSheet(windows: List<Pair<MacFeed.Window, CatalogSnapshot>>, refuse
                 }
             }
             item { SheetTitle(stringResource(R.string.new_session_workspace)) }
-            if (windows.size > 1) item {
+            // Показываем выбор окна также когда выбранное окно исчезло/обновляется, даже если осталось одно окно A
+            if (chipWindows.size > 1 || (chosenUnavailable && chipWindows.isNotEmpty())) item {
                 Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    windows.forEach { (w, _) -> FilterChip(selected = destination == w.id, onClick = { picked = w.id }, label = { Text(w.name) }) }
+                    chipWindows.forEach { w ->
+                        val available = w.id.uppercase() in freshIds
+                        FilterChip(
+                            selected = picked?.equals(w.id, ignoreCase = true) == true,
+                            onClick = { picked = w.id },
+                            enabled = available || picked?.equals(w.id, ignoreCase = true) == true,
+                            label = { Text(w.name) },
+                            modifier = Modifier.testTag("new-session-window:${w.id}"),
+                        )
+                    }
                 }
+            }
+            if (chosenUnavailable) item {
+                Text(
+                    stringResource(R.string.new_session_window_unavailable),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp).testTag("new-session-window-unavailable"),
+                )
             }
             item {
                 OutlinedTextField(name, { name = it }, singleLine = true, label = { Text(stringResource(R.string.workspace_name)) },
@@ -145,7 +174,7 @@ private fun SheetTitle(text: String) {
 }
 
 @Composable
-fun RenameDialog(current: String, onRename: (String) -> Unit, onDismiss: () -> Unit) {
+fun RenameDialog(current: String, onRename: (String) -> Unit, onDismiss: () -> Unit, enabled: Boolean = true, unavailable: String? = null) {
     var name by remember { mutableStateOf(TextFieldValue(current, TextRange(current.length))) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -154,28 +183,40 @@ fun RenameDialog(current: String, onRename: (String) -> Unit, onDismiss: () -> U
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(name, { name = it }, singleLine = true, label = { Text(stringResource(R.string.session_name)) },
                     trailingIcon = { ClearButton(name.text) { name = TextFieldValue("") } },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), keyboardActions = KeyboardActions(onDone = { onRename(name.text.trim()) }),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (enabled) onRename(name.text.trim()) }),
                     modifier = Modifier.focusOnShow().testTag("rename-field"))
-                Text(stringResource(R.string.session_rename_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(unavailable ?: stringResource(R.string.session_rename_hint), style = MaterialTheme.typography.bodySmall,
+                    color = if (unavailable != null) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("rename-hint"))
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
-        confirmButton = { TextButton(onClick = { onRename(name.text.trim()) }, modifier = Modifier.testTag("rename-do")) { Text(stringResource(R.string.session_rename_do)) } },
+        confirmButton = { TextButton(onClick = { if (enabled) onRename(name.text.trim()) }, enabled = enabled, modifier = Modifier.testTag("rename-do")) { Text(stringResource(R.string.session_rename_do)) } },
     )
 }
 
 @Composable
-fun CloseDialog(group: Closing, host: String, onClose: () -> Unit, onDismiss: () -> Unit) {
+fun CloseDialog(group: Closing, host: String, onClose: () -> Unit, onDismiss: () -> Unit, enabled: Boolean = true, unavailable: String? = null) {
     val text = stringResource(R.string.session_close_text, host) +
         if (group.companions.isEmpty()) "" else " " + stringResource(R.string.session_close_companions, group.companions.joinToString(", ") { it.name })
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.session_close_title, group.name, host)) },
-        text = { Text(text) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(text)
+                unavailable?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.testTag("close-unavailable"))
+                }
+            }
+        },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
         confirmButton = {
-            TextButton(onClick = onClose, modifier = Modifier.testTag("close-do")) {
-                Text(stringResource(R.string.session_terminate), color = MaterialTheme.colorScheme.error)
+            TextButton(onClick = { if (enabled) onClose() }, enabled = enabled, modifier = Modifier.testTag("close-do")) {
+                Text(stringResource(R.string.session_terminate),
+                    color = if (enabled) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
             }
         },
     )

@@ -6,6 +6,13 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Fixed
+
+- Reconnecting to a Mac no longer flashes an empty session list: cached windows stay visible dimmed while waiting for fresh snapshots, fresh windows work right away, unlisted windows disappear cleanly, and a selected sidebar panel tab stays intact while its window is still loading.
+- Non-final window refusals retry with backoff while the window remains listed; final refusals stay visible.
+- The host summary counts all listed Mac windows (including 0 windows), computes worst status from fresh windows only, and marks incomplete summaries while any window is pending or refused. A Mac with no open windows disables New session and shows "No open windows".
+- Background notifications settle per window and clear immediately when a window closes on the Mac, keeping notifications in pending windows intact without duplicate alerts from cached rows.
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed
