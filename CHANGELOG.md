@@ -10,6 +10,7 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 - PDF pages zoom with a pinch or a double tap and stay sharp, and they have Reload after an error.
 - Web pages zoom with a pinch.
+- Text pages show code in color with line numbers, diffs color each file in its own language, and logs keep the colors their program wrote.
 - Pages use the background color set for them on the Mac, and pages that run their own scripts can use the theme colors.
 
 ### Changed
@@ -24,6 +25,8 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 - A touch that stops scrolling no longer opens the keyboard or a link.
 - A page opened from a localhost link comes back after a lost connection.
 - A page limited to one site no longer moves to another port of the same host, a form on it cannot send data to another site, and the app asks about opening a link in the browser only after a tap.
+- The arrows in a diff with long lines scroll to the change.
+- An open text page follows a change of theme.
 - A page's own background covers the whole screen, not only its text.
 - A page at `http://[::1]` opens. If another app on the phone holds the port a localhost page needs, the page takes a different port.
 - A PDF too big for the phone's memory shows an error instead of closing the app.

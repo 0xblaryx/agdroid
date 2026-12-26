@@ -93,6 +93,8 @@ class TextController(log: Boolean, follow: Boolean, seed: dev.agdroid.core.TextS
     /** CSV или TSV открывается колонками, как у мака; состояние, присланное маком, главнее. */
     val isTable = !log && TextPage.isTable(path)
     private val tsv = TextPage.isTsv(path)
+    private val grammar = if (log || isDiff) null else TextPage.grammar(path)
+    internal val highlights = isDiff || grammar != null
     val expandable = isJsonLines || isTable
     private val _state = MutableStateFlow(TextState(following = if (log) follow else null, log = if (log) LogReport() else null,
         expand = when { isTable -> true; isJsonLines -> false; else -> null })
@@ -163,16 +165,17 @@ class TextController(log: Boolean, follow: Boolean, seed: dev.agdroid.core.TextS
         if (isTable && laid) shown = dev.agdroid.core.DelimitedText.format(text, tsv, TextPage.MAX_TABLE_BYTES).text
         if (isTable) js("agTable($laid)")
         if (isDiff) {
-            shown = shown.replace("\r\n", "\n").replace('\r', '\n')
+            // цвета, с которыми дифф сохранили, прячут «+» и «−» в начале строк; свои цвета здесь важнее
+            shown = DiffPage.stripEscapes(shown.replace("\r\n", "\n").replace('\r', '\n'))
             val lines = shown.split('\n')
             val kinds = DiffPage.kinds(lines)
             val blocks = DiffPage.blocks(kinds)
             sections = DiffPage.sections(shown)
-            js("agDiff(${str(String(kinds))},${Json.encodeToString(blocks.map { listOf(it[0], it[1]) })},${Json.encodeToString(sections.map { it.line })})")
+            js("agDiff(${str(String(kinds))},${Json.encodeToString(blocks.map { listOf(it[0], it[1]) })},${Json.encodeToString(sections.map { it.line })},${Json.encodeToString(sections.map { TextPage.grammar(it.path) })})")
             set { st -> st.copy(changes = TextState.Changes(blocks.size, 0),
                 files = sections.firstOrNull()?.let { TextState.Files(sections.size, 1, it.path) }) }
         }
-        val (cur, n) = pair(js("agUpdate(${str(shown)})"))
+        val (cur, n) = pair(js("agUpdate(${str(shown)},${Json.encodeToString(grammar)},${!isLog && !laid})"))
         if (_state.value.query != null) set { it.copy(matches = n, current = cur.takeIf { n > 0 }) }
     }
 
@@ -214,57 +217,14 @@ class TextController(log: Boolean, follow: Boolean, seed: dev.agdroid.core.TextS
     val fileList: List<String> get() = sections.map { it.path }
 }
 
-/** HTML текстовой страницы: строки — span#L<n>, поиск подсвечивает mark, перенос — класс на body. */
-fun textPageHtml(css: String): String = """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<style id="agterm-theme">$css</style><style>
-html{background-color:var(--agterm-background)}body{margin:0;padding:8px 10px 24px}
-pre{margin:0;font:12px/1.45 ui-monospace,monospace;white-space:pre}
-body.wrap pre{white-space:pre-wrap;overflow-wrap:anywhere}
-mark{background:color-mix(in srgb, var(--agterm-color-3) 45%, transparent);color:inherit;border-radius:2px}
-mark.cur{background:var(--agterm-color-3);color:var(--agterm-background)}
-.jump{background:color-mix(in srgb, var(--agterm-color-3) 30%, transparent)}
-.empty{opacity:.6;font:13px sans-serif}
-.da{color:var(--agterm-color-2)}.dd{color:var(--agterm-color-1)}.dh{color:var(--agterm-color-4)}
-.chg{background:color-mix(in srgb, var(--agterm-color-3) 22%, transparent)}
-body.table #L1{font-weight:bold;position:sticky;top:0;display:inline-block;min-width:100%;background:var(--agterm-background);border-bottom:1px solid color-mix(in srgb, currentColor 25%, transparent)}
-</style></head><body><pre id="t"></pre><script>
-var T='',Q='',cur=0,n=0,follow=false,touch=0,K='',B=[],S=[],bc=-1;
-var CLS={'+':'da','-':'dd','h':'dh'};
-function cls(i){var c=CLS[K.charAt(i)]||'';if(bc>=0&&i>=B[bc][0]&&i<=B[bc][1])c+=(c?' ':'')+'chg';return c?' class="'+c+'"':''}
-function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
-function rx(q){return new RegExp(q.replace(/[.*+?^${'$'}{}()|[\]\\]/g,'\\${'$'}&'),'gi')}
-function render(){var lines=T.split('\n');if(T.endsWith('\n'))lines.pop();var r=Q?rx(Q):null;n=0;
- document.getElementById('t').innerHTML=lines.map(function(l,i){var h;if(r){var o='',p=0,m;r.lastIndex=0;
-  while((m=r.exec(l))){if(!m[0].length){r.lastIndex++;continue}o+=esc(l.slice(p,m.index))+'<mark id="m'+(++n)+'">'+esc(m[0])+'</mark>';p=m.index+m[0].length}
-  h=o+esc(l.slice(p))}else h=esc(l);return '<span id="L'+(i+1)+'"'+cls(i)+'>'+h+'</span>'}).join('\n');
- if(cur>n)cur=n;if(n&&!cur)cur=1;mark(false)}
-function mark(scroll){var o=document.querySelector('mark.cur');if(o)o.className='';if(!cur)return;var e=document.getElementById('m'+cur);if(!e)return;e.className='cur';
- if(scroll)e.scrollIntoView({block:'center',inline:'center'})}
-function bottom(){window.scrollTo(0,document.documentElement.scrollHeight)}
-function agUpdate(t){var y=window.scrollY;T=t;render();if(follow)bottom();else window.scrollTo(window.scrollX,y);return [cur,n]}
-function agSearch(q){Q=q;cur=q?1:0;render();if(n){follow=false;mark(true)}return [cur,n]}
-function agStep(f){if(!n)return [0,0];cur=f?cur%n+1:(cur-2+n)%n+1;follow=false;mark(true);return [cur,n]}
-function agWrap(w){document.body.classList.toggle('wrap',w);if(follow)bottom()}
-function agFollow(f){follow=f;if(f)bottom()}
-function agTable(t){document.body.classList.toggle('table',t)}
-function agDiff(k,b,s){K=k;B=b;S=s;bc=-1}
-function top0(i){var e=document.getElementById('L'+(i+1));return e?e.getBoundingClientRect().top+scrollY:0}
-function shown(b){var t=top0(b[0]),e=top0(b[1])+20;return e>scrollY&&t<scrollY+innerHeight}
-function fileOf(i){var f=0;for(var j=0;j<S.length;j++)if(S[j]<=i)f=j+1;return f}
-function paint(){for(var i=0;i<B.length;i++)for(var l=B[i][0];l<=B[i][1];l++){var e=document.getElementById('L'+(l+1));if(!e)continue;
- var c=(CLS[K.charAt(l)]||'')+(i===bc?' chg':'');e.className=c.trim()}}
-function agChange(f){var c=B.length;if(!c)return [0,0];
- if(bc>=0&&shown(B[bc]))bc=(bc+(f?1:c-1))%c;else{var below=-1;for(var i=0;i<c;i++)if(top0(B[i][0])>=scrollY){below=i;break}
-  if(f)bc=below<0?0:below;else{bc=(below<0?c:below)-1;if(bc<0)bc=c-1}}
- paint();follow=false;var t=top0(B[bc][0]);if(t<scrollY||t+20>scrollY+innerHeight)window.scrollTo(scrollX,t-innerHeight/3);
- return [bc+1,fileOf(B[bc][0])]}
-function agFile(i){var t=top0(S[i]);follow=false;window.scrollTo(0,t-4)}
-function agLine(l){var e=document.getElementById('L'+l);if(e){e.className='jump';e.scrollIntoView({block:'center'})}}
-addEventListener('touchstart',function(){touch=Date.now()+1e9},{passive:true});
-addEventListener('touchend',function(){touch=Date.now()+700},{passive:true});
-addEventListener('scroll',function(){if(Date.now()>touch)return;var at=innerHeight+scrollY>=document.documentElement.scrollHeight-4;
- if(at!==follow){follow=at;Agdroid.scrolled(at)}},{passive:true});
-</script></body></html>"""
+/**
+ * HTML текстовой страницы: стиль и скрипт из `assets/text`, подсветка кода — highlight.js markdown-страниц, если нужна.
+ * Без `minimum-scale` длинная строка увеличивает `innerHeight`, и скрипт считает видимым то, что под экраном.
+ */
+fun textPageHtml(css: String, highlight: Boolean, asset: (String) -> String): String =
+    """<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1">
+<style id="agterm-theme">$css</style><style>${asset("text/page.css")}</style></head><body><pre id="t"></pre>
+<script>${if (highlight) asset("markdown/highlight-11.11.1.min.js") else ""}</script><script>${asset("text/page.js")}</script></body></html>"""
 
 /**
  * Текстовая страница: файл целиком или, у лога, хвост раз в секунду, пока страница следит за концом и видна ([active]).
@@ -282,7 +242,7 @@ fun TextPageView(
     onLoad: (WebLoad, String?) -> Unit = { _, _ -> },
 ) {
     val src = page.source as PageSource.Text
-    val colors = pageColors()
+    val colors = pageColors(page.backgroundColor)
     val state by controller.state.collectAsState()
     val searchOpen by controller.searchOpen.collectAsState()
     val scope = rememberCoroutineScope()
@@ -317,13 +277,18 @@ fun TextPageView(
                     }
                     controller.ready = CompletableDeferred()
                     controller.web = this
-                    loadDataWithBaseURL("https://text.agterm-page.invalid/", textPageHtml(colors.css(styled = true)), "text/html", "utf-8", null)
+                    loadDataWithBaseURL("https://text.agterm-page.invalid/", textPageHtml(colors.css(styled = true), controller.highlights) { n -> c.assets.open(n).bufferedReader().use { it.readText() } }, "text/html", "utf-8", null)
                 }
             }, onRelease = { if (controller.web === it) controller.web = null; it.destroy() }) }
             error?.let { Text(it, Modifier.align(Alignment.Center).padding(24.dp), color = MaterialTheme.colorScheme.error) }
         }
     }
 
+    // тема сменилась при открытой странице
+    LaunchedEffect(controller, colors, generation) {
+        controller.js("agTheme(${Json.encodeToString(colors.css(styled = true))})")
+        controller.web?.setBackgroundColor(android.graphics.Color.parseColor(colors.background))
+    }
     // начальные перенос и слежение
     LaunchedEffect(controller, generation) {
         controller.js("agWrap(${state.wrap})")

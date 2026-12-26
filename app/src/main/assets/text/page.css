@@ -1,0 +1,23 @@
+html{background-color:var(--agterm-background)}body{margin:0;padding:8px 0 24px;--muted:color-mix(in srgb,var(--agterm-foreground) 55%,transparent)}
+pre{margin:0;font:12px/1.45 ui-monospace,monospace;white-space:pre;width:max-content;min-width:100%}
+pre>div{position:relative;min-height:1.45em;padding:0 10px}
+body.wrap pre{white-space:pre-wrap;overflow-wrap:anywhere;width:auto}
+body.num pre>div{padding-left:calc(var(--digits)*1ch + 22px);counter-increment:line}
+body.num pre>div::before{content:counter(line);position:absolute;left:0;width:calc(var(--digits)*1ch + 10px);text-align:right;color:var(--muted)}
+/* большой файл: строки за экраном не рисуются (вчетверо быстрее), ширину и высоту тогда надо знать заранее */
+body.big:not(.wrap) pre{min-width:max(100%,calc(var(--cols)*1ch + var(--digits)*1ch + 32px))}
+body.big:not(.wrap) pre>div{content-visibility:auto;contain-intrinsic-height:1.45em}
+mark{background:color-mix(in srgb,var(--agterm-color-3) 45%,transparent);color:inherit;border-radius:2px}
+mark.cur{background:var(--agterm-color-3);color:var(--agterm-background)}
+.jump{background:color-mix(in srgb,var(--agterm-color-3) 30%,transparent)}
+.da{background:color-mix(in srgb,var(--agterm-color-2) 16%,transparent)}.dd{background:color-mix(in srgb,var(--agterm-color-1) 16%,transparent)}
+.da .mk{color:var(--agterm-color-2)}.dd .mk{color:var(--agterm-color-1)}.dh{color:var(--agterm-color-4)}
+.chg{box-shadow:inset 4px 0 0 var(--agterm-color-3)}
+body.table #L1{font-weight:bold;position:sticky;top:0;z-index:1;background:var(--agterm-background);border-bottom:1px solid color-mix(in srgb,currentColor 25%,transparent)}
+.hljs-keyword,.hljs-selector-tag,.hljs-doctag{color:var(--agterm-color-5)}
+.hljs-string,.hljs-regexp,.hljs-addition,.hljs-symbol{color:var(--agterm-color-2)}
+.hljs-number,.hljs-literal,.hljs-attr,.hljs-attribute,.hljs-property,.hljs-variable,.hljs-template-variable{color:var(--agterm-color-6)}
+.hljs-title,.hljs-section,.hljs-built_in{color:var(--agterm-color-4)}
+.hljs-type,.hljs-title.class_{color:var(--agterm-color-11)}
+.hljs-comment,.hljs-quote,.hljs-meta{color:var(--muted);font-style:italic}
+.hljs-deletion{color:var(--agterm-color-1)}
