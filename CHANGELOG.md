@@ -9,6 +9,9 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 ### Added
 
 - `agterm-server` hosts now serve their session list, actions, terminal, pages and notifications, matching the iPhone app's single-catalog stream.
+### Fixed
+
+- A page's own reload request without `current` reloads the page shown now, as on the Mac and the iPhone; only an explicit `current: false` reloads the original page.
 
 ## [0.13.0] - 2026-12-25
 
