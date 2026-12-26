@@ -36,15 +36,25 @@ public final class TerminalLinks {
                 if (pieces[i] == row && column >= pieces[i + 1] && column < pieces[i + 2]) return true;
             return false;
         }
+
+        /** Last buffer row occupied by this link. */
+        public int lastRow() {
+            return pieces[pieces.length - 3];
+        }
     }
 
     /** The link under a cell, or null. */
     public static String at(TerminalBuffer screen, int columns, int rows, int column, int row) {
+        return at(screen, columns, rows, column, row, rows - 1);
+    }
+
+    /** The link under a cell, requiring the full resolved link to fit within {@code maxRow}. */
+    public static String at(TerminalBuffer screen, int columns, int rows, int column, int row, int maxRow) {
         int first = Math.max(row - REACH, -screen.getActiveTranscriptRows());
         int last = Math.min(row + REACH, rows - 1);
-        if (row < first || row > last) return null;
+        if (row < first || row > last || row > maxRow) return null;
         for (Link link : scan(screen, columns, rows, first, last))
-            if (link.covers(column, row)) return link.url;
+            if (link.covers(column, row) && link.lastRow() <= maxRow) return link.url;
         return null;
     }
 
@@ -53,8 +63,13 @@ public final class TerminalLinks {
      * link, or two links, names no single address.
      */
     public static String selected(TerminalBuffer screen, int columns, int rows, int x1, int y1, int x2, int y2) {
+        return selected(screen, columns, rows, x1, y1, x2, y2, rows - 1);
+    }
+
+    /** As {@link #selected(TerminalBuffer, int, int, int, int, int, int)}, requiring the full resolved link to fit within {@code maxRow}. */
+    public static String selected(TerminalBuffer screen, int columns, int rows, int x1, int y1, int x2, int y2, int maxRow) {
         for (Link link : scan(screen, columns, rows, y1, y2))
-            if (link.covers(x1, y1) && link.covers(x2, y2)) return link.url;
+            if (link.covers(x1, y1) && link.covers(x2, y2) && link.lastRow() <= maxRow) return link.url;
         return null;
     }
 

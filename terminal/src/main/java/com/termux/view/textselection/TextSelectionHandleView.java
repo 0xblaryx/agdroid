@@ -1,6 +1,8 @@
 /*
  * Modified by the agdroid authors (2026) from Termux terminal-view v0.118.3 (Apache License 2.0):
- * a handle moved before its window is laid out keeps its size, so the first selection has handles too.
+ * a handle moved before its window is laid out keeps its size, so the first selection has handles too;
+ * handle visibility clips to TerminalView.getVisibleHeight() (above IME/cover) and drags report the exact handle tip so
+ * TerminalView's unified transform stays exact at any zoom or shift.
  */
 package com.termux.view.textselection;
 
@@ -30,6 +32,7 @@ public class TextSelectionHandleView extends View {
     private Drawable mHandleDrawable;
 
     private boolean mIsDragging;
+    private boolean mSuppressDraw;
 
     final int[] mTempCoords = new int[2];
     Rect mTempRect;
@@ -110,7 +113,8 @@ public class TextSelectionHandleView extends View {
     }
 
     public void show() {
-        if (!isPositionVisible()) {
+        int visibleHeight = visibleHandleHeight();
+        if (visibleHeight <= 0) {
             hide();
             return;
         }
@@ -120,6 +124,8 @@ public class TextSelectionHandleView extends View {
         removeFromParent();
 
         initHandle(); // init the handle
+        mHandle.setWidth(mHandleWidth);
+        mHandle.setHeight(visibleHeight);
         invalidate(); // invalidate to make sure onDraw is called
 
         final int[] coords = mTempCoords;
@@ -133,6 +139,7 @@ public class TextSelectionHandleView extends View {
 
     public void hide() {
         mIsDragging = false;
+        mSuppressDraw = false;
 
         if (mHandle != null) {
             mHandle.dismiss();
@@ -162,7 +169,9 @@ public class TextSelectionHandleView extends View {
         mPointX = (int) (x - (isShowing() ? oldHotspotX : mHotspotX));
         mPointY = y;
 
-        if (isPositionVisible()) {
+        int visibleHeight = visibleHandleHeight();
+        if (visibleHeight > 0) {
+            mSuppressDraw = false;
             int[] coords = null;
 
             if (isShowing()) {
@@ -171,7 +180,7 @@ public class TextSelectionHandleView extends View {
                 int x1 = coords[0] + mPointX;
                 int y1 = coords[1] + mPointY;
                 if (mHandle != null)
-                    mHandle.update(x1, y1, -1, -1); // keep the size: a view not laid out yet would give the window 0x0
+                    mHandle.update(x1, y1, mHandleWidth, visibleHeight);
             } else {
                 show();
             }
@@ -188,6 +197,20 @@ public class TextSelectionHandleView extends View {
                     mLastParentY = coords[1];
                 }
             }
+        } else if (mIsDragging && isShowing() && mHandle != null) {
+            // Preserve live popup touch capture while the finger holds at/past the cover boundary without painting over cover.
+            mSuppressDraw = true;
+            int[] coords = mTempCoords;
+            terminalView.getLocationInWindow(coords);
+            int clampedTop = coords[1] + Math.max(0, terminalView.getVisibleHeight() - 1);
+            mHandle.update(coords[0] + mPointX, clampedTop, 1, 1);
+            if (coords[0] != mLastParentX || coords[1] != mLastParentY) {
+                mTouchToWindowOffsetX += coords[0] - mLastParentX;
+                mTouchToWindowOffsetY += coords[1] - mLastParentY;
+                mLastParentX = coords[0];
+                mLastParentY = coords[1];
+            }
+            invalidate();
         } else {
             hide();
         }
@@ -213,7 +236,7 @@ public class TextSelectionHandleView extends View {
         final int left = hostView.getLeft();
         final int right = hostView.getWidth();
         final int top = hostView.getTop();
-        final int bottom = hostView.getHeight();
+        final int bottom = hostView.getVisibleHeight();
 
         if (mTempRect == null) {
             mTempRect = new Rect();
@@ -239,16 +262,16 @@ public class TextSelectionHandleView extends View {
     }
 
     private boolean isPositionVisible() {
-        // Always show a dragging handle.
-        if (mIsDragging) {
-            return true;
-        }
+        return visibleHandleHeight() > 0;
+    }
 
+    /** Height of this handle's popup that fits within the visible viewport above any bottom cover; 0 when hidden. */
+    private int visibleHandleHeight() {
         final TerminalView hostView = terminalView;
         final int left = 0;
         final int right = hostView.getWidth();
         final int top = 0;
-        final int bottom = hostView.getHeight();
+        final int bottom = hostView.getVisibleHeight();
 
         if (mTempRect == null) {
             mTempRect = new Rect();
@@ -261,7 +284,7 @@ public class TextSelectionHandleView extends View {
 
         final ViewParent parent = hostView.getParent();
         if (parent == null || !parent.getChildVisibleRect(hostView, clip, null)) {
-            return false;
+            return mIsDragging && hostView.getBottomCover() <= 0 ? mHandleHeight : 0;
         }
 
         final int[] coords = mTempCoords;
@@ -269,12 +292,24 @@ public class TextSelectionHandleView extends View {
         final int posX = coords[0] + mPointX + (int) mHotspotX;
         final int posY = coords[1] + mPointY + (int) mHotspotY;
 
-        return posX >= clip.left && posX <= clip.right &&
-            posY >= clip.top && posY <= clip.bottom;
+        if (hostView.getBottomCover() > 0) {
+            // Even while actively dragging, never allow the handle popup to overlap the raised key bar / IME cover.
+            if (posY >= clip.bottom) return 0;
+            if (!mIsDragging && (posX < clip.left || posX > clip.right || posY < clip.top)) return 0;
+            return Math.min(mHandleHeight, Math.max(0, clip.bottom - posY));
+        }
+        if (mIsDragging) {
+            return mHandleHeight;
+        }
+        if (posX < clip.left || posX > clip.right || posY < clip.top) {
+            return 0;
+        }
+        return posY <= clip.bottom ? mHandleHeight : 0;
     }
 
     @Override
     public void onDraw(Canvas c) {
+        if (mSuppressDraw) return;
         final int width = mHandleDrawable.getIntrinsicWidth();
         int height = mHandleDrawable.getIntrinsicHeight();
         mHandleDrawable.setBounds(0, 0, width, height);
@@ -304,7 +339,7 @@ public class TextSelectionHandleView extends View {
                 final float rawY = event.getRawY();
 
                 final float newPosX = rawX - mTouchToWindowOffsetX + mHotspotX;
-                final float newPosY = rawY - mTouchToWindowOffsetY + mHotspotY + mTouchOffsetY;
+                final float newPosY = rawY - mTouchToWindowOffsetY + mHotspotY;
 
                 mCursorController.updatePosition(this, Math.round(newPosX), Math.round(newPosY));
                 break;
@@ -313,6 +348,18 @@ public class TextSelectionHandleView extends View {
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 mIsDragging = false;
+                mSuppressDraw = false;
+                // Recompute visibility and clip bounds immediately once the drag ends.
+                int shown = visibleHandleHeight();
+                if (shown <= 0) {
+                    hide();
+                } else if (isShowing() && mHandle != null) {
+                    final int[] coords = mTempCoords;
+                    terminalView.getLocationInWindow(coords);
+                    mHandle.update(coords[0] + mPointX, coords[1] + mPointY, mHandleWidth, shown);
+                }
+                terminalView.invalidate();
+                break;
         }
         return true;
     }

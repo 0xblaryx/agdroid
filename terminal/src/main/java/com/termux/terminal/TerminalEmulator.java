@@ -1,6 +1,8 @@
 /*
  * Modified by the agdroid authors (2026) from Termux terminal-emulator v0.118.3 (Apache License 2.0):
- * kitty graphics commands in APC go to KittyImages, whose placeholder cells (U+10EEEE) the renderer draws as images.
+ * kitty graphics commands in APC go to KittyImages, whose placeholder cells (U+10EEEE) the renderer draws as images;
+ * canEncodeMousePosition reports whether a cell can be encoded under the active mouse protocol (for balanced release);
+ * append, sendMouseReleaseResponse, sendMouseTap, and encodePaste mark protocol replies separately from atomic user writes.
  */
 package com.termux.terminal;
 
@@ -367,6 +369,45 @@ public final class TerminalEmulator {
             return transcriptRows;
     }
 
+    /** True when {@link #sendMouseEvent} can encode {@code (column, row)} under the active mouse protocol. */
+    public boolean canEncodeMousePosition(int column, int row) {
+        if (column < 1) column = 1;
+        if (column > mColumns) column = mColumns;
+        if (row < 1) row = 1;
+        if (row > mRows) row = mRows;
+        return isDecsetInternalBitSet(DECSET_BIT_MOUSE_PROTOCOL_SGR) || (column <= 255 - 32 && row <= 255 - 32);
+    }
+
+    /** Sends a balancing mouse release marked as a protocol response so cover gates never leave remote drags stuck. */
+    public void sendMouseReleaseResponse(int mouseButton, int column, int row) {
+        mSession.beginResponse();
+        try {
+            sendMouseEvent(mouseButton, column, row, false);
+        } finally {
+            mSession.endResponse();
+        }
+    }
+
+    /** Sends an atomic press+release pair in one write so cover gates either admit both or drop both together. */
+    public void sendMouseTap(int mouseButton, int column, int row) {
+        if (column < 1) column = 1;
+        if (column > mColumns) column = mColumns;
+        if (row < 1) row = 1;
+        if (row > mRows) row = mRows;
+        if (isDecsetInternalBitSet(DECSET_BIT_MOUSE_PROTOCOL_SGR)) {
+            mSession.write(String.format("\033[<%d;%d;%dM\033[<%d;%d;%dm", mouseButton, column, row, mouseButton, column, row));
+        } else {
+            boolean out_of_bounds = column > 255 - 32 || row > 255 - 32;
+            if (!out_of_bounds) {
+                byte[] data = {
+                    '\033', '[', 'M', (byte) (32 + mouseButton), (byte) (32 + column), (byte) (32 + row),
+                    '\033', '[', 'M', (byte) (32 + 3), (byte) (32 + column), (byte) (32 + row),
+                };
+                mSession.write(data, 0, data.length);
+            }
+        }
+    }
+
     /**
      * @param mouseButton one of the MOUSE_* constants of this class.
      */
@@ -506,8 +547,13 @@ public final class TerminalEmulator {
      * @param length the number of bytes in the array to process
      */
     public void append(byte[] buffer, int length) {
-        for (int i = 0; i < length; i++)
-            processByte(buffer[i]);
+        mSession.beginResponse();
+        try {
+            for (int i = 0; i < length; i++)
+                processByte(buffer[i]);
+        } finally {
+            mSession.endResponse();
+        }
     }
 
     private void processByte(byte byteToProcess) {
@@ -2590,18 +2636,20 @@ public final class TerminalEmulator {
         }
     }
 
-    /** If DECSET 2004 is set, prefix paste with "\033[200~" and suffix with "\033[201~". */
-    public void paste(String text) {
+    /** Encodes pasted text (stripping ESC/C1, normalizing newlines, and wrapping DECSET 2004 brackets if active). */
+    public String encodePaste(String text) {
         // First: Always remove escape key and C1 control characters [0x80,0x9F]:
         text = text.replaceAll("(\u001B|[\u0080-\u009F])", "");
         // Second: Replace all newlines (\n) or CRLF (\r\n) with carriage returns (\r).
         text = text.replaceAll("\r?\n", "\r");
+        return isDecsetInternalBitSet(DECSET_BIT_BRACKETED_PASTE_MODE)
+            ? "\033[200~" + text + "\033[201~"
+            : text;
+    }
 
-        // Then: Implement bracketed paste mode if enabled:
-        boolean bracketed = isDecsetInternalBitSet(DECSET_BIT_BRACKETED_PASTE_MODE);
-        if (bracketed) mSession.write("\033[200~");
-        mSession.write(text);
-        if (bracketed) mSession.write("\033[201~");
+    /** If DECSET 2004 is set, prefix paste with "\033[200~" and suffix with "\033[201~". */
+    public void paste(String text) {
+        mSession.write(encodePaste(text));
     }
 
     /** http://www.vt100.net/docs/vt510-rm/DECSC */

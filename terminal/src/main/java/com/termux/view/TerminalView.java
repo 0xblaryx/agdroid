@@ -11,7 +11,10 @@
  * touches act on what is drawn under them; in a split (setPaneSwitch) a clearly sideways drag pulls past the edge
  * toward the pane beside it and switches on lift (PaneSwipe);
  * dragging on after a long press adds words to the selection;
- * holdPicture keeps what is drawn, or nothing, on screen while the emulator goes on taking output, until showLive.
+ * holdPicture keeps what is drawn, or nothing, on screen while the emulator goes on taking output, until showLive;
+ * setBottomCover shifts a fitted grid or pans a kept grid minimally to keep the cursor above the IME/key bar/compose
+ * cover without resizing the PTY, suspends auto-following on manual pan/scroll and resumes on input, and routes drawing,
+ * hit-testing, selection handles and floating toolbar coordinates through one unified transform (as agterm's iPhone app does).
  */
 package com.termux.view;
 
@@ -93,7 +96,25 @@ public final class TerminalView extends View {
     private float mZoom = 1f, mPanX, mPanY;
     private boolean mZoomFitted, mTwoFingers;
     private float mLastFocusX, mLastFocusY, mLastSpan;
-    private final android.graphics.Matrix mToContent = new android.graphics.Matrix();
+    // pixels covered from the bottom by IME, key bar or compose panel, and the upward shift on a fitted grid
+    private int mBottomCover;
+    private float mViewportShiftY;
+    // auto-follow cursor on cover/input; suspended on manual pan or local scroll, resumed on input
+    private boolean mFollowsCursor = true;
+    private boolean mManuallyPanned;
+    // a touch stream that started inside or crossed into the covered bottom area is ignored until lift/cancel
+    private boolean mTouchBlocked;
+    // active non-blocked pointer state, so a growing bottom cover can cancel it and balance any reported mouse press
+    private boolean mPointerActive;
+    private float mActivePointerY = -1f;
+    private boolean mMousePrimaryPressed;
+    private int mLastValidMouseX = 1, mLastValidMouseY = 1;
+    // stream-local finger scroll flag and active mouse-reporting fling state
+    private boolean mScrolledWithFinger;
+    private boolean mMouseFlingActive;
+    private float mMouseFlingAnchorY = -1f;
+    private int mMouseFlingRow1 = -1;
+    private final int[] mCursorCols = new int[2];
     /** A one-finger drag over a kept grid wider than the view: 0 undecided, 1 pans sideways until lift, -1 as before. */
     private int mSideways;
     private float mSideDownX, mSideDownY, mSideLastX;
@@ -168,6 +189,27 @@ public final class TerminalView extends View {
      */
     private String[] mAutoFillHints = new String[0];
 
+    /** Live ownership gate queried on every user input/gesture/IME callback to prevent stale writes under a page. */
+    public interface InputGate {
+        boolean isAllowed();
+        long epoch();
+    }
+
+    private InputGate mInputGate;
+    private long mTouchEpoch;
+
+    public void setInputGate(@Nullable InputGate gate) {
+        mInputGate = gate;
+    }
+
+    private boolean isInputAllowed() {
+        return mInputGate == null || mInputGate.isAllowed();
+    }
+
+    private long currentInputEpoch() {
+        return mInputGate != null ? mInputGate.epoch() : 0L;
+    }
+
     private final boolean mAccessibilityEnabled;
 
     private static final String LOG_TAG = "TerminalView";
@@ -176,27 +218,33 @@ public final class TerminalView extends View {
         super(context, attributes);
         mGestureRecognizer = new GestureAndScaleRecognizer(context, new GestureAndScaleRecognizer.Listener() {
 
-            boolean scrolledWithFinger;
-
             @Override
             public boolean onUp(MotionEvent event) {
                 mScrollRemainder = 0.0f;
                 if (mScroller.isFinished()) settleHistory();
-                if (mEmulator != null && mEmulator.isMouseTrackingActive() && !event.isFromSource(InputDevice.SOURCE_MOUSE) && !isSelectingText() && !scrolledWithFinger) {
-                    if (openLink(event) || openImage(event)) { mTapOpened = event.getDownTime(); return true; }
-                    // Quick event processing when mouse tracking is active - do not wait for check of double tapping
-                    // for zooming.
-                    sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, true);
-                    sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, false);
+                if (!isInputAllowed() || currentInputEpoch() != mTouchEpoch) {
+                    mScrolledWithFinger = false;
                     return true;
                 }
-                scrolledWithFinger = false;
+                if (mEmulator != null && mEmulator.isMouseTrackingActive() && !event.isFromSource(InputDevice.SOURCE_MOUSE) && !isSelectingText() && !mScrolledWithFinger) {
+                    if (event.getY() >= getVisibleHeight()) return true;
+                    if (openLink(event) || openImage(event)) { mTapOpened = event.getDownTime(); return true; }
+                    // Quick event processing when mouse tracking is active - do not wait for check of double tapping
+                    // for zooming. Send press+release atomically so a queued write never strands a press.
+                    int[] tapCell = getColumnAndRow(event, false);
+                    mEmulator.sendMouseTap(TerminalEmulator.MOUSE_LEFT_BUTTON, tapCell[0] + 1, tapCell[1] + 1);
+                    mTapOpened = event.getDownTime();
+                    return true;
+                }
+                mScrolledWithFinger = false;
                 return false;
             }
 
             @Override
             public boolean onSingleTapUp(MotionEvent event) {
                 if (mEmulator == null) return true;
+                if (!isInputAllowed() || currentInputEpoch() != mTouchEpoch) return true;
+                if (event.getY() >= getVisibleHeight()) return true;
 
                 if (isSelectingText()) {
                     stopTextSelectionMode();
@@ -213,20 +261,18 @@ public final class TerminalView extends View {
             @Override
             public boolean onScroll(MotionEvent e, float distanceX, float distanceY) {
                 if (mEmulator == null) return true;
+                float scaledDy = distanceY / getContentScale();
                 if (mEmulator.isMouseTrackingActive() && e.isFromSource(InputDevice.SOURCE_MOUSE)) {
-                    // If moving with mouse pointer while pressing button, report that instead of scroll.
-                    // This means that we never report moving with button press-events for touch input,
-                    // since we cannot just start sending these events without a starting press event,
-                    // which we do not do for touch input, only mouse in onTouchEvent().
-                    sendMouseEventCode(e, TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, true);
+                    // Tracked mouse drags are emitted exclusively through touch(ACTION_MOVE) while mMousePrimaryPressed is true.
+                    return true;
                 } else if (scrollsHistory() && !e.isFromSource(InputDevice.SOURCE_MOUSE)) {
-                    scrolledWithFinger = true;
-                    setHistoryPosition(historyPosition() + distanceY);
+                    mScrolledWithFinger = true;
+                    setHistoryPosition(historyPosition() + scaledDy);
                 } else {
-                    scrolledWithFinger = true;
-                    distanceY += mScrollRemainder;
-                    int deltaRows = (int) (distanceY / mRenderer.mFontLineSpacing);
-                    mScrollRemainder = distanceY - deltaRows * mRenderer.mFontLineSpacing;
+                    mScrolledWithFinger = true;
+                    scaledDy += mScrollRemainder;
+                    int deltaRows = (int) (scaledDy / mRenderer.mFontLineSpacing);
+                    mScrollRemainder = scaledDy - deltaRows * mRenderer.mFontLineSpacing;
                     doScroll(e, deltaRows);
                 }
                 return true;
@@ -242,38 +288,54 @@ public final class TerminalView extends View {
 
             @Override
             public boolean onFling(final MotionEvent e2, float velocityX, float velocityY) {
-                if (mEmulator == null) return true;
+                if (mEmulator == null || e2.isFromSource(InputDevice.SOURCE_MOUSE)) return true;
                 // Do not start scrolling until last fling has been taken care of:
                 if (!mScroller.isFinished()) return true;
 
                 if (scrollsHistory()) {
-                    glideHistory(velocityY);
+                    glideHistory(velocityY / getContentScale());
                     return true;
                 }
                 final boolean mouseTrackingAtStartOfFling = mEmulator.isMouseTrackingActive();
                 float SCALE = 0.25f;
                 if (mouseTrackingAtStartOfFling) {
+                    int wheelRow1 = (mMouseStartDownTime == e2.getDownTime())
+                        ? mMouseScrollStartY
+                        : (getColumnAndRow(e2, false)[1] + 1);
+                    if (e2.getY() >= getVisibleHeight() || isMouseRowCovered(wheelRow1)) return true;
+                    mMouseFlingActive = true;
+                    mMouseFlingAnchorY = e2.getY();
+                    mMouseFlingRow1 = wheelRow1;
                     mScroller.fling(0, 0, 0, -(int) (velocityY * SCALE), 0, 0, -mEmulator.mRows / 2, mEmulator.mRows / 2);
                 } else {
+                    mMouseFlingActive = false;
                     mScroller.fling(0, mTopRow, 0, -(int) (velocityY * SCALE), 0, 0, -mEmulator.getScreen().getActiveTranscriptRows(), 0);
                 }
 
+                final long flingEpoch = mTouchEpoch;
                 post(new Runnable() {
                     private int mLastY = 0;
 
                     @Override
                     public void run() {
-                        if (mouseTrackingAtStartOfFling != mEmulator.isMouseTrackingActive()) {
+                        if (!isInputAllowed() || currentInputEpoch() != flingEpoch
+                            || mouseTrackingAtStartOfFling != mEmulator.isMouseTrackingActive()
+                            || (mouseTrackingAtStartOfFling && (!mMouseFlingActive || mMouseFlingAnchorY >= getVisibleHeight() || isMouseRowCovered(mMouseFlingRow1)))) {
                             mScroller.abortAnimation();
+                            mMouseFlingActive = false;
                             return;
                         }
-                        if (mScroller.isFinished()) return;
+                        if (mScroller.isFinished()) {
+                            if (mouseTrackingAtStartOfFling) mMouseFlingActive = false;
+                            return;
+                        }
                         boolean more = mScroller.computeScrollOffset();
                         int newY = mScroller.getCurrY();
                         int diff = mouseTrackingAtStartOfFling ? (newY - mLastY) : (newY - mTopRow);
                         doScroll(e2, diff);
                         mLastY = newY;
-                        if (more) post(this);
+                        if (more) postOnAnimation(this);
+                        else if (mouseTrackingAtStartOfFling) mMouseFlingActive = false;
                     }
                 });
 
@@ -299,7 +361,9 @@ public final class TerminalView extends View {
 
             @Override
             public void onLongPress(MotionEvent event) {
-                if (mGestureRecognizer.isInProgress()) return;
+                if (!isInputAllowed() || currentInputEpoch() != mTouchEpoch) return;
+                if (mGestureRecognizer.isInProgress() || event.getY() >= getVisibleHeight()) return;
+                if (mEmulator != null && mBottomCover > 0 && getColumnAndRow(event, true)[1] > getMaxVisibleRow()) return;
                 if (mClient.onLongPress(event)) return;
                 if (!isSelectingText()) {
                     performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
@@ -392,13 +456,23 @@ public final class TerminalView extends View {
         // keyboard on Android TV (see https://github.com/termux/termux-app/issues/221).
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN;
 
+        final long connectionEpoch = currentInputEpoch();
         return new BaseInputConnection(this, true) {
             // agdroid: недописанное слово клавиатуры («композиция») уходит в терминал сразу, по букве, как на iOS;
             // правку слова клавиатурой (автозамена, подсказка) доводим стиранием и допечаткой разницы.
             private String sentComposing = "";
 
+            private boolean connectionAllowed() {
+                if (!isInputAllowed() || currentInputEpoch() != connectionEpoch) {
+                    sentComposing = "";
+                    getEditable().clear();
+                    return false;
+                }
+                return true;
+            }
+
             private void replaceComposing(String next) {
-                if (mEmulator == null) { sentComposing = ""; return; }
+                if (mEmulator == null || !connectionAllowed()) { sentComposing = ""; return; }
                 ComposingDiff d = ComposingDiff.of(sentComposing, next);
                 KeyEvent deleteKey = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL);
                 for (int i = 0; i < d.erase; i++) sendKeyEvent(deleteKey);
@@ -407,8 +481,15 @@ public final class TerminalView extends View {
             }
 
             @Override
+            public boolean sendKeyEvent(KeyEvent event) {
+                if (!connectionAllowed()) return false;
+                return super.sendKeyEvent(event);
+            }
+
+            @Override
             public boolean setComposingText(CharSequence text, int newCursorPosition) {
                 if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) mClient.logInfo(LOG_TAG, "IME: setComposingText(\"" + text + "\")");
+                if (!connectionAllowed()) return false;
                 replaceComposing(text.toString());
                 return true;
             }
@@ -427,7 +508,7 @@ public final class TerminalView extends View {
                 if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) {
                     mClient.logInfo(LOG_TAG, "IME: commitText(\"" + text + "\", " + newCursorPosition + ")");
                 }
-                if (mEmulator == null) return true;
+                if (mEmulator == null || !connectionAllowed()) return false;
                 // слово, набранное композицией, заменяется итоговым: уходит только разница
                 replaceComposing(text.toString());
                 sentComposing = "";
@@ -440,6 +521,7 @@ public final class TerminalView extends View {
                 if (TERMINAL_VIEW_KEY_LOGGING_ENABLED) {
                     mClient.logInfo(LOG_TAG, "IME: deleteSurroundingText(" + leftLength + ", " + rightLength + ")");
                 }
+                if (!connectionAllowed()) return false;
                 // The stock Samsung keyboard with 'Auto check spelling' enabled sends leftLength > 1.
                 KeyEvent deleteKey = new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL);
                 for (int i = 0; i < leftLength; i++) sendKeyEvent(deleteKey);
@@ -447,6 +529,7 @@ public final class TerminalView extends View {
             }
 
             void sendTextToTerminal(CharSequence text) {
+                if (!connectionAllowed()) return;
                 stopTextSelectionMode();
                 final int textLengthInChars = text.length();
                 for (int i = 0; i < textLengthInChars; i++) {
@@ -526,10 +609,10 @@ public final class TerminalView extends View {
         int rowsInHistory = mEmulator.getScreen().getActiveTranscriptRows();
         if (mTopRow < -rowsInHistory) mTopRow = -rowsInHistory;
 
+        int rowShift = mEmulator.getScrollCounter();
         boolean skipScrolling = false;
         if (isSelectingText()) {
             // Do not scroll when selecting text.
-            int rowShift = mEmulator.getScrollCounter();
             if (-mTopRow + rowShift > rowsInHistory) {
                 // .. unless we're hitting the end of history transcript, in which
                 // case we abort text selection and scroll to end.
@@ -539,9 +622,13 @@ public final class TerminalView extends View {
                 mTopRow -= rowShift;
                 decrementYTextSelectionCursors(rowShift);
             }
+        } else if (!mFollowsCursor && mTopRow < 0) {
+            // Keep manual scrollback position steady while cursor following is suspended.
+            skipScrolling = true;
+            mTopRow = Math.max(-rowsInHistory, mTopRow - rowShift);
         }
 
-        if (!skipScrolling && mTopRow != 0) {
+        if (!skipScrolling && mFollowsCursor && mTopRow != 0) {
             // Scroll down if not already there.
             if (mTopRow < -3) {
                 // Awaken scroll bars only if scrolling a noticeable amount
@@ -555,6 +642,7 @@ public final class TerminalView extends View {
         }
 
         mEmulator.clearScrollCounter();
+        updateViewportTransform();
 
         invalidate();
         if (mAccessibilityEnabled) setContentDescription(getText());
@@ -605,20 +693,39 @@ public final class TerminalView extends View {
      * true and 0 if relativeToScroll is false.
      * @return Array with the column and row.
      */
+    /** Residual smooth-scroll offset in content pixels while history sits between whole rows; 0 at rest. */
+    private float activePixelOffset() {
+        if (mPixelOffset > 0f && mEmulator != null && mTopRow > -mEmulator.getScreen().getActiveTranscriptRows()) {
+            return mPixelOffset;
+        }
+        return 0f;
+    }
+
+    /** Unclamped drawn screen row under {@code viewY}, accounting for the active transform and fractional scroll. */
+    private int rawDrawnRow(float viewY) {
+        return (int) Math.floor((contentY(viewY) - mRenderer.mFontLineSpacingAndAscent - activePixelOffset()) / mRenderer.mFontLineSpacing);
+    }
+
     public int[] getColumnAndRow(MotionEvent event, boolean relativeToScroll) {
-        int column = (int) (event.getX() / mRenderer.mFontWidth);
-        int row = (int) ((event.getY() - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
+        int column = (int) Math.floor(contentX(event.getX()) / mRenderer.mFontWidth);
+        int minRow = activePixelOffset() > 0f ? -1 : 0;
+        int maxRow = mEmulator != null ? mEmulator.mRows - 1 : Integer.MAX_VALUE;
+        int row = Math.max(minRow, Math.min(rawDrawnRow(event.getY()), maxRow));
         if (relativeToScroll) {
             row += mTopRow;
         }
         return new int[] { column, row };
     }
 
-    /** Opens the web link under a tap, if there is one. */
+    /** Opens the web link under a tap, if there is one and its full wrapped range is visible above any bottom cover. */
     boolean openLink(MotionEvent event) {
-        if (mEmulator == null || mPixelOffset > 0) return false;
-        int[] cell = getColumnAndRow(event, true);
-        String url = TerminalLinks.at(mEmulator.getScreen(), mEmulator.mColumns, mEmulator.mRows, cell[0], cell[1]);
+        if (mEmulator == null || mPixelOffset > 0 || event.getY() >= getVisibleHeight()) return false;
+        int drawnRow = rawDrawnRow(event.getY());
+        if (drawnRow < 0 || drawnRow >= mEmulator.mRows) return false;
+        int column = (int) Math.floor(contentX(event.getX()) / mRenderer.mFontWidth);
+        if (column < 0 || column >= mEmulator.mColumns) return false;
+        int maxRow = mBottomCover > 0 ? getMaxVisibleRow() : mEmulator.mRows - 1;
+        String url = TerminalLinks.at(mEmulator.getScreen(), mEmulator.mColumns, mEmulator.mRows, column, drawnRow + mTopRow, maxRow);
         if (url == null) return false;
         mClient.onOpenLink(url);
         return true;
@@ -629,10 +736,10 @@ public final class TerminalView extends View {
 
     /** A tap on a kitty image shows it to the client instead of opening the keyboard (added by the agdroid authors, 2026). */
     boolean openImage(MotionEvent event) {
-        if (mEmulator == null || mRenderer == null) return false;
+        if (mEmulator == null || mRenderer == null || event.getY() >= getVisibleHeight()) return false;
         // the render was shifted down while history shows between rows
         float shift = mPixelOffset > 0 && mTopRow > -mEmulator.getScreen().getActiveTranscriptRows() ? mPixelOffset - mRenderer.mFontLineSpacing : 0;
-        int id = mRenderer.imageAt(event.getX(), event.getY() - shift);
+        int id = mRenderer.imageAt(contentX(event.getX()), contentY(event.getY()) - shift);
         if (id == 0) return false;
         KittyImages.Image image = mEmulator.getKittyImages().get(id);
         if (image == null || image.bitmap.isRecycled()) return false;
@@ -647,19 +754,55 @@ public final class TerminalView extends View {
         return true;
     }
 
+    /** True when 1-based screen row {@code row1} is partly or wholly covered by bottom cover under the active transform. */
+    private boolean isMouseRowCovered(int row1) {
+        if (mBottomCover <= 0 || mEmulator == null || mRenderer == null) return false;
+        int visible = getVisibleHeight();
+        if (visible <= 0) return true;
+        return getPointY(mTopRow + row1) > visible;
+    }
+
     /** Send a single mouse event code to the terminal. */
     void sendMouseEventCode(MotionEvent e, int button, boolean pressed) {
         int[] columnAndRow = getColumnAndRow(e, false);
         int x = columnAndRow[0] + 1;
         int y = columnAndRow[1] + 1;
         if (pressed && (button == TerminalEmulator.MOUSE_WHEELDOWN_BUTTON || button == TerminalEmulator.MOUSE_WHEELUP_BUTTON)) {
-            if (mMouseStartDownTime == e.getDownTime()) {
-                x = mMouseScrollStartX;
-                y = mMouseScrollStartY;
-            } else {
-                mMouseStartDownTime = e.getDownTime();
-                mMouseScrollStartX = x;
-                mMouseScrollStartY = y;
+            // Only touch scroll/fling streams cache their starting cell by downTime; hardware wheel ticks use current pointer coords.
+            if (!e.isFromSource(InputDevice.SOURCE_MOUSE) && e.getActionMasked() != MotionEvent.ACTION_SCROLL) {
+                if (mMouseStartDownTime == e.getDownTime()) {
+                    x = mMouseScrollStartX;
+                    y = mMouseScrollStartY;
+                } else {
+                    mMouseStartDownTime = e.getDownTime();
+                    mMouseScrollStartX = x;
+                    mMouseScrollStartY = y;
+                }
+            }
+            if (isMouseRowCovered(y)) return;
+        }
+        if (button == TerminalEmulator.MOUSE_LEFT_BUTTON || button == TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED) {
+            int clampedX = Math.max(1, Math.min(x, mEmulator.mColumns));
+            int clampedY = Math.max(1, Math.min(y, mEmulator.mRows));
+            boolean encodable = mEmulator.canEncodeMousePosition(clampedX, clampedY);
+            if (encodable) {
+                mLastValidMouseX = clampedX;
+                mLastValidMouseY = clampedY;
+            }
+            if (button == TerminalEmulator.MOUSE_LEFT_BUTTON) {
+                if (pressed) {
+                    mMousePrimaryPressed = encodable;
+                } else if (mMousePrimaryPressed) {
+                    mMousePrimaryPressed = false;
+                    if (!encodable) {
+                        // Normal visible UP at a non-encodable legacy cell (>223): release at last encodable cell.
+                        x = mLastValidMouseX;
+                        y = mLastValidMouseY;
+                    }
+                    // Route the balancing release as a protocol response so page takeover before writer drain never strands DOWN.
+                    mEmulator.sendMouseReleaseResponse(button, x, y);
+                    return;
+                }
             }
         }
         mEmulator.sendMouseEvent(button, x, y, pressed);
@@ -670,22 +813,36 @@ public final class TerminalView extends View {
         return !mEmulator.isMouseTrackingActive() && !mEmulator.isAlternateBufferActive();
     }
 
-    /** Pixel position of the screen's top in the history: 0 at the bottom, negative into it. */
+    /** Pixel position of the screen's top in the history: negative into history, positive into bottom-cover shift. */
     float historyPosition() {
-        return mTopRow * mRenderer.mFontLineSpacing - mPixelOffset;
+        return mTopRow * mRenderer.mFontLineSpacing - mPixelOffset + (isFixedGrid() ? 0f : mViewportShiftY);
     }
 
     void setHistoryPosition(float position) {
         int line = mRenderer.mFontLineSpacing;
         float top = -mEmulator.getScreen().getActiveTranscriptRows() * (float) line;
-        position = Math.min(0, Math.max(top, position));
-        int row = mSmoothScroll ? (int) Math.ceil(position / line) : Math.round(position / line);
-        float offset = mSmoothScroll ? row * line - position : 0;
-        if (offset < 0.5f) offset = 0;
-        if (row == mTopRow && offset == mPixelOffset) return;
+        float maxShift = isFixedGrid() ? 0f : maxViewportShift();
+        position = Math.min(maxShift, Math.max(top, position));
+        int row;
+        float offset;
+        float shift;
+        if (position > 0f) {
+            row = 0;
+            offset = 0f;
+            shift = position;
+        } else {
+            shift = 0f;
+            row = mSmoothScroll ? (int) Math.ceil(position / line) : Math.round(position / line);
+            offset = mSmoothScroll ? row * line - position : 0f;
+            if (offset < 0.5f) offset = 0f;
+        }
+        mFollowsCursor = false;
+        mManuallyPanned = true;
+        if (row == mTopRow && offset == mPixelOffset && shift == mViewportShiftY) return;
         userAction();
         mTopRow = row;
         mPixelOffset = offset;
+        mViewportShiftY = shift;
         if (!awakenScrollBars()) invalidate();
     }
 
@@ -693,9 +850,13 @@ public final class TerminalView extends View {
     void glideHistory(float velocityY) {
         final int start = Math.round(historyPosition());
         final int top = -mEmulator.getScreen().getActiveTranscriptRows() * mRenderer.mFontLineSpacing;
-        mScroller.fling(0, start, 0, -(int) velocityY, 0, 0, top, 0);
+        final int bottom = isFixedGrid() ? 0 : Math.round(maxViewportShift());
+        mScroller.fling(0, start, 0, -(int) velocityY, 0, 0, top, bottom);
         int line = mRenderer.mFontLineSpacing;
-        int end = Math.max(top, Math.min(0, Math.round(mScroller.getFinalY() / (float) line) * line));
+        int finalY = mScroller.getFinalY();
+        int end = finalY <= 0
+            ? Math.max(top, Math.min(0, Math.round(finalY / (float) line) * line))
+            : Math.min(bottom, finalY);
         mScroller.setFinalY(end);
         runGlide();
     }
@@ -736,11 +897,18 @@ public final class TerminalView extends View {
             if (mEmulator.isMouseTrackingActive()) {
                 sendMouseEventCode(event, up ? TerminalEmulator.MOUSE_WHEELUP_BUTTON : TerminalEmulator.MOUSE_WHEELDOWN_BUTTON, true);
             } else if (mEmulator.isAlternateBufferActive()) {
-                // Send up and down key events for scrolling, which is what some terminals do to make scroll work in
-                // e.g. less, which shifts to the alt screen without mouse handling.
-                handleKeyCode(up ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN, 0);
+                // Send up and down key events for scrolling without triggering typing cursor follow.
+                handleKeyCode(up ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN, 0, false);
             } else {
-                mTopRow = Math.min(0, Math.max(-(mEmulator.getScreen().getActiveTranscriptRows()), mTopRow + (up ? -1 : 1)));
+                mFollowsCursor = false;
+                mManuallyPanned = true;
+                if (!isFixedGrid() && mViewportShiftY > 0f && up) {
+                    mViewportShiftY = Math.max(0f, mViewportShiftY - mRenderer.mFontLineSpacing);
+                } else if (!isFixedGrid() && mTopRow == 0 && !up && maxViewportShift() > mViewportShiftY) {
+                    mViewportShiftY = Math.min(maxViewportShift(), mViewportShiftY + mRenderer.mFontLineSpacing);
+                } else {
+                    mTopRow = Math.min(0, Math.max(-(mEmulator.getScreen().getActiveTranscriptRows()), mTopRow + (up ? -1 : 1)));
+                }
                 if (!awakenScrollBars()) invalidate();
             }
         }
@@ -749,7 +917,9 @@ public final class TerminalView extends View {
     /** Overriding {@link View#onGenericMotionEvent(MotionEvent)}. */
     @Override
     public boolean onGenericMotionEvent(MotionEvent event) {
+        if (!isInputAllowed()) return false;
         if (mEmulator != null && event.isFromSource(InputDevice.SOURCE_MOUSE) && event.getAction() == MotionEvent.ACTION_SCROLL) {
+            if (event.getY() >= getVisibleHeight()) return false;
             // Handle mouse wheel scrolling.
             boolean up = event.getAxisValue(MotionEvent.AXIS_VSCROLL) > 0.0f;
             doScroll(event, up ? -3 : 3);
@@ -758,14 +928,141 @@ public final class TerminalView extends View {
         return false;
     }
 
+    private boolean anyPointerCovered(MotionEvent event) {
+        final int visible = getVisibleHeight();
+        final int lifted = event.getActionMasked() == MotionEvent.ACTION_POINTER_UP ? event.getActionIndex() : -1;
+        for (int i = 0; i < event.getPointerCount(); i++) {
+            if (i == lifted) continue;
+            if (event.getY(i) >= visible) return true;
+        }
+        return false;
+    }
+
+    private float maxPointerY(MotionEvent event) {
+        final int lifted = event.getActionMasked() == MotionEvent.ACTION_POINTER_UP ? event.getActionIndex() : -1;
+        float max = -1f;
+        for (int i = 0; i < event.getPointerCount(); i++) {
+            if (i == lifted) continue;
+            max = Math.max(max, event.getY(i));
+        }
+        return max;
+    }
+
+    /** Retires any in-progress touch/mouse/fling gesture AND deferred tap timers (e.g. when a page takes over). */
+    public void cancelActiveGestures() {
+        boolean hadPointer = mPointerActive || mTouchBlocked;
+        cancelCoveredStream(null);
+        mScroller.forceFinished(true);
+        // Keep mTouchBlocked true if a pointer stream was active so subsequent MOVE/UP cannot resume;
+        // clear it only when no pointer was down so the next fresh DOWN after uncover works cleanly.
+        mTouchBlocked = hadPointer;
+    }
+
+    /** Cancels an active touch/mouse stream once it is covered by the bottom bar/IME, balancing any reported press. */
+    private void cancelCoveredStream(@Nullable MotionEvent source) {
+        if (mMousePrimaryPressed && mEmulator != null) {
+            mEmulator.sendMouseReleaseResponse(TerminalEmulator.MOUSE_LEFT_BUTTON, mLastValidMouseX, mLastValidMouseY);
+            mMousePrimaryPressed = false;
+        }
+        if (mMouseFlingActive) {
+            mScroller.abortAnimation();
+            mMouseFlingActive = false;
+        }
+        if (mSideways == 1) {
+            mSideways = -1;
+            letGo();
+        }
+        mScrolledWithFinger = false;
+        mScrollRemainder = 0.0f;
+        mTwoFingers = false;
+        mLastSpan = 0f;
+        mPointerActive = false;
+        mActivePointerY = -1f;
+        mTouchBlocked = true;
+        long now = SystemClock.uptimeMillis();
+        MotionEvent cancel = source != null ? MotionEvent.obtain(source) : MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0);
+        cancel.setAction(MotionEvent.ACTION_CANCEL);
+        mGestureRecognizer.onTouchEvent(cancel);
+        cancel.recycle();
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     @Override
     @TargetApi(23)
     public boolean onTouchEvent(MotionEvent event) {
         if (mEmulator == null) return true;
-        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) userAction();
+        final int masked = event.getActionMasked();
+        if (masked == MotionEvent.ACTION_DOWN) {
+            mMousePrimaryPressed = false;
+            mScrolledWithFinger = false;
+            mScrollRemainder = 0.0f;
+            if (mMouseFlingActive) {
+                mScroller.abortAnimation();
+                mMouseFlingActive = false;
+            }
+            if (!isInputAllowed() || event.getY() >= getVisibleHeight()) {
+                mTouchBlocked = true;
+                mPointerActive = false;
+                mActivePointerY = -1f;
+                return false;
+            }
+            mTouchBlocked = false;
+            mPointerActive = true;
+            mTouchEpoch = currentInputEpoch();
+            mActivePointerY = event.getY();
+            userAction();
+        } else if (mTouchBlocked) {
+            if (masked == MotionEvent.ACTION_UP || masked == MotionEvent.ACTION_CANCEL) {
+                mTouchBlocked = false;
+                mPointerActive = false;
+                mActivePointerY = -1f;
+            }
+            return false;
+        } else if (!isInputAllowed() || currentInputEpoch() != mTouchEpoch) {
+            cancelCoveredStream(event);
+            if (masked == MotionEvent.ACTION_UP || masked == MotionEvent.ACTION_CANCEL) {
+                mTouchBlocked = false;
+            }
+            return false;
+        } else if (masked == MotionEvent.ACTION_CANCEL) {
+            if (isSelectingText()) {
+                if (mMousePrimaryPressed && mEmulator != null) {
+                    mEmulator.sendMouseReleaseResponse(TerminalEmulator.MOUSE_LEFT_BUTTON, mLastValidMouseX, mLastValidMouseY);
+                    mMousePrimaryPressed = false;
+                }
+                mPointerActive = false;
+                mActivePointerY = -1f;
+                mTouchBlocked = false;
+                mScrolledWithFinger = false;
+                mScrollRemainder = 0.0f;
+                updateFloatingToolbarVisibility(event);
+                getTextSelectionCursorController().drag(event);
+                mGestureRecognizer.onTouchEvent(event);
+                return true;
+            }
+            cancelCoveredStream(event);
+            mTouchBlocked = false;
+            return true;
+        } else if (!isSelectingText() && anyPointerCovered(event)) {
+            // Stream started above cover and any surviving finger/pointer crossed into it: cancel once and balance mouse press.
+            cancelCoveredStream(event);
+            if (masked == MotionEvent.ACTION_UP) {
+                mTouchBlocked = false;
+            }
+            return true;
+        } else {
+            if (masked == MotionEvent.ACTION_UP) {
+                if (isSelectingText() && mMousePrimaryPressed && mEmulator != null) {
+                    mEmulator.sendMouseReleaseResponse(TerminalEmulator.MOUSE_LEFT_BUTTON, mLastValidMouseX, mLastValidMouseY);
+                    mMousePrimaryPressed = false;
+                }
+                mPointerActive = false;
+                mActivePointerY = -1f;
+            } else {
+                mActivePointerY = maxPointerY(event);
+            }
+        }
         if (isFixedGrid() && !event.isFromSource(InputDevice.SOURCE_MOUSE)) {
-            final int masked = event.getActionMasked();
             if (masked == MotionEvent.ACTION_DOWN) mTwoFingers = false;
             if (!mTwoFingers && event.getPointerCount() >= 2 && !isSelectingText()) {
                 // the first finger's touch is not a tap or a scroll any more
@@ -784,13 +1081,7 @@ public final class TerminalView extends View {
                 return true;
             }
             if (sideways(event)) return true;
-            mToContent.setTranslate(mPanX, mPanY);
-            mToContent.postScale(1f / mZoom, 1f / mZoom);
-            MotionEvent inGrid = MotionEvent.obtain(event);
-            inGrid.transform(mToContent);
-            boolean handled = touch(inGrid);
-            inGrid.recycle();
-            return handled;
+            return touch(event);
         }
         if (mPaneSwitch != null && !event.isFromSource(InputDevice.SOURCE_MOUSE) && sideways(event)) return true;
         return touch(event);
@@ -812,29 +1103,32 @@ public final class TerminalView extends View {
             mGestureRecognizer.onTouchEvent(event);
             return true;
         } else if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+            if (event.getY() >= getVisibleHeight()) return false;
             if (event.isButtonPressed(MotionEvent.BUTTON_SECONDARY)) {
                 if (action == MotionEvent.ACTION_DOWN) showContextMenu();
                 return true;
             } else if (event.isButtonPressed(MotionEvent.BUTTON_TERTIARY)) {
-                ClipboardManager clipboardManager = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
-                ClipData clipData = clipboardManager.getPrimaryClip();
-                if (clipData != null) {
-                    ClipData.Item clipItem = clipData.getItemAt(0);
-                    if (clipItem != null) {
-                        CharSequence text = clipItem.coerceToText(getContext());
-                        if (!TextUtils.isEmpty(text)) mEmulator.paste(text.toString());
-                    }
+                if (action == MotionEvent.ACTION_DOWN && isInputAllowed() && mTermSession != null) {
+                    mTermSession.onPasteTextFromClipboard();
                 }
+                return true;
             } else if (mEmulator.isMouseTrackingActive()) { // BUTTON_PRIMARY.
                 switch (event.getAction()) {
                     case MotionEvent.ACTION_DOWN:
+                        sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, true);
+                        break;
                     case MotionEvent.ACTION_UP:
-                        sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, event.getAction() == MotionEvent.ACTION_DOWN);
+                        if (mMousePrimaryPressed) {
+                            sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, false);
+                        }
                         break;
                     case MotionEvent.ACTION_MOVE:
-                        sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, true);
+                        if (mMousePrimaryPressed) {
+                            sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, true);
+                        }
                         break;
                 }
+                return true;
             }
         }
 
@@ -970,6 +1264,7 @@ public final class TerminalView extends View {
         if (TERMINAL_VIEW_KEY_LOGGING_ENABLED)
             mClient.logInfo(LOG_TAG, "onKeyDown(keyCode=" + keyCode + ", isSystem()=" + event.isSystem() + ", event=" + event + ")");
         if (mEmulator == null) return true;
+        if (!isInputAllowed()) return false;
         if (isSelectingText()) {
             stopTextSelectionMode();
         }
@@ -980,6 +1275,7 @@ public final class TerminalView extends View {
         } else if (event.isSystem() && (!mClient.shouldBackButtonBeMappedToEscape() || keyCode != KeyEvent.KEYCODE_BACK)) {
             return super.onKeyDown(keyCode, event);
         } else if (event.getAction() == KeyEvent.ACTION_MULTIPLE && keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+            followCursorOnInput();
             mTermSession.write(event.getCharacters());
             return true;
         }
@@ -1047,8 +1343,9 @@ public final class TerminalView extends View {
                 + leftAltDownFromEvent + ")");
         }
 
-        if (mTermSession == null) return;
+        if (mTermSession == null || !isInputAllowed()) return;
         userAction();
+        followCursorOnInput();
 
         // Ensure cursor is shown when a key is pressed down like long hold on (arrow) keys
         if (mEmulator != null)
@@ -1106,6 +1403,11 @@ public final class TerminalView extends View {
 
     /** Input the specified keyCode if applicable and return if the input was consumed. */
     public boolean handleKeyCode(int keyCode, int keyMod) {
+        return handleKeyCode(keyCode, keyMod, true);
+    }
+
+    private boolean handleKeyCode(int keyCode, int keyMod, boolean fromTyping) {
+        if (!isInputAllowed()) return false;
         // Ensure cursor is shown when a key is pressed down like long hold on (arrow) keys
         if (mEmulator != null)
             mEmulator.setCursorBlinkState(true);
@@ -1117,6 +1419,7 @@ public final class TerminalView extends View {
         TerminalEmulator term = mTermSession.getEmulator();
         String code = KeyHandler.getCode(keyCode, keyMod, term.isCursorKeysApplicationMode(), term.isKeypadApplicationMode());
         if (code == null) return false;
+        if (fromTyping) followCursorOnInput();
         mTermSession.write(code);
         return true;
     }
@@ -1175,7 +1478,9 @@ public final class TerminalView extends View {
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         updateSize();
-        if (isFixedGrid()) { fitZoom(); invalidate(); }
+        if (isFixedGrid()) fitZoom();
+        updateViewportTransform();
+        invalidate();
     }
 
     /** Keeps {@code columns} by {@code rows} whatever the view's size; 0, 0 fits the view again. */
@@ -1185,12 +1490,104 @@ public final class TerminalView extends View {
         mFixedRows = Math.max(0, rows);
         mZoomFitted = false;
         mZoom = 1f; mPanX = 0; mPanY = 0;
+        mViewportShiftY = 0;
+        mManuallyPanned = false;
+        mFollowsCursor = !isFixedGrid() || mBottomCover > 0;
         updateSize();
+        updateViewportTransform();
         invalidate();
     }
 
     public boolean isFixedGrid() {
         return mFixedColumns > 0 && mFixedRows > 0;
+    }
+
+    /** Sets how many pixels of this view's bottom are covered by the IME, key bar or compose panel. */
+    public void setBottomCover(int cover) {
+        cover = Math.max(0, cover);
+        if (cover == mBottomCover) return;
+        boolean grew = cover > mBottomCover;
+        mBottomCover = cover;
+        if (grew && mPointerActive && !isSelectingText() && mActivePointerY >= getVisibleHeight()) {
+            cancelCoveredStream(null);
+        }
+        if (grew && mMouseFlingActive && (mMouseFlingAnchorY >= getVisibleHeight() || isMouseRowCovered(mMouseFlingRow1))) {
+            mScroller.abortAnimation();
+            mMouseFlingActive = false;
+        }
+        if (grew && !mManuallyPanned && !isSelectingText() && mTopRow == 0) {
+            mFollowsCursor = true;
+        }
+        updateViewportTransform();
+        if (isSelectingText() && mTextSelectionCursorController != null) {
+            mTextSelectionCursorController.onViewportChanged();
+        }
+        invalidate();
+    }
+
+    public int getBottomCover() {
+        return mBottomCover;
+    }
+
+    /** Visible height of this view above any bottom cover, in view pixels. */
+    public int getVisibleHeight() {
+        return Math.max(0, getHeight() - mBottomCover);
+    }
+
+    /** First buffer row rendered in this view (may be {@code mTopRow - 1} while smoothly scrolled between rows). */
+    public int getMinVisibleRow() {
+        if (mEmulator == null) return 0;
+        return mTopRow - (activePixelOffset() > 0f ? 1 : 0);
+    }
+
+    /** Last buffer row whose cell fits within {@link #getVisibleHeight()}, or {@code getMinVisibleRow() - 1} when no row fits. */
+    public int getMaxVisibleRow() {
+        if (mEmulator == null || mRenderer == null) return -1;
+        if (mBottomCover <= 0) return mEmulator.mRows - 1;
+        int visible = getVisibleHeight();
+        if (visible <= 0) return getMinVisibleRow() - 1;
+        int row = (int) Math.floor((contentY(visible) - mRenderer.mFontLineSpacingAndAscent - activePixelOffset()) / mRenderer.mFontLineSpacing) - 1 + mTopRow;
+        return Math.min(row, mEmulator.mRows - 1);
+    }
+
+    /** Current fractional smooth-scroll offset in content pixels (0 at rest). */
+    public float getPixelOffset() {
+        return activePixelOffset();
+    }
+
+    public boolean isFollowingCursor() {
+        return mFollowsCursor;
+    }
+
+    /** Resumes minimal cursor following after user input, stopping any fling and returning from scrollback unless selecting text. */
+    public void followCursorOnInput() {
+        if (isSelectingText()) return;
+        mManuallyPanned = false;
+        mFollowsCursor = true;
+        if (!mScroller.isFinished()) {
+            mScroller.forceFinished(true);
+        }
+        if (mTopRow != 0 || mPixelOffset != 0) {
+            mTopRow = 0;
+            mPixelOffset = 0;
+        }
+        updateViewportTransform();
+        invalidate();
+    }
+
+    /** Effective scale of the drawn grid in view pixels (1 when fitted to the view). */
+    public float getContentScale() {
+        return isFixedGrid() ? mZoom : 1f;
+    }
+
+    /** Horizontal content offset in view pixels (0 when fitted to the view). */
+    public float getContentOffsetX() {
+        return isFixedGrid() ? mPanX : 0f;
+    }
+
+    /** Vertical content offset in view pixels (pan for a kept grid, or cover shift for a fitted grid). */
+    public float getContentOffsetY() {
+        return isFixedGrid() ? mPanY : mViewportShiftY;
     }
 
     private float contentWidth() {
@@ -1201,6 +1598,15 @@ public final class TerminalView extends View {
         return mFixedRows * mRenderer.mFontLineSpacing + mRenderer.mFontLineSpacingAndAscent;
     }
 
+    private float contentHeightFitted() {
+        if (mEmulator == null || mRenderer == null) return 0f;
+        return mEmulator.mRows * mRenderer.mFontLineSpacing + mRenderer.mFontLineSpacingAndAscent;
+    }
+
+    private float maxViewportShift() {
+        return Math.max(0f, contentHeightFitted() - getVisibleHeight());
+    }
+
     /** The smallest zoom shows the whole grid, the largest four times its size; it opens fitting the width. */
     private float clampZoom(float zoom) {
         float whole = Math.min(getWidth() / contentWidth(), getHeight() / contentHeight());
@@ -1208,8 +1614,8 @@ public final class TerminalView extends View {
     }
 
     private void clampPan() {
-        mPanX = Math.max(0, Math.min(mPanX, contentWidth() * mZoom - getWidth()));
-        mPanY = Math.max(0, Math.min(mPanY, contentHeight() * mZoom - getHeight()));
+        mPanX = Math.max(0f, Math.min(mPanX, Math.max(0f, contentWidth() * mZoom - getWidth())));
+        mPanY = Math.max(0f, Math.min(mPanY, Math.max(0f, contentHeight() * mZoom - getVisibleHeight())));
     }
 
     private void fitZoom() {
@@ -1221,6 +1627,86 @@ public final class TerminalView extends View {
             mZoom = clampZoom(mZoom);
         }
         clampPan();
+    }
+
+    /** Resolves the cursor cell's [leadCol, exclusiveEndCol], widening both halves of a wide glyph as TerminalRenderer draws it. */
+    private void cursorColumns(int cursorCol, int cursorRow, int[] out) {
+        int col = Math.max(0, Math.min(cursorCol, mEmulator.mColumns - 1));
+        int end = Math.min(mEmulator.mColumns, col + 1);
+        com.termux.terminal.TerminalRow row = mEmulator.getScreen().allocateFullLineIfNecessary(
+            mEmulator.getScreen().externalToInternalRow(cursorRow));
+        int used = row.getSpaceUsed();
+        for (int i = 0, c = 0; i < used; ) {
+            char ch = row.mText[i++];
+            int cp = Character.isHighSurrogate(ch) && i < used ? Character.toCodePoint(ch, row.mText[i++]) : ch;
+            int wc = com.termux.terminal.WcWidth.width(cp);
+            if (wc <= 0) continue;
+            if (col >= c && col < c + wc) {
+                out[0] = c;
+                out[1] = Math.min(mEmulator.mColumns, c + wc);
+                return;
+            }
+            c += wc;
+        }
+        out[0] = col;
+        out[1] = end;
+    }
+
+    /** Updates the single viewport transform (pan for kept grids, upward shift for fitted grids) for the current cursor and cover. */
+    void updateViewportTransform() {
+        if (mEmulator == null || mRenderer == null || getWidth() <= 0 || getHeight() <= 0) return;
+        final int visibleHeight = getVisibleHeight();
+        final boolean trackCursor = mFollowsCursor && !isSelectingText() && mTopRow == 0 && visibleHeight > 0 && mEmulator.isCursorEnabled();
+        if (isFixedGrid()) {
+            mViewportShiftY = 0f;
+            if (trackCursor) {
+                int row = Math.max(0, Math.min(mEmulator.getCursorRow(), mEmulator.mRows - 1));
+                cursorColumns(mEmulator.getCursorCol(), row, mCursorCols);
+                float cellLeft = mCursorCols[0] * mRenderer.mFontWidth * mZoom;
+                float cellRight = mCursorCols[1] * mRenderer.mFontWidth * mZoom;
+                float cellTop = (mRenderer.mFontLineSpacingAndAscent + row * mRenderer.mFontLineSpacing) * mZoom;
+                float cellBottom = (mRenderer.mFontLineSpacingAndAscent + (row + 1) * mRenderer.mFontLineSpacing) * mZoom;
+                mPanX = Math.min(Math.max(mPanX, cellRight - getWidth()), cellLeft);
+                mPanY = Math.min(Math.max(mPanY, cellBottom - visibleHeight), cellTop);
+            }
+            clampPan();
+        } else {
+            float maxShift = maxViewportShift();
+            if (trackCursor) {
+                int row = Math.max(0, Math.min(mEmulator.getCursorRow(), mEmulator.mRows - 1));
+                float cellTop = mRenderer.mFontLineSpacingAndAscent + row * mRenderer.mFontLineSpacing;
+                float cellBottom = mRenderer.mFontLineSpacingAndAscent + (row + 1) * mRenderer.mFontLineSpacing;
+                float desired = Math.min(Math.max(0f, cellBottom - visibleHeight), cellTop);
+                mViewportShiftY = Math.max(0f, Math.min(desired, maxShift));
+            } else {
+                mViewportShiftY = Math.max(0f, Math.min(mViewportShiftY, maxShift));
+            }
+        }
+    }
+
+    /** Read-only cursor cell bounds in this view's coordinates through the current viewport transform, or empty when hidden/unavailable. */
+    public void getCursorBoundsInView(android.graphics.RectF out) {
+        if (mEmulator == null || mRenderer == null || !mEmulator.isCursorEnabled()) {
+            out.setEmpty();
+            return;
+        }
+        int row = Math.max(0, Math.min(mEmulator.getCursorRow(), mEmulator.mRows - 1));
+        cursorColumns(mEmulator.getCursorCol(), row, mCursorCols);
+        float pixelOffset = activePixelOffset();
+        float left = viewX(mCursorCols[0] * mRenderer.mFontWidth);
+        float right = viewX(mCursorCols[1] * mRenderer.mFontWidth);
+        float top = viewY(mRenderer.mFontLineSpacingAndAscent + (row - mTopRow) * mRenderer.mFontLineSpacing + pixelOffset);
+        float bottom = viewY(mRenderer.mFontLineSpacingAndAscent + (row + 1 - mTopRow) * mRenderer.mFontLineSpacing + pixelOffset);
+        out.set(left, top, right, bottom);
+    }
+
+    /** Active selection's floating toolbar anchor rect in view coordinates, or empty when not selecting. */
+    public void getSelectionContentRect(android.graphics.Rect out) {
+        if (mTextSelectionCursorController != null && mTextSelectionCursorController.isActive()) {
+            mTextSelectionCursorController.getContentRect(out);
+        } else {
+            out.setEmpty();
+        }
     }
 
     /** Pinch and two-finger moves over a kept grid, in the view's own pixels: the point under the fingers stays there. */
@@ -1243,6 +1729,8 @@ public final class TerminalView extends View {
         span /= count;
         if (action == MotionEvent.ACTION_MOVE && count >= 2 && mLastSpan > 0) {
             final float cx = (mLastFocusX + mPanX) / mZoom, cy = (mLastFocusY + mPanY) / mZoom;
+            mFollowsCursor = false;
+            mManuallyPanned = true;
             mZoom = clampZoom(mZoom * span / mLastSpan);
             mPanX = cx * mZoom - fx;
             mPanY = cy * mZoom - fy;
@@ -1250,6 +1738,8 @@ public final class TerminalView extends View {
             invalidate();
         } else if (action == MotionEvent.ACTION_MOVE && count == 1) {
             // one finger left of a two-finger gesture still moves the grid until it lifts
+            mFollowsCursor = false;
+            mManuallyPanned = true;
             mPanX += mLastFocusX - fx;
             mPanY += mLastFocusY - fy;
             clampPan();
@@ -1323,9 +1813,14 @@ public final class TerminalView extends View {
         final float edge = isFixedGrid() ? Math.max(0, contentWidth() * mZoom - getWidth()) : 0;
         final float proposed = mPanX - mPull - dx;
         final float pan = Math.max(0, Math.min(proposed, edge));
-        if (isFixedGrid() && pan != mPanX) {
-            mPanX = pan;
-            invalidate();
+        if (isFixedGrid()) {
+            // a drag held at the edge still suspends following the cursor away from under the finger
+            mFollowsCursor = false;
+            mManuallyPanned = true;
+            if (pan != mPanX) {
+                mPanX = pan;
+                invalidate();
+            }
         }
         mPull = mTurns ? pan - proposed : 0;
         animate().cancel();
@@ -1347,13 +1842,22 @@ public final class TerminalView extends View {
         return pulled;
     }
 
-    /** The view's point as a point of the drawn grid. */
-    private float contentX(float x) {
-        return isFixedGrid() ? (x + mPanX) / mZoom : x;
+    /** The view's point as a point of the drawn grid (inverse of {@link #viewX} / {@link #viewY}). */
+    public float contentX(float x) {
+        return (x + getContentOffsetX()) / getContentScale();
     }
 
-    private float contentY(float y) {
-        return isFixedGrid() ? (y + mPanY) / mZoom : y;
+    public float contentY(float y) {
+        return (y + getContentOffsetY()) / getContentScale();
+    }
+
+    /** A point of the drawn grid in this view's coordinates. */
+    public float viewX(float cx) {
+        return cx * getContentScale() - getContentOffsetX();
+    }
+
+    public float viewY(float cy) {
+        return cy * getContentScale() - getContentOffsetY();
     }
 
     /** Check if the terminal size in rows and columns should be updated. */
@@ -1383,6 +1887,7 @@ public final class TerminalView extends View {
 
             mTopRow = 0;
             scrollTo(0, 0);
+            updateViewportTransform();
             invalidate();
             if (resized && mHoldListener != null) mHoldListener.onResized();
         }
@@ -1451,17 +1956,21 @@ public final class TerminalView extends View {
     }
 
     private void drawTerminal(Canvas canvas) {
+        updateViewportTransform();
         // render the terminal view and highlight any selected text
         int[] sel = mDefaultSelectors;
         if (mTextSelectionCursorController != null) {
             mTextSelectionCursorController.getSelectors(sel);
         }
 
-        final boolean fixed = isFixedGrid();
-        if (fixed) {
+        final float ox = getContentOffsetX();
+        final float oy = getContentOffsetY();
+        final float scale = getContentScale();
+        final boolean transformed = ox != 0f || oy != 0f || scale != 1f;
+        if (transformed) {
             canvas.save();
-            canvas.translate(-mPanX, -mPanY);
-            canvas.scale(mZoom, mZoom);
+            if (ox != 0f || oy != 0f) canvas.translate(-ox, -oy);
+            if (scale != 1f) canvas.scale(scale, scale);
         }
         if (mPixelOffset > 0 && mTopRow > -mEmulator.getScreen().getActiveTranscriptRows()) {
             // between rows: one more row, from the one above, shifted down by the part of it that shows
@@ -1472,7 +1981,7 @@ public final class TerminalView extends View {
         } else {
             mRenderer.render(mEmulator, canvas, mTopRow, sel[0], sel[1], sel[2], sel[3]);
         }
-        if (fixed) canvas.restore();
+        if (transformed) canvas.restore();
     }
 
     public TerminalSession getCurrentSession() {
@@ -1483,25 +1992,31 @@ public final class TerminalView extends View {
         return mEmulator.getScreen().getSelectedText(0, mTopRow, mEmulator.mColumns, mTopRow + mEmulator.mRows);
     }
 
+    /** Column index for a left-edge selection handle at view coordinate {@code x}. */
     public int getCursorX(float x) {
-        return (int) (contentX(x) / mRenderer.mFontWidth);
+        return Math.round(contentX(x) / mRenderer.mFontWidth);
     }
 
+    /** Column index for a right-edge selection handle at view coordinate {@code x} (placed at {@code getPointX(col + 1)}). */
+    public int getEndCursorX(float x) {
+        return Math.round(contentX(x) / mRenderer.mFontWidth) - 1;
+    }
+
+    /** Row index for a selection handle tip at view coordinate {@code y} (placed at {@code getPointY(row + 1)}). */
     public int getCursorY(float y) {
-        return (int) (((contentY(y) - 40) / mRenderer.mFontLineSpacing) + mTopRow);
+        return (int) Math.floor((contentY(y) - mRenderer.mFontLineSpacingAndAscent - activePixelOffset() - mRenderer.mFontLineSpacing * 0.5f) / mRenderer.mFontLineSpacing) + mTopRow;
     }
 
     public int getPointX(int cx) {
-        if (cx > mEmulator.mColumns) {
+        if (mEmulator != null && cx > mEmulator.mColumns) {
             cx = mEmulator.mColumns;
         }
-        float x = cx * mRenderer.mFontWidth;
-        return Math.round(isFixedGrid() ? x * mZoom - mPanX : x);
+        return Math.round(viewX(cx * mRenderer.mFontWidth));
     }
 
     public int getPointY(int cy) {
-        float y = (cy - mTopRow) * mRenderer.mFontLineSpacing;
-        return Math.round(isFixedGrid() ? y * mZoom - mPanY : y);
+        float y = mRenderer.mFontLineSpacingAndAscent + (cy - mTopRow) * mRenderer.mFontLineSpacing + activePixelOffset();
+        return Math.round(viewY(y));
     }
 
     public int getTopRow() {
@@ -1520,7 +2035,12 @@ public final class TerminalView extends View {
     @RequiresApi(api = Build.VERSION_CODES.O)
     @Override
     public void autofill(AutofillValue value) {
+        if (!isInputAllowed()) {
+            resetAutoFill();
+            return;
+        }
         if (value.isText()) {
+            followCursorOnInput();
             mTermSession.write(value.getTextValue().toString());
         }
 
@@ -1872,7 +2392,13 @@ public final class TerminalView extends View {
     }
 
     public void stopTextSelectionMode() {
-        if (hideTextSelectionCursors()) {
+        stopTextSelectionMode(false);
+    }
+
+    /** Ends selection mode; {@code force} bypasses the 300ms accidental-dismiss guard for explicit menu actions. */
+    public void stopTextSelectionMode(boolean force) {
+        boolean hidden = force ? getTextSelectionCursorController().forceHide() : hideTextSelectionCursors();
+        if (hidden) {
             mClient.copyModeChanged(isSelectingText());
             invalidate();
         }

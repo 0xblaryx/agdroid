@@ -6,6 +6,11 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Fixed
+
+- Showing or hiding the keyboard, or moving the Text panel between top and bottom, no longer resizes the terminal or makes programs reprint the screen: the terminal shifts smoothly to keep the cursor above the keyboard and key bar, stops following while you pan or scroll, and follows the cursor again when you type (including on a kept host-size grid).
+- Selection handles, the floating Copy / Open link toolbar, and link taps stay lined up with the text under zoom, pan, and keyboard shift, and dragging a handle keeps wide characters whole.
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

@@ -9,6 +9,11 @@ public interface RemotePty {
     /** Ввод пользователя (уже закодированный эмулятором). */
     void write(byte[] data, int offset, int count);
 
+    /** Ответы протокола терминала (VT DA/DSR/OSC и парный release мыши): уходят даже под перекрывающей страницей. */
+    default void writeResponse(byte[] data, int offset, int count) {
+        write(data, offset, count);
+    }
+
     void resize(int columns, int rows);
 
     void close();

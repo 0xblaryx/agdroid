@@ -1,14 +1,16 @@
 package dev.agdroid.ui
 
 import androidx.compose.foundation.layout.windowInsetsPadding
-
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.onConsumedWindowInsetsChanged
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.asPaddingValues
-
 import androidx.compose.foundation.layout.WindowInsets
-
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.layout.onPlaced
+import dev.agdroid.core.TerminalViewport
 
 import androidx.compose.ui.layout.positionInRoot
 
@@ -46,7 +48,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -155,6 +156,8 @@ fun TerminalChrome(
     onPhoneSize: () -> Unit = {},
     onCtrl: () -> Unit,
     onCompose: (text: String, send: Boolean) -> Unit = { _, _ -> },
+    /** Вариант [onCompose], возвращающий true, только если отправка принята (иначе черновик сохраняется). */
+    onComposeAccept: ((text: String, send: Boolean) -> Boolean)? = null,
     subtitle: String? = null,
     /** Показанная половина, пока строка половин спрятана: «Левая ◆» перед хостом (iOS `PaneView.subtitle`). */
     side: String? = null,
@@ -170,17 +173,22 @@ fun TerminalChrome(
     composeSends: Boolean = true,
     composeColors: ComposeColors = ComposeColors(MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurface),
     covered: Boolean = false,
+    /** Живая проверка владения вводом (false, когда страница перекрыла терминал до очередного кадра Compose). */
+    canInput: () -> Boolean = { !covered },
     /** Панель на связи, но её история ещё не пришла вся ([ReplayHold.opening]). */
     opening: Boolean = false,
     /** Страница поверх терминала раскрыта на весь экран поверх панелей (прокрутили вниз): размер терминала не меняется. */
     expandOverlay: Boolean = false,
+    /** Сколько пикселей снизу терминала закрыто клавиатурой, полосой клавиш или панелью «Текст» (iOS `TerminalHost.bottomCover`). */
+    onBottomCover: (Int) -> Unit = {},
     terminal: @Composable (Modifier) -> Unit,
 ) {
     val live = phase == PaneController.Phase.Live
+    val composeVisible = compose.open && !covered
     // страница поверх терминала: её кнопки — выход из неё, панель уступает и хранит черновик (iOS ComposeSlot.yield)
     LaunchedEffect(covered) { if (covered) compose.open = false }
     // системный «Назад» прячет панель, но не стирает набранное: «Отмена» — явная кнопка рядом
-    androidx.activity.compose.BackHandler(compose.open) { compose.open = false }
+    androidx.activity.compose.BackHandler(composeVisible) { compose.open = false }
     // место терминала на экране: там лежат страницы панели, пока их не раскрыли поверх панелей
     // место терминала читается при раскладке слоя: запомненный прямоугольник опаздывал (onGloballyPositioned не
     // приходил после отступов окна), и страница первые кадры закрывала весь экран
@@ -214,7 +222,7 @@ fun TerminalChrome(
             )
         },
     ) { inner ->
-        Column(Modifier.padding(inner).consumeWindowInsets(inner).imePadding().fillMaxSize()) {
+        Column(Modifier.padding(inner).consumeWindowInsets(inner).fillMaxSize()) {
             Waiting(compose.open) { header() } // переключатель половин разделённой сессии
             val label = phaseLabel(phase)?.get(LocalContext.current)
             if (label != null && phase != PaneController.Phase.Opening) {
@@ -247,46 +255,125 @@ fun TerminalChrome(
             }
             // пока ведёт мак — терминал притушен: смотреть можно, печатать нельзя
             val dim = !live
-            var keyBarHeight by remember { mutableStateOf(0) }
-            var panelHeight by remember { mutableStateOf(0) }
-            Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().background(terminalBackground())) {
-                Column(Modifier.fillMaxSize()) {
-                    // сверху панель закрывает первые строки — терминал съезжает на место спрятанных клавиш; снизу — уходит
-                    // вверх, чтобы строка ввода осталась над панелью (iOS PaneView/TerminalHost.bottomCover)
-                    val shift = when {
-                        !compose.open -> 0f
-                        compose.atBottom -> -maxOf(0, panelHeight - keyBarHeight).toFloat()
-                        else -> keyBarHeight.toFloat()
-                    }
-                    Box(Modifier.weight(1f).fillMaxWidth().graphicsLayer { translationY = shift }) {
+            // IME и панель «Текст» двигают только полосы управления и сдвиг видимого окна, не меняя высоту PTY (iOS TerminalView)
+            val imeInsets = WindowInsets.ime
+            var consumedInsets by remember { mutableStateOf(WindowInsets(0, 0, 0, 0)) }
+            var panelHeight by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+            val reportedCover = remember { intArrayOf(-1) }
+            val onBottomCoverState = androidx.compose.runtime.rememberUpdatedState(onBottomCover)
+            Layout(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .onConsumedWindowInsetsChanged { consumedInsets = it }
+                    .clipToBounds()
+                    .background(terminalBackground()),
+                content = {
+                    Box(Modifier.layoutId("terminal")) {
                         terminal(Modifier.fillMaxSize().background(terminalBackground()).alpha(if (dim) 0.55f else 1f))
-                        Box(Modifier.matchParentSize().onPlaced { slot = it; val at = it.boundsInRoot(); if (at != slotAt0[0]) { slotAt0[0] = at; placed++ } })
                     }
-                    // спрятана, а не убрана: без неё терминал вырос бы, и панель на маке поменяла бы размер
-                    val off = compose.open
-                    Box(Modifier.onSizeChanged { keyBarHeight = it.height }.alpha(if (off) 0f else 1f)
+                    // отдельная рамка для страниц и HUD над поднятой полосой клавиш и клавиатурой, без ресайза PTY
+                    Box(Modifier.layoutId("overlay-slot").onPlaced { slot = it; val at = it.boundsInRoot(); if (at != slotAt0[0]) { slotAt0[0] = at; placed++ } })
+                    // спрятана при «Тексте» и отключена под страницей (iOS PaneView.swift:44-52):
+                    // её высота держит размер терминала, а при открытой клавиатуре она поднимается над ней;
+                    // подложка позади активных клавиш поглощает нажатия в поля и зазоры, не вмешиваясь в MOVE внутри нажатой клавиши
+                    val off = composeVisible
+                    val barActive = !off && !covered
+                    Box(Modifier.layoutId("keybar").alpha(if (off) 0f else if (covered) 0.38f else 1f)
                         .then(if (off) Modifier.clearAndSetSemantics {} else Modifier)) {
-                        if (off) KeyBar(ctrl, {}, {}, onPaste = {}, onCompose = {}, onKeyboard = {})
-                        else KeyBar(ctrl, onKey, onCtrl, onPaste = onPaste, onCompose = { compose.open = true }, onKeyboard = onKeyboard,
+                        if (barActive) {
+                            Box(Modifier.matchParentSize().pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent().changes.forEach { it.consume() }
+                                    }
+                                }
+                            })
+                        }
+                        if (barActive) KeyBar(ctrl, onKey, onCtrl, onPaste = onPaste, onCompose = { compose.open = true }, onKeyboard = onKeyboard,
                             draftWaiting = compose.text.isNotEmpty())
+                        else KeyBar(ctrl, {}, {}, onPaste = {}, onCompose = {}, onKeyboard = {},
+                            modifier = if (covered) Modifier.clearAndSetSemantics { set(androidx.compose.ui.semantics.SemanticsProperties.TestTag, "keybar") } else Modifier)
+                        if (covered && !off) {
+                            // страница поверх терминала: ни клавиши, ни скрытый терминал под ними не принимают касания
+                            Box(Modifier.matchParentSize().pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        awaitPointerEvent().changes.forEach { it.consume() }
+                                    }
+                                }
+                            })
+                        }
                     }
+                    // поверх терминала, а не над ним: исчезнув, полоса сменила бы размер панели, и программа печатала бы всё заново
+                    if (opening || phase == PaneController.Phase.Opening || phase is PaneController.Phase.Reconnecting) {
+                        LinearProgressIndicator(Modifier.layoutId("progress").fillMaxWidth().testTag("phase-progress"))
+                    }
+                    if (composeVisible) {
+                        // касание терминала под панелью не должно ни печатать, ни прокручивать
+                        Box(Modifier.layoutId("scrim").fillMaxSize().pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } } })
+                        Box(Modifier.layoutId("compose").fillMaxSize()) {
+                            ComposePanel(
+                                compose, colors = composeColors, sends = composeSends,
+                                reason = if (live) null else stringResource(R.string.compose_paused),
+                                enabled = live && !covered && compose.text.isNotEmpty(),
+                                active = { !covered && canInput() },
+                                travel = { room -> maxOf(0, room - panelHeight) },
+                                modifier = Modifier.align(if (compose.atBottom) Alignment.BottomCenter else Alignment.TopCenter)
+                                    .onSizeChanged { panelHeight = it.height }.padding(8.dp),
+                                onSubmit = {
+                                    if (!covered && canInput()) {
+                                        if (onComposeAccept != null) {
+                                            if (onComposeAccept(compose.text, composeSends)) {
+                                                // закрываем панель сразу, но очистку черновика делает onComposeAccept после фактической отправки
+                                                compose.open = false
+                                            }
+                                        } else {
+                                            onCompose(compose.text, composeSends)
+                                            compose.text = ""
+                                            compose.open = false
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                    }
+                },
+            ) { measurables, constraints ->
+                val width = constraints.maxWidth
+                val height = constraints.maxHeight
+                val keyBarP = measurables.first { it.layoutId == "keybar" }
+                    .measure(constraints.copy(minWidth = width, maxWidth = width, minHeight = 0, maxHeight = height))
+                val imeDelta = TerminalViewport.imeDelta(imeInsets.getBottom(this), consumedInsets.getBottom(this))
+                val vp = TerminalViewport.layout(
+                    containerHeight = height,
+                    keyBarHeight = keyBarP.height,
+                    imeBottomInset = imeDelta,
+                    composeOpen = composeVisible,
+                    composeAtBottom = compose.atBottom,
+                    composeHeight = panelHeight,
+                )
+                if (reportedCover[0] != vp.bottomCover) {
+                    reportedCover[0] = vp.bottomCover
+                    onBottomCoverState.value(vp.bottomCover)
                 }
-                // поверх терминала, а не над ним: исчезнув, полоса сменила бы размер панели, и программа печатала бы всё заново
-                if (opening || phase == PaneController.Phase.Opening || phase is PaneController.Phase.Reconnecting) {
-                    LinearProgressIndicator(Modifier.fillMaxWidth().testTag("phase-progress"))
-                }
-                if (compose.open) {
-                    // касание терминала под панелью не должно ни печатать, ни прокручивать
-                    Box(Modifier.matchParentSize().pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } } })
-                    ComposePanel(
-                        compose, colors = composeColors, sends = composeSends,
-                        reason = if (live) null else stringResource(R.string.compose_paused),
-                        enabled = live && compose.text.isNotEmpty(),
-                        travel = { room -> maxOf(0, room - panelHeight) },
-                        modifier = Modifier.align(if (compose.atBottom) Alignment.BottomCenter else Alignment.TopCenter)
-                            .padding(8.dp).onSizeChanged { panelHeight = it.height },
-                        onSubmit = { onCompose(compose.text, composeSends); compose.text = ""; compose.open = false },
-                    )
+                val terminalP = measurables.first { it.layoutId == "terminal" }
+                    .measure(androidx.compose.ui.unit.Constraints.fixed(width, vp.terminalHeight))
+                val overlaySlotP = measurables.first { it.layoutId == "overlay-slot" }
+                    .measure(androidx.compose.ui.unit.Constraints.fixed(width, vp.overlayHeight))
+                val progressP = measurables.firstOrNull { it.layoutId == "progress" }
+                    ?.measure(constraints.copy(minWidth = width, maxWidth = width, minHeight = 0))
+                val scrimP = measurables.firstOrNull { it.layoutId == "scrim" }
+                    ?.measure(androidx.compose.ui.unit.Constraints.fixed(width, height))
+                val composeP = measurables.firstOrNull { it.layoutId == "compose" }
+                    ?.measure(androidx.compose.ui.unit.Constraints.fixed(width, vp.composeRoomHeight))
+                layout(width, height) {
+                    terminalP.placeRelative(0, vp.terminalTopOffset)
+                    overlaySlotP.placeRelative(0, 0)
+                    keyBarP.placeRelative(0, vp.keyBarTop)
+                    progressP?.placeRelative(0, 0)
+                    scrimP?.placeRelative(0, 0)
+                    composeP?.placeRelative(0, 0)
                 }
             }
         }
@@ -353,13 +440,14 @@ private fun ComposePanel(
     sends: Boolean,
     reason: String?,
     enabled: Boolean,
+    active: () -> Boolean = { true },
     travel: (room: Int) -> Int,
     modifier: Modifier,
     onSubmit: () -> Unit,
 ) {
     val context = LocalContext.current
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    LaunchedEffect(Unit) { if (active()) focus.requestFocus() }
     var dragged by remember { mutableStateOf(0f) }
     val slip = with(androidx.compose.ui.platform.LocalDensity.current) { 60.dp.toPx() }
     var room by remember { mutableStateOf(0) }
@@ -375,11 +463,15 @@ private fun ComposePanel(
         ) {
             Column(Modifier.padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 2.dp)) {
                 val style = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace, color = fg)
-                // вернувшийся черновик дописывают: каретка в конце, а не в начале
+                // вернувшийся черновик дописывают: каретка в конце, а не в начале;
+                // если отложенная отправка очистила черновик, пока панель снова открыта — очищаем и поле сразу в этом же кадре
                 var value by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(state.text, androidx.compose.ui.text.TextRange(state.text.length))) }
+                if (state.text != value.text) {
+                    value = androidx.compose.ui.text.input.TextFieldValue(state.text, androidx.compose.ui.text.TextRange(state.text.length))
+                }
                 androidx.compose.foundation.text.BasicTextField(
-                    // клавиатура может дописать подчёркнутое слово уже после «Отправить»: оно не должно вернуться черновиком
-                    value, { if (state.open) { value = it; state.text = it.text } },
+                    // клавиатура может дописать подчёркнутое слово уже после «Отправить» или под страницей: черновик не меняется
+                    value, { if (state.open && active()) { value = it; state.text = it.text } },
                     textStyle = style,
                     cursorBrush = androidx.compose.ui.graphics.SolidColor(fg),
                     // как клавиатура терминала: ни автозамены, ни заглавной буквы — shell прочитает ровно набранное
@@ -401,7 +493,7 @@ private fun ComposePanel(
                     val buttons = androidx.compose.material3.ButtonDefaults.textButtonColors(contentColor = fg, disabledContentColor = fg.copy(alpha = 0.38f))
                     var asking by remember { mutableStateOf(false) }
                     // с текстом «Отмена» спрашивает: стереть набранное одним касанием легко по ошибке (iOS #1332)
-                    if (asking) androidx.compose.material3.AlertDialog(
+                    if (asking && active()) androidx.compose.material3.AlertDialog(
                         onDismissRequest = { asking = false },
                         title = { Text(stringResource(R.string.draft_keep_title)) },
                         dismissButton = { TextButton(onClick = { asking = false; state.text = ""; state.open = false },
@@ -468,9 +560,9 @@ object ComposePrefs {
  */
 @Composable
 private fun KeyBar(ctrl: Boolean, onKey: (TerminalKey) -> Unit, onCtrl: () -> Unit, onPaste: () -> Unit, onCompose: () -> Unit, onKeyboard: () -> Unit,
-                   draftWaiting: Boolean = false) {
+                   draftWaiting: Boolean = false, modifier: Modifier = Modifier) {
     // сетка 7 колонок: стрелки перевёрнутой «Т», как на клавиатуре ноутбука — ↑ ровно над ↓, ← и → по бокам от ↓
-    BoxWithConstraints(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(6.dp).testTag("keybar")) {
+    BoxWithConstraints(modifier.testTag("keybar").fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(6.dp)) {
         val gap = 6.dp
         val cell = (maxWidth - gap * 6) / 7
         val one = Modifier.width(cell)
@@ -565,8 +657,25 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     var ctrl by remember { mutableStateOf(false) }
     val holder = remember { arrayOfNulls<TerminalView>(1) }
     val hold = remember(controller) { ReplayHold { holder[0] } }
+    val compose = remember(controller) { ComposeState(atBottom = ComposePrefs.atBottom(context), drafts, draftPane.orEmpty(), draftSession.orEmpty()) }
+    fun isCoveredNow(): Boolean = stream?.pages?.isCoveredNow == true
+    fun coverEpochNow(): Long = stream?.pages?.coverEpoch ?: 0L
+    val inputGate = remember(controller, stream, compose) {
+        object : TerminalView.InputGate {
+            override fun isAllowed(): Boolean = !isCoveredNow() && !compose.open
+            override fun epoch(): Long = coverEpochNow()
+        }
+    }
+    DisposableEffect(controller, stream) {
+        controller.inputAllowed = { !isCoveredNow() }
+        controller.inputEpoch = { coverEpochNow() }
+        onDispose {
+            controller.inputAllowed = { true }
+            controller.inputEpoch = { 0L }
+        }
+    }
     val session = remember(controller) {
-        TerminalSession(controller, 5000, SessionClient(context, hold::output) { holder[0] }).also { s ->
+        TerminalSession(controller, 5000, SessionClient(context, hold::output, { !isCoveredNow() }) { holder[0] }).also { s ->
             s.setRoleListener { controller.onRoleReport(it) }
         }
     }
@@ -606,11 +715,26 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
             else -> R.string.status_idle
         }
     }
+    // видимая страница поверх терминала: клавиатура, выбор текста, жесты, модалки и отложенный Enter не действуют на скрытый PTY;
+    // когда страницу скрыли («терминал»), фокус возвращается терминалу
+    val shownPages = stream?.pages?.shown?.collectAsState()?.value.orEmpty()
+    val covered = shownPages.any { !it.state.hidden }
+    val coverEpoch by (stream?.pages?.coverEpochFlow ?: remember { kotlinx.coroutines.flow.MutableStateFlow(0L) }).collectAsState()
+
     // картинка из терминала на весь экран; закрылась — клавиатура не возвращается сама, как и после ссылки
     var viewed by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
-    viewed?.let { ImageViewer(it) { viewed = null } }
     var asked by remember(controller) { mutableStateOf<String?>(null) }
-    asked?.let { url -> LinkDialog(url, onDismiss = { asked = null }) { asked = null; openLink(context, url, stream) } }
+    val askedEpoch = remember(controller) { longArrayOf(0L) }
+    if (!covered && !isCoveredNow()) {
+        viewed?.let { ImageViewer(it) { viewed = null } }
+        asked?.let { url ->
+            LinkDialog(url, onDismiss = { asked = null }) {
+                val allowed = !isCoveredNow() && coverEpochNow() == askedEpoch[0]
+                asked = null
+                if (allowed) openLink(context, url, stream)
+            }
+        }
+    }
     // палитра терминала: тема мака, если он её делит (iOS TerminalScreen `restyle`), иначе телефонная по теме;
     // общая схема Termux, затем сброс цветов эмулятора и перерисовка
     val mode = resolveTheme(Appearance.theme.value, isSystemInDarkTheme())
@@ -625,28 +749,65 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     }
     DisposableEffect(Unit) { onDispose { TerminalLook.background = null } }
 
-    // страница поверх терминала: клавиатура не должна печатать в скрытую под ней строку
-    val covered = stream?.pages?.shown?.collectAsState()?.value?.isNotEmpty() == true
-    LaunchedEffect(covered) {
-        val view = holder[0] ?: return@LaunchedEffect
-        if (covered && view.hasFocus()) {
-            context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(view.windowToken, 0)
-            view.clearFocus()
+    var wasCovered by remember { mutableStateOf(false) }
+    var lastEffectEpoch by remember { mutableStateOf(coverEpoch) }
+    LaunchedEffect(covered, coverEpoch) {
+        val view = holder[0]
+        val epochChanged = coverEpoch != lastEffectEpoch
+        lastEffectEpoch = coverEpoch
+        if (covered || isCoveredNow()) {
+            compose.open = false
+            asked = null
+            viewed = null
+            if (view != null) {
+                if (view.isSelectingText) view.stopTextSelectionMode(true)
+                view.cancelActiveGestures()
+                if (view.hasFocus()) {
+                    context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(view.windowToken, 0)
+                    view.clearFocus()
+                }
+                view.isFocusable = false
+                view.isFocusableInTouchMode = false
+            }
+        } else {
+            if (epochChanged) {
+                // быстрый cover+uncover между кадрами: панель «Текст» уступает с сохранением черновика, как при обычном перекрытии
+                compose.open = false
+                asked = null
+                viewed = null
+                view?.cancelActiveGestures()
+            }
+            if (view != null) {
+                view.isFocusable = true
+                view.isFocusableInTouchMode = true
+                if ((wasCovered || epochChanged) && !compose.open) {
+                    if (wasCovered || !view.hasFocus()) view.requestFocus()
+                    // смена эпохи перекрытия (в том числе быстрый cover+uncover между кадрами) аннулирует старый InputConnection
+                    context.getSystemService(InputMethodManager::class.java).restartInput(view)
+                }
+            }
         }
+        wasCovered = covered
     }
 
-    val compose = remember(controller) { ComposeState(atBottom = ComposePrefs.atBottom(context), drafts, draftPane.orEmpty(), draftSession.orEmpty()) }
     val bars = remember(controller) { PageBars() }
     val scope = rememberCoroutineScope()
-    val sender = remember(session) {
-        dev.agdroid.core.ComposeSend(
-            paste = { session.emulator?.paste(it) }, // с bracketed paste, если программа его включила
-            enter = { session.write("\r".toByteArray(), 0, 1) },
-            later = { ms, action -> val job = scope.launch { delay(ms); action() }; { job.cancel() } },
-        )
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+    val sendSeq = remember(session) { longArrayOf(0L) }
+    val pendingSendEpoch = remember(session) { longArrayOf(-1L) }
+    var returnJob by remember(session) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    fun cancelPendingReturn() {
+        sendSeq[0]++
+        pendingSendEpoch[0] = -1L
+        returnJob?.cancel()
+        returnJob = null
     }
-    // Enter после вставки уходит, только пока панель всё ещё ведёт телефон
-    LaunchedEffect(phase) { if (phase != PaneController.Phase.Live) sender.drop() }
+    // Enter после вставки уходит только после подтверждённой доставки вставки и в той же эпохе владения
+    LaunchedEffect(phase, covered, coverEpoch) {
+        if (phase != PaneController.Phase.Live || covered || isCoveredNow()) {
+            cancelPendingReturn()
+        }
+    }
     // курсор терминала прячется, пока каретка — в «Тексте» (iOS #1295)
     LaunchedEffect(compose.open) { holder[0]?.setCursorHidden(compose.open) }
     // схему Termux эффект выше обновит позже этой композиции: цвета мака берём из его темы напрямую
@@ -656,10 +817,12 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     val foreground = look?.foreground?.let(::hostColor)
         ?: com.termux.view.ContrastFloor.raise(palette[com.termux.terminal.TextStyle.COLOR_INDEX_FOREGROUND], background)
 
+    val lastCover = remember { intArrayOf(0) }
     TerminalChrome(
         title = title, phase = phase, ctrl = ctrl, subtitle = subtitle, side = side, onBack = onBack, agentStatus = agentStatus,
-        compose = compose, composeSends = ComposePrefs.sends(context), covered = covered, opening = hold.opening, expandOverlay = covered && bars.hidden,
+        compose = compose, composeSends = ComposePrefs.sends(context), covered = covered, canInput = { !isCoveredNow() }, opening = hold.opening, expandOverlay = covered && bars.hidden,
         composeColors = ComposeColors(Color(background), Color(foreground)),
+        onBottomCover = { cover -> lastCover[0] = cover; holder[0]?.setBottomCover(cover) },
         overlay = {
             if (stream != null) {
                 PaneOverlay(stream.pages, bars)
@@ -671,20 +834,61 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
         onTakeBack = { controller.takeBack() },
         onRetrySize = { controller.retrySize() },
         onPhoneSize = { controller.openAtPhoneSize() },
-        onPaste = { hold.release(); SessionClient(context) { holder[0] }.onPasteTextFromClipboard(session) },
+        onPaste = { if (!isCoveredNow()) { hold.release(); SessionClient(context, canInput = { !isCoveredNow() }) { holder[0] }.onPasteTextFromClipboard(session) } },
         onKeyboard = {
+            if (isCoveredNow()) return@TerminalChrome
             val view = holder[0] ?: return@TerminalChrome
             val imm = context.getSystemService(InputMethodManager::class.java)
             val shown = androidx.core.view.ViewCompat.getRootWindowInsets(view)?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == true
             if (shown) imm.hideSoftInputFromWindow(view.windowToken, 0) else { view.requestFocus(); imm.showSoftInput(view, 0) }
         },
-        onCtrl = { ctrl = !ctrl },
-        onCompose = { text, send -> hold.release(); if (send) sender.send(text) else session.emulator?.paste(text) },
+        onCtrl = { if (!isCoveredNow()) ctrl = !ctrl },
+        onComposeAccept = { text, send ->
+            val epoch = coverEpochNow()
+            if (isCoveredNow() || controller.state.value != PaneController.Phase.Live || (send && pendingSendEpoch[0] == epoch)) {
+                false
+            } else {
+                hold.release()
+                holder[0]?.followCursorOnInput()
+                val seq = ++sendSeq[0]
+                if (send) pendingSendEpoch[0] = epoch
+                returnJob?.cancel()
+                returnJob = null
+                val encoded = session.emulator?.encodePaste(text) ?: text
+                val queued = controller.writeUser(encoded.toByteArray(Charsets.UTF_8), epoch) { written ->
+                    mainHandler.post {
+                        if (!written) {
+                            if (sendSeq[0] == seq) pendingSendEpoch[0] = -1L
+                            return@post
+                        }
+                        if (compose.text == text) compose.text = ""
+                        if (send && sendSeq[0] == seq && controller.state.value == PaneController.Phase.Live && !isCoveredNow() && coverEpochNow() == epoch) {
+                            returnJob = scope.launch {
+                                delay(dev.agdroid.core.ComposeSend.GAP_MS)
+                                if (sendSeq[0] == seq && controller.state.value == PaneController.Phase.Live && !isCoveredNow() && coverEpochNow() == epoch) {
+                                    controller.writeUser("\r".toByteArray(), epoch) {
+                                        mainHandler.post { if (sendSeq[0] == seq) pendingSendEpoch[0] = -1L }
+                                    }
+                                } else if (sendSeq[0] == seq) {
+                                    pendingSendEpoch[0] = -1L
+                                }
+                                if (sendSeq[0] == seq) returnJob = null
+                            }
+                        } else if (sendSeq[0] == seq) {
+                            pendingSendEpoch[0] = -1L
+                        }
+                    }
+                }
+                if (!queued && sendSeq[0] == seq) pendingSendEpoch[0] = -1L
+                queued
+            }
+        },
         onKey = { key ->
+            if (isCoveredNow()) return@TerminalChrome
             hold.release()
             val view = holder[0]
             when {
-                key.bytes != null -> session.write(key.bytes.toByteArray(), 0, key.bytes.length)
+                key.bytes != null -> { view?.followCursorOnInput(); session.write(key.bytes.toByteArray(), 0, key.bytes.length) }
                 view != null -> view.handleKeyCode(key.keyCode, 0)
             }
         },
@@ -699,19 +903,35 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
                     setSmoothScroll(ComposePrefs.smoothScroll(ctx))
                     // Nerd Font: значки приглашений (git, папки) вместо квадратов
                     setTypeface(Typeface.createFromAsset(ctx.assets, "fonts/JetBrainsMonoNerdFontMono-Regular.ttf"))
-                    setTerminalViewClient(ViewClient(this, readCtrl = { ctrl.also { if (it) ctrl = false } }, zoomable = { zoomable.value }, onImage = { viewed = it }, onLink = { asked = it }, openOriginal = { original.value }))
-                    isFocusable = true
-                    isFocusableInTouchMode = true
+                    setInputGate(inputGate)
+                    setTerminalViewClient(ViewClient(
+                        this,
+                        readCtrl = { ctrl.also { if (it) ctrl = false } },
+                        zoomable = { zoomable.value && !isCoveredNow() },
+                        canInput = { !isCoveredNow() },
+                        inputEpoch = { coverEpochNow() },
+                        onImage = { if (!isCoveredNow()) viewed = it },
+                        onLink = { url -> if (!isCoveredNow()) { askedEpoch[0] = coverEpochNow(); asked = url } },
+                        openOriginal = { original.value },
+                    ))
+                    val activeTerminal = !isCoveredNow()
+                    isFocusable = activeTerminal
+                    isFocusableInTouchMode = activeTerminal
                     // мак ведёт — размер телефона ему не уходит, и повтора не будет
                     setHoldListener(object : TerminalView.HoldListener by hold {
                         override fun onResized() { if (hold.opening || controller.state.value == PaneController.Phase.Live) hold.onResized() }
                     })
+                    setBottomCover(lastCover[0])
                     attachSession(session)
-                    requestFocus()
+                    if (activeTerminal) requestFocus()
                 }
             },
             // разделённая сессия: свайп вбок тянет к соседней половине (iOS #1324)
-            update = { v -> v.setPaneSwitch(switchPane?.let { s -> TerminalView.PaneSwitch { s(it) } }) },
+            update = { v ->
+                v.setInputGate(inputGate)
+                v.setBottomCover(lastCover[0])
+                v.setPaneSwitch(switchPane?.let { s -> TerminalView.PaneSwitch { s(it) } })
+            },
         )
     }
 }
@@ -744,7 +964,12 @@ private fun openLink(context: Context, url: String, stream: dev.agdroid.ssh.Pres
     }
 }
 
-private class SessionClient(private val context: Context, private val output: () -> Unit = {}, private val view: () -> TerminalView?) : TerminalSessionClient {
+internal class SessionClient(
+    private val context: Context,
+    private val output: () -> Unit = {},
+    private val canInput: () -> Boolean = { true },
+    private val view: () -> TerminalView?,
+) : TerminalSessionClient {
     override fun onTextChanged(changedSession: TerminalSession) { output(); view()?.onScreenUpdated() }
     override fun onTitleChanged(changedSession: TerminalSession) {}
     override fun onSessionFinished(finishedSession: TerminalSession) { view()?.onScreenUpdated() }
@@ -752,7 +977,10 @@ private class SessionClient(private val context: Context, private val output: ()
         context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("terminal", text))
     }
     override fun onPasteTextFromClipboard(session: TerminalSession) {
-        val text = context.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.coerceToText(context)?.toString() ?: return
+        if (!canInput()) return
+        val text = context.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+        if (text.isNullOrEmpty()) return
+        view()?.followCursorOnInput()
         session.emulator?.paste(text)
     }
     override fun onBell(session: TerminalSession) {}
@@ -780,6 +1008,8 @@ fun saveFontSize(c: Context, sp: Float) =
     c.getSharedPreferences(FONT_PREFS, Context.MODE_PRIVATE).edit().putFloat(FONT_KEY, TerminalFontSize.clamped(sp)).apply()
 
 private class ViewClient(private val view: TerminalView, private val readCtrl: () -> Boolean, private val zoomable: () -> Boolean,
+                         private val canInput: () -> Boolean = { true },
+                         private val inputEpoch: () -> Long = { 0L },
                          private val onImage: (android.graphics.Bitmap) -> Unit,
                          private val onLink: (String) -> Unit,
                          private val openOriginal: () -> ((String, (Boolean) -> Unit) -> Unit)? = { null }) : TerminalViewClient {
@@ -795,26 +1025,31 @@ private class ViewClient(private val view: TerminalView, private val readCtrl: (
         return 1f
     }
     override fun onSingleTapUp(e: MotionEvent) {
+        if (!canInput()) return
         view.requestFocus()
         view.context.getSystemService(InputMethodManager::class.java).showSoftInput(view, 0)
     }
     override fun onOpenLink(url: String) {
+        if (!canInput()) return
         view.context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(view.windowToken, 0)
         onLink(url)
     }
     override fun onOpenImage(image: android.graphics.Bitmap) {
+        if (!canInput()) return
         // клавиатура закрывается, чтобы после просмотра терминал был виден целиком
         view.context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(view.windowToken, 0)
         onImage(image)
     }
     override fun onOpenImage(image: android.graphics.Bitmap, below: String) = onOpenImage(image, below, 0, 1)
     override fun onOpenImage(image: android.graphics.Bitmap, below: String, index: Int, count: Int) {
+        if (!canInput()) return
+        val tapEpoch = inputEpoch()
         val path = dev.agdroid.core.ImagePath.find(below, index, count)
         val original = openOriginal()
         if (path == null || original == null) return onOpenImage(image)
         view.context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(view.windowToken, 0)
-        // оригинал придёт страницей поверх панели; мак отказал или молчит — показываем превью
-        original(path) { opened -> if (!opened) view.post { onImage(image) } }
+        // оригинал придёт страницей поверх панели; мак отказал или молчит — показываем превью только в той же эпохе владения
+        original(path) { opened -> if (!opened) view.post { if (canInput() && inputEpoch() == tapEpoch) onImage(image) } }
     }
     override fun shouldBackButtonBeMappedToEscape() = false
     override fun shouldEnforceCharBasedInput() = true

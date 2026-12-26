@@ -56,6 +56,7 @@ public final class TerminalSession extends TerminalOutput {
     private final Integer mTranscriptRows;
     private volatile boolean mRunning = true;
     private volatile int mExitStatus;
+    private int mResponseDepth;
     private RoleListener mRoleListener;
     private String mVisibleTitle;
 
@@ -114,8 +115,20 @@ public final class TerminalSession extends TerminalOutput {
     }
 
     @Override
+    public void beginResponse() {
+        mResponseDepth++;
+    }
+
+    @Override
+    public void endResponse() {
+        if (mResponseDepth > 0) mResponseDepth--;
+    }
+
+    @Override
     public void write(byte[] data, int offset, int count) {
-        if (mRunning) mPty.write(data, offset, count);
+        if (!mRunning) return;
+        if (mResponseDepth > 0) mPty.writeResponse(data, offset, count);
+        else mPty.write(data, offset, count);
     }
 
     public void writeCodePoint(boolean prependEscape, int codePoint) {

@@ -1,3 +1,7 @@
+/*
+ * Modified by the agdroid authors (2026) from Termux terminal-emulator v0.118.3 (Apache License 2.0):
+ * beginResponse/endResponse mark protocol replies (VT responses and balancing mouse releases) separately from user input.
+ */
 package com.termux.terminal;
 
 import java.nio.charset.StandardCharsets;
@@ -14,6 +18,12 @@ public abstract class TerminalOutput {
 
     /** Write bytes to the terminal client. */
     public abstract void write(byte[] data, int offset, int count);
+
+    /** Marks the start of terminal-generated protocol responses that must bypass user-input cover gates. */
+    public void beginResponse() {}
+
+    /** Marks the end of terminal-generated protocol responses. */
+    public void endResponse() {}
 
     /** Notify the terminal client that the terminal title has changed. */
     public abstract void titleChanged(String oldTitle, String newTitle);

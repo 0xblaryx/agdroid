@@ -111,22 +111,60 @@ class PaneController(
     /** Перед Ctrl+L агенту: он может напечатать весь разговор заново. Не из главного потока. */
     @Volatile var onRedraw: (() -> Unit)? = null
 
+    /** Живая проверка владения вводом (false под перекрывающей страницей): проверяется и при постановке, и при отправке. */
+    @Volatile var inputAllowed: () -> Boolean = { true }
+
+    /** Живая эпоха перекрытия: отбрасывает поставленные ранее пользовательские записи после перехода под страницу. */
+    @Volatile var inputEpoch: () -> Long = { 0L }
+
     override fun write(data: ByteArray, offset: Int, count: Int) {
         if (_state.value != Phase.Live) return // ввод не-лидера демон всё равно выбросит
-        if (!presenceOk) return
+        if (!presenceOk || !inputAllowed()) return
+        val epoch = inputEpoch()
         val bytes = data.copyOfRange(offset, offset + count)
-        writeRaw(bytes)
-        onTyped?.invoke(bytes)
+        writeRaw(bytes, userInput = true, expectedEpoch = epoch)
+    }
+
+    /** Ставит пользовательские байты в очередь с явным исходом (false, если запись отброшена под перекрытием до отправки). */
+    fun writeUser(bytes: ByteArray, expectedEpoch: Long, onResult: (sent: Boolean) -> Unit): Boolean {
+        if (_state.value != Phase.Live || !presenceOk || !inputAllowed() || inputEpoch() != expectedEpoch) {
+            onResult(false)
+            return false
+        }
+        val copy = bytes.copyOf()
+        val s = session
+        if (s == null) {
+            onResult(false)
+            return false
+        }
+        writeRaw(copy, userInput = true, expectedEpoch = expectedEpoch, onResult = onResult)
+        return true
+    }
+
+    override fun writeResponse(data: ByteArray, offset: Int, count: Int) {
+        if (_state.value != Phase.Live) return
+        val bytes = data.copyOfRange(offset, offset + count)
+        writeRaw(bytes, userInput = false, expectedEpoch = null)
     }
 
     /** Сеть только не из главного потока (Android запрещает): ввод идёт через свою очередь. */
     private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "pane-writer").apply { isDaemon = true } }
 
-    private fun writeRaw(bytes: ByteArray) {
-        val s = session ?: return
+    private fun writeRaw(bytes: ByteArray, userInput: Boolean = false, expectedEpoch: Long? = null, onResult: ((Boolean) -> Unit)? = null) {
+        val s = session ?: run { onResult?.invoke(false); return }
         writer.execute {
-            runCatching { synchronized(s) { s.stdin.write(bytes); s.stdin.flush() } }
-                .onFailure { System.err.println("agdroid: ввод не ушёл: $it") } // без android.util.Log: класс гоняется в JVM-тестах
+            if (userInput) {
+                if (_state.value != Phase.Live || !presenceOk || !inputAllowed() || (expectedEpoch != null && inputEpoch() != expectedEpoch)) {
+                    onResult?.invoke(false)
+                    return@execute
+                }
+            }
+            val ok = runCatching {
+                synchronized(s) { s.stdin.write(bytes); s.stdin.flush() }
+                if (userInput) onTyped?.invoke(bytes)
+                true
+            }.onFailure { System.err.println("agdroid: ввод не ушёл: $it") }.getOrDefault(false) // без android.util.Log: класс гоняется в JVM-тестах
+            onResult?.invoke(ok)
         }
     }
 

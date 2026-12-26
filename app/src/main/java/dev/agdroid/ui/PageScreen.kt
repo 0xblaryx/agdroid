@@ -276,6 +276,8 @@ fun PageWeb(
     barsHidden: Boolean = false,
     /** Системное «назад» сначала листает историю страницы (iOS #1399); у страницы панели и скрытой — нет: список и терминал над ней. */
     takesBack: Boolean = true,
+    /** Видима ли страница на экране: скрытая отдаёт фокус и клавиатуру обратно терминалу. */
+    active: Boolean = true,
 ) {
     if (page.source is PageSource.Pdf) return PdfPages(page.source.path, fetch, modifier, onLoad)
     if (page.source is PageSource.Text) {
@@ -322,6 +324,14 @@ fun PageWeb(
     }
 
     val bars = rememberUpdatedState(onBars)
+    val activeState = rememberUpdatedState(active)
+    val cancelGestures = remember { arrayOf<(() -> Unit)?>(null) }
+    LaunchedEffect(active) {
+        if (!active) {
+            outside = null
+            cancelGestures[0]?.invoke()
+        }
+    }
     Column(modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth().background(Color(android.graphics.Color.parseColor(colors.background)))) {
             AndroidView(modifier = Modifier.fillMaxSize().testTag("page-web"), factory = { c ->
@@ -329,7 +339,10 @@ fun PageWeb(
                     PageProfiles.attach(this, page.page, page.persistent)
                     val scroll = dev.agdroid.core.ScrollBars((24 * c.resources.displayMetrics.density).toInt())
                     var told = false
-                    fun tell(hidden: Boolean) { if (hidden != told) { told = hidden; bars.value?.invoke(hidden) } }
+                    fun tell(hidden: Boolean) {
+                        if (!activeState.value) return
+                        if (hidden != told) { told = hidden; bars.value?.invoke(hidden) }
+                    }
                     // считается только прокрутка пальцем и её инерция: загрузка, якорь и смена размера страницы тоже двигают её.
                     // Панели меняются, когда палец отпущен: WebView, которому меняют размер под пальцем, сбрасывает прокрутку,
                     // и панели прыгали бы туда-сюда
@@ -338,17 +351,44 @@ fun PageWeb(
                     var lastHeight = -1
                     fun byUser() = touching || android.os.SystemClock.uptimeMillis() - lifted < 1500
                     setOnScrollChangeListener { v, _, y, _, oldY ->
+                        if (!activeState.value) return@setOnScrollChangeListener
                         val resized = v.height != lastHeight
                         lastHeight = v.height
                         if (bars.value != null && byUser() && !resized) scroll.scrolled(y, y - oldY).let { if (!touching) tell(it) }
                     }
                     // картинку обычно не прокрутить: панели прячет и возвращает нажатие
                     val taps = if (page.source !is PageSource.Image) null else android.view.GestureDetector(c, object : android.view.GestureDetector.SimpleOnGestureListener() {
-                        override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean { if (bars.value != null) tell(scroll.toggle()); return false }
+                        override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean {
+                            if (!activeState.value) return false
+                            if (bars.value != null) tell(scroll.toggle())
+                            return false
+                        }
                     })
-                    setOnTouchListener { _, e ->
+                    cancelGestures[0] = {
+                        touching = false
+                        lifted = Long.MIN_VALUE / 2
+                        told = false
+                        if (taps != null) {
+                            val now = android.os.SystemClock.uptimeMillis()
+                            val cancel = android.view.MotionEvent.obtain(now, now, android.view.MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+                            taps.onTouchEvent(cancel)
+                            cancel.recycle()
+                        }
+                    }
+                    layoutParams = android.view.ViewGroup.LayoutParams(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    visibility = if (activeState.value) android.view.View.VISIBLE else android.view.View.INVISIBLE
+                    isFocusable = activeState.value
+                    isFocusableInTouchMode = activeState.value
+                    setOnTouchListener { v, e ->
+                        if (!activeState.value) return@setOnTouchListener false
                         when (e.actionMasked) {
-                            android.view.MotionEvent.ACTION_DOWN -> touching = true
+                            android.view.MotionEvent.ACTION_DOWN -> {
+                                touching = true
+                                if (!v.hasFocus()) v.requestFocus()
+                            }
                             android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
                                 touching = false; lifted = android.os.SystemClock.uptimeMillis()
                                 if (bars.value != null) tell(scroll.hidden)
@@ -404,7 +444,7 @@ fun PageWeb(
                             if (u.host == origin && !document) return false
                             val isWeb = u.scheme == "http" || u.scheme == "https"
                             if (page.source is PageSource.Url && isWeb && (page.browse || u.host == firstHost)) return false
-                            if (isWeb) outside = u
+                            if (isWeb && activeState.value) outside = u
                             return true
                         }
 
@@ -470,7 +510,25 @@ fun PageWeb(
                     web = this
                     control.web = this
                 }
-            }, onRelease = { it.destroy(); if (!page.persistent && !stillOpen()) PageProfiles.drop(page.page) })
+            }, update = { w ->
+                val hadFocus = w.hasFocus()
+                if (!active) {
+                    cancelGestures[0]?.invoke()
+                    // Check focus BEFORE revoking focusability: Android clears focus synchronously on setFocusable(false).
+                    if (hadFocus) {
+                        w.context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                            .hideSoftInputFromWindow(w.windowToken, 0)
+                        w.clearFocus()
+                    }
+                    w.isFocusable = false
+                    w.isFocusableInTouchMode = false
+                    w.visibility = android.view.View.INVISIBLE
+                } else {
+                    w.visibility = android.view.View.VISIBLE
+                    w.isFocusable = true
+                    w.isFocusableInTouchMode = true
+                }
+            }, onRelease = { cancelGestures[0] = null; it.destroy(); if (!page.persistent && !stillOpen()) PageProfiles.drop(page.page) })
             if (error != null) {
                 Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(24.dp).testTag("page-error"),
                     verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -543,10 +601,10 @@ fun PageWeb(
         }
     }
 
-    outside?.let { u ->
+    outside?.takeIf { active }?.let { u ->
         AlertDialog(onDismissRequest = { outside = null },
             title = { Text(stringResource(R.string.page_open_browser)) }, text = { Text(u.toString()) },
-            confirmButton = { TextButton(onClick = { outside = null; runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, u)) } }) { Text(stringResource(R.string.open)) } },
+            confirmButton = { TextButton(onClick = { outside = null; if (activeState.value) runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, u)) } }) { Text(stringResource(R.string.open)) } },
             dismissButton = { TextButton(onClick = { outside = null }) { Text(stringResource(android.R.string.cancel)) } })
     }
 }

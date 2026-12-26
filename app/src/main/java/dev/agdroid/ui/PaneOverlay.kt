@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.agdroid.R
@@ -52,6 +53,9 @@ import dev.agdroid.core.PageSource
 import dev.agdroid.ssh.PanePages
 import dev.agdroid.ssh.PresentStream
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Страницы панели поверх терминала (04 §3.5): последняя сверху, у каждой полоска «× · терминал · ← → ⟳».
@@ -60,84 +64,116 @@ import kotlinx.coroutines.delay
 @Composable
 fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars() }) {
     val shown by pages.shown.collectAsState()
-    val hidden = remember { mutableStateMapOf<String, Boolean>() }
-    val controls = remember { mutableMapOf<String, PageControl>() }
+    // контроллеры и счётчики перезагрузок привязаны к номеру выдачи (admission), а не только к UUID:
+    // повторная выдача того же UUID между кадрами Compose начинает с чистого состояния
+    val controls = remember { mutableMapOf<Long, PageControl>() }
+    val texts = remember { mutableMapOf<Long, TextController>() }
+    val textLocks = remember { mutableMapOf<Long, Mutex>() }
+    val reloads = remember { mutableStateMapOf<Long, Int>() }
 
-    val texts = remember { mutableMapOf<String, TextController>() }
-    val reloads = remember { mutableStateMapOf<String, Int>() }
+    LaunchedEffect(shown) {
+        val activeIds = shown.map { it.admission }.toSet()
+        controls.keys.retainAll(activeIds)
+        texts.keys.retainAll(activeIds)
+        textLocks.keys.retainAll(activeIds)
+        reloads.keys.retainAll(activeIds)
+    }
 
     LaunchedEffect(pages) {
-        pages.commands.collect { c ->
-            if (c.isText) {
-                val s = pages.shown.value.firstOrNull { it.page.page == c.page }
-                val t = texts[c.page]
-                val (ok, text, error) = t.run(c, s?.page?.source is PageSource.Text)
-                pages.result(c.page, c.seq, ok, text, error, t?.state?.value)
+        pages.admittedCommands.collect { (c, adm) ->
+            // команда привязана к выдаче adm: если страницу закрыли и переоткрыли под тем же UUID, старую команду отбрасываем
+            val s = pages.shown.value.firstOrNull { it.admission == adm }
+            if (s == null) {
+                if (c.isText && pages.shown.value.none { it.page.page == c.page }) {
+                    pages.result(c.page, c.seq, false, error = "page not shown")
+                }
                 return@collect
             }
-            val ctl = controls[c.page]
+            if (c.isText) {
+                val t = texts[adm]
+                val isText = s.page.source is PageSource.Text
+                val lock = textLocks.getOrPut(adm) { Mutex() }
+                // по одной команде на выдачу (без гонки toggle), но не блокируя hide/show и другие выдачи
+                launch {
+                    lock.withLock {
+                        val (ok, text, error) = t.run(c, isText)
+                        pages.result(c.page, c.seq, ok, text, error, t?.state?.value, admission = adm)
+                    }
+                }
+                return@collect
+            }
+            val ctl = controls[adm]
             when (c.action) {
-                "hide" -> hidden[c.page] = true
-                "show" -> hidden[c.page] = false
+                "hide" -> pages.setHidden(c.page, true, adm)
+                "show" -> pages.setHidden(c.page, false, adm)
                 "reloadOriginal" -> ctl?.reloadOriginal()
                 "reloadCurrent" -> ctl?.reload()
                 "back" -> ctl?.back()
                 "forward" -> ctl?.forward()
                 else -> {} // resize — у телефона всё во весь экран; browser — только по кнопке человека
             }
-            pages.report(c.page) { it.copy(hidden = hidden[c.page] == true) }
-            pages.applied(c.page, c.seq)
+            pages.applied(c.page, c.seq, adm)
         }
     }
 
-    // видимая страница сменилась или все скрыты: панели снова на месте
-    val visible = shown.filter { hidden[it.page.page] != true }.map { it.page.page }
+    // видимость берётся из единого состояния презентации (s.state.hidden);
+    // только верхняя видимая страница владеет касаниями, фокусом, клавиатурой, полосой, «Назад» и семантикой
+    val visible = shown.filter { !it.state.hidden }.map { it.admission }
+    val topVisibleAdmission = visible.lastOrNull()
     LaunchedEffect(visible) { bars.hidden = false }
     shown.forEach { s ->
-        key(s.page.page) {
-            val isHidden = hidden[s.page.page] == true
-            val ctl = controls.getOrPut(s.page.page) { PageControl() }
-            // скрытая страница остаётся в композиции, но не видна и не ловит касания
-            Column(Modifier.fillMaxSize().alpha(if (isHidden) 0f else 1f).then(if (isHidden) Modifier.size(1.dp) else Modifier).testTag("pane-page")) {
-                if (!bars.hidden) {
+        key(s.admission) {
+            val isHidden = s.state.hidden
+            val isTopVisible = s.admission == topVisibleAdmission
+            val ctl = controls.getOrPut(s.admission) { PageControl() }
+            // скрытая страница остаётся в композиции ради состояния WebView, но с нулевым размером (не ловит касания)
+            Column(
+                (if (isHidden) Modifier.size(0.dp) else Modifier.fillMaxSize())
+                    .alpha(if (isHidden) 0f else 1f)
+                    .then(if (!isTopVisible) Modifier.clearAndSetSemantics {} else Modifier)
+                    .testTag("pane-page")
+            ) {
+                if (isTopVisible && !bars.hidden) {
                     PageBar(s, ctl,
-                        onClose = { pages.closeByUser(s.page.page); controls.remove(s.page.page); texts.remove(s.page.page); hidden.remove(s.page.page) },
-                        onHide = { hidden[s.page.page] = true; pages.report(s.page.page) { it.copy(hidden = true) } })
+                        onClose = { pages.closeByUser(s.page.page, s.admission); controls.remove(s.admission); texts.remove(s.admission); textLocks.remove(s.admission); reloads.remove(s.admission) },
+                        onHide = { pages.setHidden(s.page.page, true, s.admission) })
                 }
                 val fw = s.forward
                 val onLoad = { l: WebLoad, raw: String? ->
                     // маку — адрес его dev-сервера, а не порт телефона
                     val address = if (fw != null && raw != null) fw.page.origin(raw, fw.port) else raw
-                    pages.report(s.page.page) {
+                    pages.report(s.page.page, s.admission) {
                         it.copy(load = l.load, title = l.title ?: it.title, error = l.error, address = address ?: it.address,
                             canGoBack = l.canGoBack, canGoForward = l.canGoForward)
                     }
                 }
                 if (s.page.source is PageSource.Text) {
-                    val t = texts.getOrPut(s.page.page) {
+                    val t = texts.getOrPut(s.admission) {
                         TextController(s.page.textLog != null, s.page.textLog?.follow == true, s.page.textSeed, (s.page.source as PageSource.Text).path).also { t ->
-                            t.onChange = { st -> pages.report(s.page.page) { it.copy(text = st) } }
-                            pages.report(s.page.page) { it.copy(text = t.state.value) }
+                            t.onChange = { st -> pages.report(s.page.page, s.admission) { it.copy(text = st) } }
+                            pages.report(s.page.page, s.admission) { it.copy(text = t.state.value) }
                         }
                     }
-                    ctl.reloadOriginal = { reloads[s.page.page] = (reloads[s.page.page] ?: 0) + 1 }
-                    key(reloads[s.page.page]) { TextPageView(s.page, { path -> pages.fetch(s.page.page, path) },
-                        s.page.textLog?.let { { stamp -> pages.tail(s.page.page, stamp) } }, t, Modifier.weight(1f), active = !isHidden, onLoad = onLoad) }
+                    ctl.reloadOriginal = { reloads[s.admission] = (reloads[s.admission] ?: 0) + 1 }
+                    key(reloads[s.admission]) { TextPageView(s.page, { path -> pages.fetch(s.page.page, path) },
+                        s.page.textLog?.let { { stamp -> pages.tail(s.page.page, stamp) } }, t, Modifier.weight(1f), active = isTopVisible, onLoad = onLoad) }
                 } else {
                     // проброс: WebView видит ту же ссылку с портом телефона
                     val shownPage = if (fw != null) s.page.copy(source = PageSource.Url(fw.url)) else s.page
                     PageWeb(shownPage, { path -> pages.fetch(s.page.page, path) }, Modifier.weight(1f), showNavigation = false, control = ctl, onLoad = onLoad,
                         bridge = { request -> pages.bridge(s.page.page, request) },
-                        stillOpen = { pages.shown.value.any { it.page.page == s.page.page } }, onBars = { bars.hidden = it }, takesBack = !isHidden)
+                        stillOpen = { pages.shown.value.any { it.page.page == s.page.page } },
+                        onBars = { hideBars -> if (pages.isTopVisible(s.admission)) bars.hidden = hideBars },
+                        takesBack = isTopVisible, active = isTopVisible)
                 }
             }
         }
     }
     // все страницы скрыты — кнопка вернуть верхнюю; две скрытые — меню, иначе нижняя осталась бы недоступна (iOS PageLayer `pageButton`)
-    val top = shown.lastOrNull()?.takeIf { shown.all { s -> hidden[s.page.page] == true } }
+    val top = shown.lastOrNull()?.takeIf { shown.all { s -> s.state.hidden } }
     if (top != null) {
         var pick by remember { mutableStateOf(false) }
-        fun show(s: PanePages.Shown) { hidden[s.page.page] = false; pages.report(s.page.page) { it.copy(hidden = false) } }
+        fun show(s: PanePages.Shown) { pages.setHidden(s.page.page, false, s.admission) }
         Box(Modifier.align(Alignment.TopEnd).padding(8.dp)) {
         Surface(Modifier.testTag("page-show").clickable { if (shown.size > 1) pick = true else show(top) },
             shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.secondaryContainer) {

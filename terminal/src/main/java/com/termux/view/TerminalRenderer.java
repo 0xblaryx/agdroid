@@ -22,7 +22,7 @@ import com.termux.terminal.WcWidth;
  * symbols Android would draw as emoji or not at all are drawn as text shapes ({@link TextGlyphs}); web links are
  * underlined ({@link TerminalLinks}); {@link #mCursorHidden} hides the cursor; kitty image placeholder cells show their
  * image ({@link KittyImages}) instead of a glyph, and {@link #imageAt} finds the image drawn under a point and {@link #imageOrder} its place in a row of them; box-drawing
- * characters are drawn as lines that meet at the cell edges ({@link BoxDrawing}).
+ * characters are drawn as lines that meet at the cell edges ({@link BoxDrawing}); {@link #getFontLineSpacingAndAscent} exposes the top ascent strip metric.
  */
 public final class TerminalRenderer {
 
@@ -423,5 +423,9 @@ public final class TerminalRenderer {
 
     public int getFontLineSpacing() {
         return mFontLineSpacing;
+    }
+
+    public int getFontLineSpacingAndAscent() {
+        return mFontLineSpacingAndAscent;
     }
 }
