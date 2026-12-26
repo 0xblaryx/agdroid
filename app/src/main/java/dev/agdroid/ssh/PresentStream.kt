@@ -2,6 +2,7 @@ package dev.agdroid.ssh
 
 import com.trilead.ssh2.Session
 import dev.agdroid.core.AskForm
+import dev.agdroid.core.Backoff
 import dev.agdroid.core.PageSource
 import dev.agdroid.core.Presentation
 import dev.agdroid.core.Presentation.Frame
@@ -25,9 +26,13 @@ class PresentStream(
     private val session: String,
     private val pane: String,
     private val silenceMs: Long = 30_000,
-    private val backoffMs: (Int) -> Long = { n -> (1000L shl (n - 1).coerceIn(0, 5)).coerceAtMost(30_000) },
+    private val backoffMs: (Int) -> Long = Backoff::delayMs,
+    private val sleep: ((Long) -> Unit)? = null,
 ) : AutoCloseable {
     enum class Link { CONNECTING, LIVE, NEEDS_UPDATE, ENDED }
+
+    /** Coherent visibility snapshot across asks and visible (non-hidden) pages, published atomically with [epoch]. */
+    data class Coverage(val covered: Boolean = false, val epoch: Long = 0L)
 
     private val _link = MutableStateFlow(Link.CONNECTING)
     val link: StateFlow<Link> = _link
@@ -48,29 +53,74 @@ class PresentStream(
     val status: StateFlow<Presentation.Status?> = _status
     /** Причины `status.clear`, уже отправленные за это открытие; новый статус снова разрешает все, кроме select. */
     private val cleared = mutableSetOf<String>()
+    private val coverLock = Any()
+    private val _coverage = MutableStateFlow(Coverage())
+    /** Single coherent cover snapshot (ask or any non-hidden page) + monotonic epoch under [coverLock]. */
+    val coverage: StateFlow<Coverage> = _coverage
+    /** Atomic snapshot read of current cover state and epoch. */
+    fun coverageSnapshot(): Coverage = synchronized(coverLock) { _coverage.value }
+    val coverEpoch: Long get() = coverageSnapshot().epoch
+    val isCoveredNow: Boolean get() = coverageSnapshot().covered
+    /** Callback invoked after cover entry with the entering [epoch] so PaneController invalidates only older writes. */
+    @Volatile var onCoverChanged: ((Long) -> Unit)? = null
+    /** Test hook fired after cover state & epoch publish and before [onCoverChanged] runs. */
+    @Volatile internal var afterCoverPublishedBeforeNotify: (() -> Unit)? = null
     /** Страницы панели: слоты, состояние для мака, команды мака. */
-    val pages = PanePages(connect, ::send)
+    val pages = PanePages(connect, ::send, coverLock, ::onPagesMutatedLocked, ::notifyCoverEntered)
+
+    private fun onPagesMutatedLocked(entering: Boolean): Long {
+        val prev = _coverage.value
+        val nowCovered = if (entering) true else (_ask.value != null || pages.hasVisibleLocked())
+        val shouldBump = nowCovered && (entering || !prev.covered)
+        val nextEpoch = if (shouldBump) prev.epoch + 1L else prev.epoch
+        if (nowCovered != prev.covered || nextEpoch != prev.epoch) {
+            _coverage.value = Coverage(nowCovered, nextEpoch)
+        }
+        return if (shouldBump) nextEpoch else 0L
+    }
+
+    private fun notifyCoverEntered(enteredEpoch: Long) {
+        if (enteredEpoch <= 0L) return
+        afterCoverPublishedBeforeNotify?.invoke()
+        onCoverChanged?.invoke(enteredEpoch)
+    }
 
     private val lock = Object()
+    private val wake = Object()
     @Volatile private var closing = false
     @Volatile private var out: OutputStream? = null
     @Volatile private var channel: Session? = null
     @Volatile private var conn: HostConnection? = null
+    @Volatile private var pendingLogin: HostConnection.CancelHandle? = null
     @Volatile var gen: Int? = null
         private set
     @Volatile private var leading = false
     private var reported: List<String>? = null
     @Volatile private var lastFrame = System.currentTimeMillis()
 
-    fun start() { thread(name = "present", isDaemon = true) { run(0) } }
+    fun start() { thread(name = "present", isDaemon = true) { run() } }
 
-    private fun run(failures: Int) {
-        var fails = failures
+    private fun run() {
+        val backoff = Backoff(backoffMs)
         while (!closing) {
             val gate = Presentation.Gate()
             var watchdog: Thread? = null
             try {
-                val c = synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }
+                val c = synchronized(lock) { conn?.takeIf { it.isAlive() } } ?: run {
+                    val handle = HostConnection.CancelHandle()
+                    pendingLogin = handle
+                    if (closing) { handle.cancel(); return }
+                    try {
+                        HostConnection.withCancel(handle) { connect() }.also { fresh ->
+                            synchronized(lock) {
+                                if (closing) { runCatching { fresh.close() }; return }
+                                conn = fresh
+                            }
+                        }
+                    } finally {
+                        if (pendingLogin === handle) pendingLogin = null
+                    }
+                }
                 val s = c.open(Remote.agtermctl(Presentation.cmd(session)))
                 channel = s; out = s.stdin
                 synchronized(lock) { reported = null; gen = null }
@@ -104,10 +154,12 @@ class PresentStream(
             _hud.value = null
             _status.value = null
             if (closing || _link.value == Link.NEEDS_UPDATE || _link.value == Link.ENDED) return
-            if (_link.value == Link.LIVE) fails = 0
+            if (_link.value == Link.LIVE) backoff.reset()
             _link.value = Link.CONNECTING
-            fails++
-            try { Thread.sleep(backoffMs(fails)) } catch (_: InterruptedException) { return }
+            val delay = backoff.nextDelayMs()
+            if (sleep != null) sleep.invoke(delay)
+            else synchronized(wake) { if (!closing) runCatching { wake.wait(delay) } }
+            if (closing) return
             synchronized(lock) { conn?.takeIf { !it.isAlive() }?.let { runCatching { it.close() }; conn = null } }
         }
     }
@@ -141,10 +193,26 @@ class PresentStream(
                 val a = f.ask
                 if (!leading || (a.pane != null && !a.pane.equals(pane, true)) || a.buttons.isEmpty()) {
                     gen?.let { write(Presentation.askRejected(it, a)) }
-                } else { _sent.value = false; _ask.value = a } // новый вопрос заменяет показанный
+                } else {
+                    // Publish bumped cover snapshot BEFORE exposing _ask so no cross-producer gap can exist.
+                    val enteredEpoch = synchronized(coverLock) {
+                        val nextEpoch = _coverage.value.epoch + 1L
+                        _coverage.value = Coverage(covered = true, epoch = nextEpoch)
+                        _sent.value = false
+                        _ask.value = a
+                        nextEpoch
+                    }
+                    notifyCoverEntered(enteredEpoch)
+                } // новый вопрос заменяет показанный
             }
-            is Frame.AskDismiss -> _ask.value?.let { a ->
-                if (a.id == f.id && a.owner == f.owner && (f.offer == null || f.offer == a.offer)) { _ask.value = null; _sent.value = false }
+            is Frame.AskDismiss -> synchronized(coverLock) {
+                _ask.value?.let { a ->
+                    if (a.id == f.id && a.owner == f.owner && (f.offer == null || f.offer == a.offer)) {
+                        _ask.value = null
+                        _sent.value = false
+                        onPagesMutatedLocked(entering = false)
+                    }
+                }
             }
             is Frame.PageRequest -> pages.request(f, leading, pane)
             is Frame.PageClose -> pages.closeFromOrigin(f.page, f.reason)
@@ -214,14 +282,25 @@ class PresentStream(
     fun expireHud(hud: dev.agdroid.core.Hud) { _hud.compareAndSet(hud, null) }
 
     /** Вопрос истёк по `remaining`: снимаем без отказа (02 §2.7). */
-    fun expire(ask: Presentation.Ask) { if (_ask.value == ask) { _ask.value = null; _sent.value = false } }
+    fun expire(ask: Presentation.Ask) = synchronized(coverLock) {
+        if (_ask.value == ask) {
+            _ask.value = null
+            _sent.value = false
+            onPagesMutatedLocked(entering = false)
+        }
+    }
 
     private fun dropAsk(refuse: Boolean) {
-        val a = _ask.value ?: return
-        val answered = _sent.value
-        _ask.value = null; _sent.value = false
+        val rejected = synchronized(coverLock) {
+            val a = _ask.value ?: return
+            val answered = _sent.value
+            _ask.value = null
+            _sent.value = false
+            onPagesMutatedLocked(entering = false)
+            if (refuse && !answered) a else null
+        }
         // отвеченный вопрос не отдаём обратно: мак уже получил ответ
-        if (refuse && !answered) gen?.let { write(Presentation.askRejected(it, a)) }
+        if (rejected != null) gen?.let { write(Presentation.askRejected(it, rejected)) }
     }
 
     private fun send(line: String) = write(line)
@@ -237,20 +316,31 @@ class PresentStream(
     override fun close() {
         if (closing) return
         closing = true
+        pendingLogin?.cancel()
+        synchronized(wake) { wake.notifyAll() }
         writer.shutdown() // уже поставленные кадры уйдут, новые — нет
+        pages.markClosed()
+        // Tear down page login/transport and presentation stream on independent threads so a stalled page
+        // channel close can never block lead.report / ask.rejected or presentation socket close (and vice versa).
+        thread(name = "pages-close", isDaemon = true) { pages.close() }
         thread(name = "present-close", isDaemon = true) {
             leading = false
             val g = gen
             val o = out
+            val pendingAsk = synchronized(coverLock) {
+                val a = _ask.value?.takeIf { !_sent.value }
+                _ask.value = null
+                _sent.value = false
+                onPagesMutatedLocked(entering = false)
+                a
+            }
             if (g != null && o != null) runCatching {
                 synchronized(o) {
                     o.write((Presentation.leadReport(g, emptyList()) + "\n").toByteArray())
-                    _ask.value?.takeIf { !_sent.value }?.let { o.write((Presentation.askRejected(g, it) + "\n").toByteArray()) }
+                    pendingAsk?.let { o.write((Presentation.askRejected(g, it) + "\n").toByteArray()) }
                     o.flush()
                 }
             }
-            _ask.value = null
-            pages.takeDown()
             runCatching { channel?.close() }
             runCatching { conn?.close() }
         }
@@ -266,7 +356,13 @@ class PresentStream(
  * сразу `page.state` и канал `page-serve` по токену; закрытие — `page.closed`; команды мака применяет экран и
  * подтверждает [applied]. Уход с панели снимает страницы молча.
  */
-class PanePages(private val connect: () -> HostConnection, private val send: (String) -> Unit) {
+class PanePages(
+    private val connect: () -> HostConnection,
+    private val send: (String) -> Unit,
+    private val coverLock: Any = Any(),
+    private val onCoverMutatedLocked: (entering: Boolean) -> Long = { 0L },
+    private val notifyCoverEntered: (Long) -> Unit = {},
+) {
     data class Shown(
         val page: PresentationPage, val offer: Int?, val slot: String, val client: PageServeClient?,
         val state: Presentation.PageState,
@@ -282,7 +378,86 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
     private val _commands = MutableSharedFlow<Presentation.PageCommand>(extraBufferCapacity = 16)
     val commands: SharedFlow<Presentation.PageCommand> = _commands
     private val lock = Object()
+    private val wake = Object()
+    @Volatile private var closed = false
     private var conn: HostConnection? = null
+    private var dialing = false
+    private var pendingLogin: HostConnection.CancelHandle? = null
+
+    /**
+     * Single-flight connection provider for page-serve and loopback tunnels: never holds [lock] over dial,
+     * coalesces parallel callers onto one healthy link so concurrent requests never sever an active tunnel,
+     * and cancels any pending login immediately on [takeDown] or [close].
+     */
+    internal fun ensureConnection(): HostConnection {
+        while (true) {
+            val (existing, waited) = synchronized(lock) {
+                if (closed) throw ConnectionFailedException(dev.agdroid.core.UiText.of(dev.agdroid.R.string.link_dropped))
+                val c = conn
+                when {
+                    c != null -> c to false
+                    dialing -> {
+                        runCatching { lock.wait(100) }
+                        null to true
+                    }
+                    else -> {
+                        dialing = true
+                        null to false
+                    }
+                }
+            }
+            if (waited) continue
+            if (existing != null) {
+                if (!existing.isClosed) return existing
+                val retired = synchronized(lock) { if (conn === existing) conn.also { conn = null } else null }
+                runCatching { retired?.close() }
+                continue
+            }
+            val handle = HostConnection.CancelHandle()
+            try {
+                synchronized(lock) {
+                    if (closed) {
+                        handle.cancel()
+                        throw ConnectionFailedException(dev.agdroid.core.UiText.of(dev.agdroid.R.string.link_dropped))
+                    }
+                    pendingLogin = handle
+                }
+                val fresh = HostConnection.withCancel(handle) { connect() }
+                val adopted = synchronized(lock) {
+                    when {
+                        closed -> null
+                        conn != null -> conn
+                        else -> { conn = fresh; fresh }
+                    }
+                }
+                if (adopted !== fresh) runCatching { fresh.close() }
+                if (adopted == null) throw ConnectionFailedException(dev.agdroid.core.UiText.of(dev.agdroid.R.string.link_dropped))
+                return adopted
+            } finally {
+                synchronized(lock) {
+                    if (pendingLogin === handle) pendingLogin = null
+                    dialing = false
+                    lock.notifyAll()
+                }
+            }
+        }
+    }
+
+    private fun retireBrokenConnection(c: HostConnection) {
+        val retired = synchronized(lock) { if (conn === c) conn.also { conn = null } else null }
+        runCatching { retired?.close() }
+    }
+
+    /** Marks closed synchronously (no network I/O) so new dials cannot start while teardown runs. */
+    internal fun markClosed() {
+        synchronized(lock) {
+            closed = true
+            lock.notifyAll()
+        }
+    }
+
+    /** True if at least one mounted page is currently visible (not hidden via Terminal). Caller holds [coverLock]. */
+    internal fun hasVisibleLocked(): Boolean = _shown.value.any { !it.state.hidden }
 
     fun request(f: Frame.PageRequest, leading: Boolean, pane: String) {
         fun reject(reason: String) = send(Presentation.pageRejected(gen, f.pageId, f.offer, reason))
@@ -301,16 +476,35 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
         page!!
         val forward = (page.source as? PageSource.Forwarded)?.let { src ->
             PhoneForward.start(src.url) { host, port ->
-                synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }.tunnel(host, port)
+                val c = ensureConnection()
+                try {
+                    c.tunnel(host, port)
+                } catch (e: Exception) {
+                    if (c.isClosed) retireBrokenConnection(c)
+                    throw e
+                }
             } ?: return reject(if (dev.agdroid.core.ForwardedPage.of(src.url) == null) "invalid url" else "no free local port for the page's forward")
         }
         val first = Presentation.PageState(page.page, f.offer)
-        _shown.value = _shown.value + Shown(page, f.offer, slot, null, first, forward)
+        val enteredEpoch = synchronized(coverLock) {
+            // Publish coherent coverage & bumped epoch BEFORE exposing _shown to other threads.
+            val bumped = onCoverMutatedLocked(true)
+            _shown.value = _shown.value + Shown(page, f.offer, slot, null, first, forward)
+            bumped
+        }
+        if (enteredEpoch > 0L) notifyCoverEntered(enteredEpoch)
         send(Presentation.pageState(gen, first)) // первый page.state — сразу, ещё до загрузки (04 §3.3.3)
         if (page.source.usesChannel) thread(name = "page-serve", isDaemon = true) {
             val client = try {
-                val c = synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }
-                c.pageServe(page.token) { lost(page.page) }
+                val c = ensureConnection()
+                try {
+                    c.pageServe(page.token) { lost(page.page) }
+                } catch (e: Exception) {
+                    // Retire the shared connection ONLY on actual transport loss (never on a single-channel
+                    // EXEC refusal or timeout while sibling channels/tunnels are healthy).
+                    if (c.isClosed) retireBrokenConnection(c)
+                    throw e
+                }
             } catch (_: Exception) { null }
             if (client == null) return@thread lost(page.page)
             update(page.page) { it.copy(client = client) }
@@ -324,29 +518,61 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
      */
     fun openLink(url: String): Boolean {
         val forward = PhoneForward.start(url) { host, port ->
-            synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }.tunnel(host, port)
+            val c = ensureConnection()
+            try {
+                c.tunnel(host, port)
+            } catch (e: Exception) {
+                if (c.isClosed) retireBrokenConnection(c)
+                throw e
+            }
         } ?: return false
         val id = java.util.UUID.randomUUID().toString()
         val page = PresentationPage(id, "", url, PageSource.Forwarded(url), javascript = true, navigation = true, browse = true, persistent = true)
-        val old = synchronized(lock) {
+        var enteredEpoch = 0L
+        val old = synchronized(coverLock) {
             val last = _shown.value.filter { it.slot == LINK }
+            enteredEpoch = onCoverMutatedLocked(true)
             _shown.value = _shown.value - last.toSet() + Shown(page, null, LINK, null, Presentation.PageState(id, null), forward)
             last
         }
+        if (enteredEpoch > 0L) notifyCoverEntered(enteredEpoch)
         old.forEach { it.forward?.stop() }
         return true
     }
 
-    private fun update(page: String, f: (Shown) -> Shown) = synchronized(lock) {
+    /** Hides or shows a mounted page atomically with [PresentStream.coverage], advancing cover epoch on reopen. */
+    fun setHidden(page: String, hidden: Boolean) {
+        var out: Presentation.PageState? = null
+        var link = false
+        var enteredEpoch = 0L
+        synchronized(coverLock) {
+            val prev = _shown.value.firstOrNull { it.page.page == page } ?: return
+            if (prev.state.hidden == hidden) return
+            val next = prev.state.copy(hidden = hidden)
+            if (!hidden) enteredEpoch = onCoverMutatedLocked(true)
+            _shown.value = _shown.value.map { if (it.page.page == page) it.copy(state = next) else it }
+            if (hidden) onCoverMutatedLocked(false)
+            out = next
+            link = prev.slot == LINK
+        }
+        if (enteredEpoch > 0L) notifyCoverEntered(enteredEpoch)
+        if (!link) out?.let { send(Presentation.pageState(gen, it)) }
+    }
+
+    private fun update(page: String, f: (Shown) -> Shown) = synchronized(coverLock) {
         _shown.value = _shown.value.map { if (it.page.page == page) f(it) else it }
     }
 
-    private fun remove(page: String): Shown? = synchronized(lock) {
-        val s = _shown.value.firstOrNull { it.page.page == page } ?: return null
-        _shown.value = _shown.value - s
+    private fun remove(page: String): Shown? {
+        val s = synchronized(coverLock) {
+            val found = _shown.value.firstOrNull { it.page.page == page } ?: return null
+            _shown.value = _shown.value - found
+            onCoverMutatedLocked(false)
+            found
+        }
         runCatching { s.client?.close() }
         s.forward?.stop()
-        s
+        return s
     }
 
     /** Файл страницы с мака; ждёт канал, пока он поднимается. */
@@ -408,13 +634,31 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
     /** Канал оборвался: мак один раз переоткроет страницу новым запросом. */
     private fun lost(page: String) { remove(page)?.let { send(Presentation.pageClosed(gen, page, it.offer, "channel-lost")) } }
 
-    /** Уход с панели или конец потока: снять всё молча. */
+    /** Уход с панели или конец потока: снять всё молча и отменить незавершённый вход страницы. */
     fun takeDown() {
-        val all = synchronized(lock) { _shown.value.also { _shown.value = emptyList() } }
+        val all = synchronized(coverLock) {
+            val prev = _shown.value
+            _shown.value = emptyList()
+            onCoverMutatedLocked(false)
+            prev
+        }
+        val pending = synchronized(lock) { pendingLogin.also { pendingLogin = null } }
+        pending?.cancel()
         all.forEach { s -> runCatching { s.client?.close() }; s.forward?.stop() }
     }
 
-    fun close() { takeDown(); synchronized(lock) { runCatching { conn?.close() }; conn = null } }
+    fun close() {
+        val (pending, c) = synchronized(lock) {
+            closed = true
+            lock.notifyAll()
+            pendingLogin.also { pendingLogin = null } to conn.also { conn = null }
+        }
+        // Cancel pending login and abort transport BEFORE closing individual page clients so a stuck channel
+        // close cannot delay transport retirement.
+        pending?.cancel()
+        runCatching { c?.close() }
+        takeDown()
+    }
 
     companion object {
         /** Слот страницы, открытой ссылкой на телефоне. */

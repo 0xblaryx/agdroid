@@ -2,7 +2,7 @@
  * Modified by the agdroid authors (2026) from Termux terminal-emulator v0.118.3 (Apache License 2.0):
  * no local process through JNI; bytes go through RemotePty (an ssh channel with a pty), and zmx role
  * reports (OSC 2 zmx-role;...) go to a RoleListener instead of the title; a grid the pty asks to keep (RemotePty.Sink.onGrid)
- * reaches the view through a GridListener before the bytes that follow it.
+ * reaches the view through a GridListener before the bytes that follow it; writeReply forwards emulator VT replies separately from user input.
  */
 package com.termux.terminal;
 
@@ -116,6 +116,11 @@ public final class TerminalSession extends TerminalOutput {
     @Override
     public void write(byte[] data, int offset, int count) {
         if (mRunning) mPty.write(data, offset, count);
+    }
+
+    @Override
+    public void writeReply(byte[] data, int offset, int count) {
+        if (mRunning) mPty.writeReply(data, offset, count);
     }
 
     public void writeCodePoint(boolean prependEscape, int codePoint) {

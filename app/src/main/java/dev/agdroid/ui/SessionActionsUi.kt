@@ -18,12 +18,16 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.ui.graphics.Color
@@ -34,7 +38,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.ui.platform.LocalContext
+import dev.agdroid.core.ActionReply
+import kotlin.concurrent.thread
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.TextRange
@@ -204,15 +213,108 @@ fun OutcomeDialog(host: String, text: String, onDismiss: () -> Unit) {
     )
 }
 
+/**
+ * «⋮ → Свои команды» мака (iOS CustomCommands, #1272) для терминала и страницы: список `keymap list`, запуск
+ * `keymap run` в окне сессии. Устаревшие ответы чтения после закрытия/переоткрытия листа игнорируются; ошибки чтения
+ * показывают конкретную причину, а каждая запущенная мутация сохраняет свой неопределённый исход независимо.
+ */
+@Composable
+fun CustomCommandsMenu(
+    hostName: String,
+    session: String,
+    window: String,
+    pane: String?,
+    enabled: Boolean = true,
+    runAction: (arguments: List<String>, operands: List<String>) -> ActionReply,
+) {
+    val context = LocalContext.current
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
+    var commands by remember { mutableStateOf(false) }
+    var names by remember { mutableStateOf<List<String>?>(null) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    // Retain every mutation's uncertain/failed outcome in FIFO order so starting B never drops A's warning.
+    var commandOutcomes by remember { mutableStateOf<List<String>>(emptyList()) }
+    var menu by remember { mutableStateOf(false) }
+    var loadGen by remember { mutableIntStateOf(0) }
+    val disposed = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+
+    DisposableEffect(Unit) {
+        onDispose { disposed.set(true) }
+    }
+    LaunchedEffect(enabled) {
+        if (!enabled) {
+            loadGen++
+            commands = false
+            menu = false
+        }
+    }
+
+    fun request(arguments: List<String>, operands: List<String> = emptyList(), done: (ActionReply) -> Unit) = thread(isDaemon = true) {
+        val reply = runCatching { runAction(arguments, operands) }.getOrElse { e ->
+            if (e is dev.agdroid.core.HasUiText) ActionReply.Failed(e.text) else ActionReply.Unanswered
+        }
+        mainHandler.post { if (!disposed.get()) done(reply) }
+    }
+
+    fun loadCommands() {
+        val gen = ++loadGen
+        commands = true; names = null; failure = null
+        request(listOf("keymap", "list")) { r ->
+            if (gen != loadGen || !commands) return@request
+            when (r) {
+                is ActionReply.Ok -> names = ActionReply.commandNames(r.result)
+                is ActionReply.Refused -> failure = r.reason.get(context)
+                is ActionReply.Failed -> failure = r.reason.get(context)
+                ActionReply.TooOld -> failure = context.getString(R.string.action_too_old, hostName)
+                ActionReply.Unanswered -> failure = context.getString(R.string.custom_commands_unanswered, hostName)
+            }
+        }
+    }
+
+    androidx.compose.foundation.layout.Box {
+        IconButton(onClick = { menu = true }, enabled = enabled, modifier = Modifier.testTag("terminal-more")) {
+            Icon(Icons.Outlined.MoreVert, stringResource(R.string.more))
+        }
+        DropdownMenu(menu, { menu = false }) {
+            DropdownMenuItem(text = { Text(stringResource(R.string.custom_commands)) }, modifier = Modifier.testTag("custom-commands-open"), onClick = {
+                menu = false; loadCommands()
+            })
+        }
+    }
+    if (commands) CustomCommandsSheet(hostName, names, failure, onDismiss = { loadGen++; commands = false }, onRetry = ::loadCommands, onRun = { name ->
+        loadGen++
+        commands = false
+        request(SessionAction.runArguments(session, window, pane), listOf(name)) { r ->
+            val outcome = when (r) {
+                is ActionReply.Ok -> null
+                is ActionReply.Refused -> r.reason.get(context)
+                ActionReply.TooOld -> context.getString(R.string.action_too_old, hostName)
+                // Mutating command may already have started on the Mac: always keep the uncertainty warning.
+                ActionReply.Unanswered, is ActionReply.Failed -> context.getString(R.string.custom_command_unanswered, hostName, name)
+            }
+            if (outcome != null) commandOutcomes = commandOutcomes + outcome
+        }
+    })
+    commandOutcomes.firstOrNull()?.let { current ->
+        OutcomeDialog(hostName, current) { commandOutcomes = commandOutcomes.drop(1) }
+    }
+}
+
 /** Свои команды мака (iOS `CustomCommandsSheet`): null — ещё загружаются. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CustomCommandsSheet(host: String, names: List<String>?, failure: String?, onRun: (String) -> Unit, onDismiss: () -> Unit) {
+fun CustomCommandsSheet(host: String, names: List<String>?, failure: String?, onRun: (String) -> Unit, onDismiss: () -> Unit,
+                        onRetry: (() -> Unit)? = null) {
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.fillMaxWidth().padding(bottom = 24.dp).testTag("custom-commands")) {
             Text(stringResource(R.string.custom_commands), style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(start = 24.dp, bottom = 8.dp))
             when {
-                failure != null -> Text(failure, Modifier.padding(horizontal = 24.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                failure != null -> {
+                    Text(failure, Modifier.padding(horizontal = 24.dp).testTag("custom-commands-error"), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (onRetry != null) TextButton(onClick = onRetry, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp).testTag("custom-commands-retry")) {
+                        Text(stringResource(R.string.retry))
+                    }
+                }
                 names == null -> CircularProgressIndicator(Modifier.padding(24.dp).size(24.dp))
                 names.isEmpty() -> Text(stringResource(R.string.custom_commands_none, host), Modifier.padding(horizontal = 24.dp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -113,7 +113,13 @@ class TextController(log: Boolean, follow: Boolean, seed: dev.agdroid.core.TextS
     internal suspend fun js(expr: String): String? {
         ready.await()
         val w = web ?: return null
-        return suspendCancellableCoroutine { c -> w.evaluateJavascript(expr) { c.resume(it) } }
+        return suspendCancellableCoroutine { c -> evalJs(w, expr) { c.resume(it) } }
+    }
+
+    companion object {
+        @Volatile internal var evalJs: (WebView, String, (String?) -> Unit) -> Unit = { w, expr, cb ->
+            w.evaluateJavascript(expr, cb)
+        }
     }
 
     private fun pair(r: String?): Pair<Int, Int> {
@@ -290,9 +296,13 @@ fun TextPageView(
     var error by remember { mutableStateOf<String?>(null) }
 
     Column(modifier.fillMaxSize()) {
-        TextTools(controller, state, searchOpen, onSearch = { scope.launch { controller.search(it) } },
-            onOpenSearch = { controller.searchOpen.value = true })
+        // Scope toolbar, diff DropdownMenu, and search field focus strictly to the active (visible) page.
+        if (active) {
+            TextTools(controller, state, searchOpen, onSearch = { scope.launch { controller.search(it) } },
+                onOpenSearch = { controller.searchOpen.value = true })
+        }
         Box(Modifier.weight(1f).fillMaxWidth().background(Color(android.graphics.Color.parseColor(colors.background)))) {
+            val ctx = androidx.compose.ui.platform.LocalContext.current
             AndroidView(modifier = Modifier.fillMaxSize().testTag("page-text"), factory = { c ->
                 WebView(c).apply {
                     settings.javaScriptEnabled = true
@@ -311,6 +321,24 @@ fun TextPageView(
                     controller.ready = CompletableDeferred()
                     controller.web = this
                     loadDataWithBaseURL("https://text.agterm-page.invalid/", textPageHtml(colors.css(styled = true)), "text/html", "utf-8", null)
+                }
+            }, update = { w ->
+                if (!active) {
+                    val hidingNow = w.visibility == android.view.View.VISIBLE || w.hasFocus()
+                    if (hidingNow) {
+                        ctx.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                            ?.hideSoftInputFromWindow(w.windowToken, 0)
+                        w.clearFocus()
+                    }
+                    w.isFocusable = false
+                    w.isFocusableInTouchMode = false
+                    w.isClickable = false
+                    w.visibility = android.view.View.GONE
+                } else {
+                    w.visibility = android.view.View.VISIBLE
+                    w.isFocusable = true
+                    w.isFocusableInTouchMode = true
+                    w.isClickable = true
                 }
             }, onRelease = { controller.web = null; it.destroy() })
             error?.let { Text(it, Modifier.align(Alignment.Center).padding(24.dp), color = MaterialTheme.colorScheme.error) }

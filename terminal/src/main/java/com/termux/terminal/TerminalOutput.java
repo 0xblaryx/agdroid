@@ -1,3 +1,7 @@
+/*
+ * Modified by the agdroid authors (2026) from Termux terminal-emulator v0.118.3 (Apache License 2.0):
+ * writeReply separates emulator VT query replies (DSR/CPR/DA/OSC) from user input.
+ */
 package com.termux.terminal;
 
 import java.nio.charset.StandardCharsets;
@@ -14,6 +18,18 @@ public abstract class TerminalOutput {
 
     /** Write bytes to the terminal client. */
     public abstract void write(byte[] data, int offset, int count);
+
+    /** Write an emulator-generated VT reply (DSR/CPR/DA/etc.) separate from user input. */
+    public final void writeReply(String data) {
+        if (data == null) return;
+        byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
+        writeReply(bytes, 0, bytes.length);
+    }
+
+    /** Write emulator-generated VT reply bytes separate from user input. */
+    public void writeReply(byte[] data, int offset, int count) {
+        write(data, offset, count);
+    }
 
     /** Notify the terminal client that the terminal title has changed. */
     public abstract void titleChanged(String oldTitle, String newTitle);

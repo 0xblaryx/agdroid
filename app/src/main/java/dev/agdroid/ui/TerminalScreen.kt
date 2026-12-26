@@ -155,6 +155,10 @@ fun TerminalChrome(
     onPhoneSize: () -> Unit = {},
     onCtrl: () -> Unit,
     onCompose: (text: String, send: Boolean) -> Unit = { _, _ -> },
+    /** Completion-driven compose handler: settles [revision]/[claimId] once in shared drafts and notifies Main. */
+    onComposeDelivered: ((text: String, send: Boolean, revision: Long, claimId: Long, done: (dev.agdroid.core.ComposeDrafts.ClaimOutcome) -> Unit) -> Unit)? = null,
+    /** Invoked when the user explicitly dismisses Text (Back / Cancel) so any follow-up Return is cancelled. */
+    onComposeDismiss: () -> Unit = {},
     subtitle: String? = null,
     /** Показанная половина, пока строка половин спрятана: «Левая ◆» перед хостом (iOS `PaneView.subtitle`). */
     side: String? = null,
@@ -170,6 +174,7 @@ fun TerminalChrome(
     composeSends: Boolean = true,
     composeColors: ComposeColors = ComposeColors(MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurface),
     covered: Boolean = false,
+    coverEpoch: () -> Long = { 0L },
     /** Панель на связи, но её история ещё не пришла вся ([ReplayHold.opening]). */
     opening: Boolean = false,
     /** Страница поверх терминала раскрыта на весь экран поверх панелей (прокрутили вниз): размер терминала не меняется. */
@@ -180,7 +185,7 @@ fun TerminalChrome(
     // страница поверх терминала: её кнопки — выход из неё, панель уступает и хранит черновик (iOS ComposeSlot.yield)
     LaunchedEffect(covered) { if (covered) compose.open = false }
     // системный «Назад» прячет панель, но не стирает набранное: «Отмена» — явная кнопка рядом
-    androidx.activity.compose.BackHandler(compose.open) { compose.open = false }
+    androidx.activity.compose.BackHandler(compose.open) { compose.open = false; onComposeDismiss() }
     // место терминала на экране: там лежат страницы панели, пока их не раскрыли поверх панелей
     // место терминала читается при раскладке слоя: запомненный прямоугольник опаздывал (onGloballyPositioned не
     // приходил после отступов окна), и страница первые кадры закрывала весь экран
@@ -266,26 +271,46 @@ fun TerminalChrome(
                     val off = compose.open
                     Box(Modifier.onSizeChanged { keyBarHeight = it.height }.alpha(if (off) 0f else 1f)
                         .then(if (off) Modifier.clearAndSetSemantics {} else Modifier)) {
-                        if (off) KeyBar(ctrl, {}, {}, onPaste = {}, onCompose = {}, onKeyboard = {})
-                        else KeyBar(ctrl, onKey, onCtrl, onPaste = onPaste, onCompose = { compose.open = true }, onKeyboard = onKeyboard,
-                            draftWaiting = compose.text.isNotEmpty())
+                        if (off) KeyBar(ctrl, {}, {}, onPaste = {}, onCompose = {}, onKeyboard = {}, enabled = false, coverEpoch = coverEpoch)
+                        else KeyBar(ctrl, onKey, onCtrl, onPaste = onPaste, onCompose = { if (!covered) compose.open = true }, onKeyboard = onKeyboard,
+                            draftWaiting = compose.text.isNotEmpty(), enabled = !covered, coverEpoch = coverEpoch)
                     }
                 }
                 // поверх терминала, а не над ним: исчезнув, полоса сменила бы размер панели, и программа печатала бы всё заново
                 if (opening || phase == PaneController.Phase.Opening || phase is PaneController.Phase.Reconnecting) {
                     LinearProgressIndicator(Modifier.fillMaxWidth().testTag("phase-progress"))
                 }
-                if (compose.open) {
+                if (compose.open && !covered) {
                     // касание терминала под панелью не должно ни печатать, ни прокручивать
                     Box(Modifier.matchParentSize().pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } } })
                     ComposePanel(
                         compose, colors = composeColors, sends = composeSends,
-                        reason = if (live) null else stringResource(R.string.compose_paused),
-                        enabled = live && compose.text.isNotEmpty(),
+                        reason = when {
+                            !live -> stringResource(R.string.compose_paused)
+                            compose.uncertain -> stringResource(R.string.compose_uncertain)
+                            else -> null
+                        },
+                        enabled = live && compose.text.isNotEmpty() && !compose.submitting,
                         travel = { room -> maxOf(0, room - panelHeight) },
                         modifier = Modifier.align(if (compose.atBottom) Alignment.BottomCenter else Alignment.TopCenter)
                             .padding(8.dp).onSizeChanged { panelHeight = it.height },
-                        onSubmit = { onCompose(compose.text, composeSends); compose.text = ""; compose.open = false },
+                        onDismiss = onComposeDismiss,
+                        onSubmit = {
+                            val text = compose.text
+                            val send = composeSends
+                            val submittedRev = compose.revision
+                            if (onComposeDelivered != null) {
+                                val claimId = compose.tryClaim(submittedRev)
+                                if (claimId != null) {
+                                    onComposeDelivered(text, send, submittedRev, claimId) { outcome ->
+                                        compose.reflectSettlement(submittedRev, claimId, outcome)
+                                    }
+                                }
+                            } else {
+                                onCompose(text, send)
+                                compose.clearIfRevision(submittedRev)
+                            }
+                        },
                     )
                 }
             }
@@ -319,12 +344,114 @@ fun TerminalChrome(
  */
 class ComposeState(atBottom: Boolean = false, private val drafts: dev.agdroid.core.ComposeDrafts? = null,
                    private val pane: String = "", private val session: String = "") {
+    private val initial = if (drafts != null && pane.isNotEmpty()) drafts.draft(pane) else null
+    private var localClaimSeq = 0L
     var open by mutableStateOf(false)
-    private var typed by mutableStateOf(drafts?.text(pane).orEmpty())
+    private var typed by mutableStateOf(initial?.text.orEmpty())
+    var revision by androidx.compose.runtime.mutableLongStateOf(initial?.revision ?: 0L)
+        private set
+    private var activeClaimId by androidx.compose.runtime.mutableLongStateOf(initial?.claimId ?: 0L)
+    val submitting: Boolean get() = activeClaimId != 0L
+    var uncertain by mutableStateOf(initial?.uncertain == true)
+        private set
     var text: String
         get() = typed
-        set(value) { typed = value; drafts?.keep(pane, session, value) }
+        set(value) {
+            if (value == typed) return
+            typed = value
+            activeClaimId = 0L
+            uncertain = false
+            revision = if (drafts != null && pane.isNotEmpty()) {
+                drafts.keep(pane, session, value)
+            } else if (value.isEmpty()) {
+                0L
+            } else {
+                revision + 1L
+            }
+        }
     var atBottom by mutableStateOf(atBottom)
+
+    /** Atomically claims [expectedRevision] with a unique submission id; preserves prior uncertainty warning. */
+    fun tryClaim(expectedRevision: Long): Long? {
+        if (drafts != null && pane.isNotEmpty()) {
+            val id = drafts.claim(pane, expectedRevision) ?: return null
+            activeClaimId = id
+            return id
+        }
+        if (activeClaimId != 0L || revision != expectedRevision) return null
+        val id = ++localClaimSeq
+        activeClaimId = id
+        return id
+    }
+
+    /**
+     * Reflects a settlement outcome in local view state ONLY. Shared [drafts] settlement already happened once
+     * per [settledClaimId] on the writer, so a delayed Main callback can never unlock a newer retry's claim.
+     */
+    fun reflectSettlement(
+        expectedRevision: Long,
+        settledClaimId: Long,
+        outcome: dev.agdroid.core.ComposeDrafts.ClaimOutcome,
+    ) {
+        if (drafts != null && pane.isNotEmpty()) {
+            syncFromDrafts(drafts.draft(pane))
+            return
+        }
+        if (revision != expectedRevision || activeClaimId != settledClaimId) return
+        when (outcome) {
+            dev.agdroid.core.ComposeDrafts.ClaimOutcome.DELIVERED -> {
+                typed = ""
+                revision = 0L
+                activeClaimId = 0L
+                uncertain = false
+                open = false
+            }
+            dev.agdroid.core.ComposeDrafts.ClaimOutcome.DISCARDED -> {
+                activeClaimId = 0L
+            }
+            dev.agdroid.core.ComposeDrafts.ClaimOutcome.UNCERTAIN -> {
+                activeClaimId = 0L
+                uncertain = true
+            }
+        }
+    }
+
+    /** Clears editor and shared draft ONLY when still at [expectedRevision]; preserves newer edits. */
+    fun clearIfRevision(expectedRevision: Long): Boolean {
+        val droppedShared = if (drafts != null && pane.isNotEmpty()) {
+            drafts.dropIfRevision(pane, expectedRevision)
+        } else {
+            false
+        }
+        if (revision == expectedRevision) {
+            typed = ""
+            revision = 0L
+            activeClaimId = 0L
+            uncertain = false
+            open = false
+            return true
+        }
+        return droppedShared
+    }
+
+    /** Syncs local editor state, claim id, and uncertainty flag from the authoritative shared draft snapshot. */
+    fun syncFromDrafts(current: dev.agdroid.core.ComposeDrafts.Draft?) {
+        val live = if (drafts != null && pane.isNotEmpty()) drafts.draft(pane) else current
+        if (live == null) {
+            if (revision != 0L) {
+                typed = ""
+                revision = 0L
+                activeClaimId = 0L
+                uncertain = false
+                open = false
+            }
+            return
+        }
+        if (live.revision == revision) {
+            activeClaimId = live.claimId
+            uncertain = live.uncertain
+        }
+    }
 }
 
 /** Цвета терминала для панели «Текст»: она выглядит его частью (iOS ComposePanel). */
@@ -355,6 +482,7 @@ private fun ComposePanel(
     enabled: Boolean,
     travel: (room: Int) -> Int,
     modifier: Modifier,
+    onDismiss: () -> Unit = {},
     onSubmit: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -377,9 +505,14 @@ private fun ComposePanel(
                 val style = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace, color = fg)
                 // вернувшийся черновик дописывают: каретка в конце, а не в начале
                 var value by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(state.text, androidx.compose.ui.text.TextRange(state.text.length))) }
+                LaunchedEffect(state.text) {
+                    if (value.text != state.text) {
+                        value = androidx.compose.ui.text.input.TextFieldValue(state.text, androidx.compose.ui.text.TextRange(state.text.length))
+                    }
+                }
                 androidx.compose.foundation.text.BasicTextField(
                     // клавиатура может дописать подчёркнутое слово уже после «Отправить»: оно не должно вернуться черновиком
-                    value, { if (state.open) { value = it; state.text = it.text } },
+                    value, { if (state.open) { value = it; if (it.text != state.text) state.text = it.text } },
                     textStyle = style,
                     cursorBrush = androidx.compose.ui.graphics.SolidColor(fg),
                     // как клавиатура терминала: ни автозамены, ни заглавной буквы — shell прочитает ровно набранное
@@ -404,12 +537,12 @@ private fun ComposePanel(
                     if (asking) androidx.compose.material3.AlertDialog(
                         onDismissRequest = { asking = false },
                         title = { Text(stringResource(R.string.draft_keep_title)) },
-                        dismissButton = { TextButton(onClick = { asking = false; state.text = ""; state.open = false },
+                        dismissButton = { TextButton(onClick = { asking = false; state.text = ""; state.open = false; onDismiss() },
                             modifier = Modifier.testTag("draft-delete")) { Text(stringResource(R.string.draft_delete)) } },
-                        confirmButton = { TextButton(onClick = { asking = false; state.open = false },
+                        confirmButton = { TextButton(onClick = { asking = false; state.open = false; onDismiss() },
                             modifier = Modifier.testTag("draft-keep")) { Text(stringResource(R.string.draft_keep)) } },
                     )
-                    TextButton(onClick = { if (state.text.isEmpty()) state.open = false else asking = true }, colors = buttons,
+                    TextButton(onClick = { if (state.text.isEmpty()) { state.open = false; onDismiss() } else asking = true }, colors = buttons,
                         modifier = Modifier.testTag("compose-cancel")) { Text(stringResource(R.string.cancel), fontFamily = FontFamily.Monospace) }
                     // ручка заполняет промежуток между кнопками: перетаскивание не нажмёт ни одну из них
                     val label = stringResource(if (state.atBottom) R.string.compose_move_up else R.string.compose_move_down)
@@ -468,7 +601,7 @@ object ComposePrefs {
  */
 @Composable
 private fun KeyBar(ctrl: Boolean, onKey: (TerminalKey) -> Unit, onCtrl: () -> Unit, onPaste: () -> Unit, onCompose: () -> Unit, onKeyboard: () -> Unit,
-                   draftWaiting: Boolean = false) {
+                   draftWaiting: Boolean = false, enabled: Boolean = true, coverEpoch: () -> Long = { 0L }) {
     // сетка 7 колонок: стрелки перевёрнутой «Т», как на клавиатуре ноутбука — ↑ ровно над ↓, ← и → по бокам от ↓
     BoxWithConstraints(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer).padding(6.dp).testTag("keybar")) {
         val gap = 6.dp
@@ -476,24 +609,24 @@ private fun KeyBar(ctrl: Boolean, onKey: (TerminalKey) -> Unit, onCtrl: () -> Un
         val one = Modifier.width(cell)
         Column(verticalArrangement = Arrangement.spacedBy(gap)) {
             Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-                KeyCap("Esc", one) { onKey(TerminalKey.ESC) }
-                KeyCap("Tab", one) { onKey(TerminalKey.TAB) }
-                KeyCap("⇧Tab", one) { onKey(TerminalKey.SHIFT_TAB) }
-                KeyCap("^C", one) { onKey(TerminalKey.CTRL_C) }
-                KeyCap("Ctrl", one, selected = ctrl, onClick = onCtrl)
-                KeyCap(null, one, icon = Icons.Outlined.ArrowUpward, description = stringResource(R.string.key_up), repeat = true) { onKey(TerminalKey.UP) }
-                KeyCap(null, one, icon = Icons.Outlined.ContentPaste, description = stringResource(R.string.key_paste), onClick = onPaste)
+                KeyCap("Esc", one, enabled = enabled) { onKey(TerminalKey.ESC) }
+                KeyCap("Tab", one, enabled = enabled) { onKey(TerminalKey.TAB) }
+                KeyCap("⇧Tab", one, enabled = enabled) { onKey(TerminalKey.SHIFT_TAB) }
+                KeyCap("^C", one, enabled = enabled) { onKey(TerminalKey.CTRL_C) }
+                KeyCap("Ctrl", one, selected = ctrl, enabled = enabled, onClick = onCtrl)
+                KeyCap(null, one, icon = Icons.Outlined.ArrowUpward, description = stringResource(R.string.key_up), repeat = true, enabled = enabled, coverEpoch = coverEpoch) { onKey(TerminalKey.UP) }
+                KeyCap(null, one, icon = Icons.Outlined.ContentPaste, description = stringResource(R.string.key_paste), enabled = enabled, onClick = onPaste)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-                KeyCap(null, one, icon = Icons.Outlined.Keyboard, description = stringResource(R.string.key_keyboard), onClick = onKeyboard)
+                KeyCap(null, one, icon = Icons.Outlined.Keyboard, description = stringResource(R.string.key_keyboard), enabled = enabled, onClick = onKeyboard)
                 // точка — ждёт неотправленный черновик (iOS DraftDot)
-                KeyCap(null, one, icon = Icons.Outlined.EditNote, description = stringResource(R.string.key_compose), onClick = onCompose,
+                KeyCap(null, one, icon = Icons.Outlined.EditNote, description = stringResource(R.string.key_compose), enabled = enabled, onClick = onCompose,
                     state = if (draftWaiting) stringResource(R.string.draft_waiting) else null, dot = draftWaiting)
                 // Enter на две колонки вместе с промежутком: следующие клавиши остаются в сетке
-                KeyCap(null, Modifier.width(cell * 2 + gap), icon = Icons.AutoMirrored.Outlined.KeyboardReturn, description = stringResource(R.string.key_enter)) { onKey(TerminalKey.ENTER) }
-                KeyCap(null, one, icon = Icons.AutoMirrored.Outlined.ArrowBack, description = stringResource(R.string.key_left), repeat = true) { onKey(TerminalKey.LEFT) }
-                KeyCap(null, one, icon = Icons.Outlined.ArrowDownward, description = stringResource(R.string.key_down), repeat = true) { onKey(TerminalKey.DOWN) }
-                KeyCap(null, one, icon = Icons.AutoMirrored.Outlined.ArrowForward, description = stringResource(R.string.key_right), repeat = true) { onKey(TerminalKey.RIGHT) }
+                KeyCap(null, Modifier.width(cell * 2 + gap), icon = Icons.AutoMirrored.Outlined.KeyboardReturn, description = stringResource(R.string.key_enter), enabled = enabled) { onKey(TerminalKey.ENTER) }
+                KeyCap(null, one, icon = Icons.AutoMirrored.Outlined.ArrowBack, description = stringResource(R.string.key_left), repeat = true, enabled = enabled, coverEpoch = coverEpoch) { onKey(TerminalKey.LEFT) }
+                KeyCap(null, one, icon = Icons.Outlined.ArrowDownward, description = stringResource(R.string.key_down), repeat = true, enabled = enabled, coverEpoch = coverEpoch) { onKey(TerminalKey.DOWN) }
+                KeyCap(null, one, icon = Icons.AutoMirrored.Outlined.ArrowForward, description = stringResource(R.string.key_right), repeat = true, enabled = enabled, coverEpoch = coverEpoch) { onKey(TerminalKey.RIGHT) }
             }
         }
     }
@@ -510,17 +643,41 @@ private fun KeyCap(
     repeat: Boolean = false,
     state: String? = null,
     dot: Boolean = false,
+    enabled: Boolean = true,
+    coverEpoch: () -> Long = { 0L },
     onClick: () -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
+    val onClickState = androidx.compose.runtime.rememberUpdatedState(onClick)
+    val enabledState = androidx.compose.runtime.rememberUpdatedState(enabled)
+    val coverEpochState = androidx.compose.runtime.rememberUpdatedState(coverEpoch)
     val colors = MaterialTheme.colorScheme
-    val press = if (repeat) Modifier.pointerInput(Unit) {
-        detectTapGestures(onPress = {
-            val job = scope.launch { onClick(); delay(400); while (true) { onClick(); delay(70) } }
-            tryAwaitRelease()
-            job.cancel()
-        })
-    } else Modifier.clickable(onClick = onClick)
+    val press = when {
+        !enabled -> Modifier
+        repeat -> Modifier.pointerInput(Unit) {
+            detectTapGestures(onPress = {
+                // Bind repeat job to the gesture coroutine's structured scope AND its starting cover epoch so
+                // both sustained covers and brief cover/uncover transitions between frames stop repeating permanently.
+                val startEpoch = coverEpochState.value()
+                kotlinx.coroutines.coroutineScope {
+                    val job = launch {
+                        if (!enabledState.value || coverEpochState.value() != startEpoch) return@launch
+                        onClickState.value()
+                        delay(400)
+                        while (enabledState.value && coverEpochState.value() == startEpoch) {
+                            onClickState.value()
+                            delay(70)
+                        }
+                    }
+                    try {
+                        tryAwaitRelease()
+                    } finally {
+                        job.cancel()
+                    }
+                }
+            })
+        }
+        else -> Modifier.clickable(onClick = { if (enabledState.value) onClickState.value() })
+    }
     Surface(
         modifier = modifier.height(44.dp).clip(RoundedCornerShape(10.dp)).then(press)
             .semantics { role = Role.Button; if (description != null) contentDescription = description; this.selected = selected
@@ -571,7 +728,7 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
         }
     }
     DisposableEffect(controller) {
-        controller.onRedraw = { holder[0]?.post { hold.reprint() } }
+        controller.onRedraw = { eligible -> holder[0]?.post { if (eligible()) hold.reprint() } }
         onDispose { controller.onRedraw = null; hold.stop(); controller.close() }
     }
     LaunchedEffect(hold, phase) {
@@ -588,8 +745,15 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     if (stream != null) {
         DisposableEffect(stream) {
             controller.onTyped = stream::typed
+            controller.coverage = stream::coverageSnapshot
+            stream.onCoverChanged = { enteredEpoch -> controller.invalidateInputForCover(enteredEpoch) }
             stream.start()
-            onDispose { controller.onTyped = null; stream.close() }
+            onDispose {
+                controller.onTyped = null
+                controller.coverage = { dev.agdroid.ssh.PresentStream.Coverage() }
+                stream.onCoverChanged = null
+                stream.close()
+            }
         }
         LaunchedEffect(stream, phase) { stream.setLeading(phase == PaneController.Phase.Live) }
         AskDialog(stream)
@@ -625,17 +789,27 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     }
     DisposableEffect(Unit) { onDispose { TerminalLook.background = null } }
 
-    // страница поверх терминала: клавиатура не должна печатать в скрытую под ней строку
-    val covered = stream?.pages?.shown?.collectAsState()?.value?.isNotEmpty() == true
-    LaunchedEffect(covered) {
+    // видимая страница или вопрос поверх терминала (скрытая кнопкой «Терминал» отдаёт фокус и ввод обратно терминалу)
+    val cov by (stream?.coverage ?: remember { kotlinx.coroutines.flow.MutableStateFlow(dev.agdroid.ssh.PresentStream.Coverage()) }).collectAsState()
+    val pageCovered = stream?.pages?.shown?.collectAsState()?.value?.any { !it.state.hidden } == true
+    val compose = remember(controller) { ComposeState(atBottom = ComposePrefs.atBottom(context), drafts, draftPane.orEmpty(), draftSession.orEmpty()) }
+    LaunchedEffect(cov.covered, compose.open) {
         val view = holder[0] ?: return@LaunchedEffect
-        if (covered && view.hasFocus()) {
-            context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(view.windowToken, 0)
-            view.clearFocus()
+        if (cov.covered) {
+            if (view.hasFocus()) {
+                context.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(view.windowToken, 0)
+                view.clearFocus()
+            }
+        } else if (!compose.open) {
+            view.requestFocus()
         }
     }
-
-    val compose = remember(controller) { ComposeState(atBottom = ComposePrefs.atBottom(context), drafts, draftPane.orEmpty(), draftSession.orEmpty()) }
+    if (drafts != null && !draftPane.isNullOrEmpty()) {
+        val sharedDrafts by drafts.drafts.collectAsState()
+        LaunchedEffect(sharedDrafts[draftPane]) {
+            compose.syncFromDrafts(sharedDrafts[draftPane])
+        }
+    }
     val bars = remember(controller) { PageBars() }
     val scope = rememberCoroutineScope()
     val sender = remember(session) {
@@ -645,8 +819,15 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
             later = { ms, action -> val job = scope.launch { delay(ms); action() }; { job.cancel() } },
         )
     }
-    // Enter после вставки уходит, только пока панель всё ещё ведёт телефон
-    LaunchedEffect(phase) { if (phase != PaneController.Phase.Live) sender.drop() }
+    // Enter после вставки уходит, только пока панель ведёт телефон и токен отправки принадлежит текущему открытому эпох-окну
+    val activeSendCoverEpoch = remember(controller) { java.util.concurrent.atomic.AtomicReference<Long?>(null) }
+    LaunchedEffect(phase, cov) {
+        val activeEpoch = activeSendCoverEpoch.get()
+        if (phase != PaneController.Phase.Live || cov.covered || (activeEpoch != null && activeEpoch != cov.epoch)) {
+            activeSendCoverEpoch.set(null)
+            sender.drop()
+        }
+    }
     // курсор терминала прячется, пока каретка — в «Тексте» (iOS #1295)
     LaunchedEffect(compose.open) { holder[0]?.setCursorHidden(compose.open) }
     // схему Termux эффект выше обновит позже этой композиции: цвета мака берём из его темы напрямую
@@ -658,7 +839,8 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
 
     TerminalChrome(
         title = title, phase = phase, ctrl = ctrl, subtitle = subtitle, side = side, onBack = onBack, agentStatus = agentStatus,
-        compose = compose, composeSends = ComposePrefs.sends(context), covered = covered, opening = hold.opening, expandOverlay = covered && bars.hidden,
+        compose = compose, composeSends = ComposePrefs.sends(context), covered = cov.covered,
+        coverEpoch = { stream?.coverEpoch ?: 0L }, opening = hold.opening, expandOverlay = pageCovered && bars.hidden,
         composeColors = ComposeColors(Color(background), Color(foreground)),
         overlay = {
             if (stream != null) {
@@ -679,8 +861,83 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
             if (shown) imm.hideSoftInputFromWindow(view.windowToken, 0) else { view.requestFocus(); imm.showSoftInput(view, 0) }
         },
         onCtrl = { ctrl = !ctrl },
-        onCompose = { text, send -> hold.release(); if (send) sender.send(text) else session.emulator?.paste(text) },
+        onComposeDismiss = {
+            activeSendCoverEpoch.set(null)
+            sender.drop()
+            controller.invalidateInput()
+        },
+        onComposeDelivered = { text, send, revision, claimId, done ->
+            hold.release()
+            val bracketed = session.emulator?.isBracketedPasteMode() == true
+            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+            val paneKey = draftPane.orEmpty()
+            fun settlePaste(outcome: PaneController.WriteOutcome, deliver: (dev.agdroid.core.ComposeDrafts.ClaimOutcome) -> Unit) {
+                val claimOutcome = when (outcome) {
+                    is PaneController.WriteOutcome.Delivered -> dev.agdroid.core.ComposeDrafts.ClaimOutcome.DELIVERED
+                    PaneController.WriteOutcome.Discarded -> dev.agdroid.core.ComposeDrafts.ClaimOutcome.DISCARDED
+                    PaneController.WriteOutcome.Uncertain -> dev.agdroid.core.ComposeDrafts.ClaimOutcome.UNCERTAIN
+                }
+                if (drafts != null && paneKey.isNotEmpty()) {
+                    drafts.settleClaim(paneKey, revision, claimId, claimOutcome)
+                }
+                mainHandler.post { deliver(claimOutcome) }
+            }
+            if (send) {
+                if (sender.sending) {
+                    // Busy Send (previous Return still pending): release this exact claimId immediately so draft is never stranded.
+                    if (drafts != null && paneKey.isNotEmpty()) {
+                        drafts.settleClaim(paneKey, revision, claimId, dev.agdroid.core.ComposeDrafts.ClaimOutcome.DISCARDED)
+                    }
+                    done(dev.agdroid.core.ComposeDrafts.ClaimOutcome.DISCARDED)
+                    return@TerminalChrome
+                }
+                val deliveredToken = java.util.concurrent.atomic.AtomicReference<PaneController.WriteOutcome.Delivered?>(null)
+                val finalOutcome = java.util.concurrent.atomic.AtomicReference(dev.agdroid.core.ComposeDrafts.ClaimOutcome.DISCARDED)
+                val settledInPaste = java.util.concurrent.atomic.AtomicBoolean(false)
+                activeSendCoverEpoch.set(stream?.coverageSnapshot()?.epoch ?: 0L)
+                sender.sendDelivered(
+                    pasteAsync = { settled ->
+                        controller.pasteTracked(text, bracketed) { outcome ->
+                            settledInPaste.set(true)
+                            val tok = outcome as? PaneController.WriteOutcome.Delivered
+                            deliveredToken.set(tok)
+                            activeSendCoverEpoch.set(tok?.coverEpoch)
+                            settlePaste(outcome) { claimOutcome ->
+                                finalOutcome.set(claimOutcome)
+                                settled(claimOutcome == dev.agdroid.core.ComposeDrafts.ClaimOutcome.DELIVERED)
+                            }
+                        }
+                    },
+                    enterAction = {
+                        activeSendCoverEpoch.set(null)
+                        deliveredToken.get()?.let { tok ->
+                            controller.writeTracked(
+                                byteArrayOf('\r'.code.toByte()),
+                                expectedInputGen = tok.inputGen,
+                                expectedCoverEpoch = tok.coverEpoch,
+                            )
+                        }
+                    },
+                    done = {
+                        if (!settledInPaste.get()) {
+                            activeSendCoverEpoch.set(null)
+                            if (drafts != null && paneKey.isNotEmpty()) {
+                                drafts.settleClaim(paneKey, revision, claimId, dev.agdroid.core.ComposeDrafts.ClaimOutcome.DISCARDED)
+                            }
+                            done(dev.agdroid.core.ComposeDrafts.ClaimOutcome.DISCARDED)
+                        } else {
+                            done(finalOutcome.get())
+                        }
+                    },
+                )
+            } else {
+                controller.pasteTracked(text, bracketed) { outcome ->
+                    settlePaste(outcome, done)
+                }
+            }
+        },
         onKey = { key ->
+            if (stream?.coverageSnapshot()?.covered == true) return@TerminalChrome
             hold.release()
             val view = holder[0]
             when {

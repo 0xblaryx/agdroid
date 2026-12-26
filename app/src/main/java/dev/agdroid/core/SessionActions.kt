@@ -74,6 +74,8 @@ sealed interface ActionReply {
         val id: String? get() = (result?.get("id") as? JsonPrimitive)?.content
     }
     data class Refused(val reason: UiText) : ActionReply
+    /** Transport-level failure with a localized reason (timeout, oversized reply, connection failure). */
+    data class Failed(val reason: UiText) : ActionReply
     data object TooOld : ActionReply
     data object Unanswered : ActionReply
 

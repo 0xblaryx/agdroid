@@ -71,6 +71,9 @@ class FakeMac : AutoCloseable {
     @Volatile var attachRole = "leader"
     @Volatile var attachDrop: (() -> Unit)? = null
     @Volatile var attachExit: ((Int) -> Unit)? = null
+    @Volatile var attachEof: (() -> Unit)? = null
+    @Volatile var attachOut: ((String) -> Unit)? = null
+    @Volatile var lastAttachNonce = ""
     /** question presence / answer: строки команд, ответы мака, что пришло на stdin. */
     val presences = CopyOnWriteArrayList<String>()
     @Volatile var presenceReply = """{"ok":true}"""
@@ -124,6 +127,12 @@ class FakeMac : AutoCloseable {
             PublicKeyEntry.toString(key) in allowed
         }
         setCommandFactory { _, command -> commands += command; FakeCommand(command) }
+        channelFactories = channelFactories.map {
+            if (it.name == "session") object : org.apache.sshd.common.channel.ChannelFactory {
+                override fun getName() = "session"
+                override fun createChannel(session: org.apache.sshd.common.session.Session) = FakeChannel()
+            } else it
+        }
         // как sshd мака с permitopen: direct-tcpip только к loopback
         forwardingFilter = object : org.apache.sshd.server.forward.ForwardingFilter by org.apache.sshd.server.forward.RejectAllForwardingFilter.INSTANCE {
             override fun canConnect(type: org.apache.sshd.server.forward.TcpForwardingFilter.Type, address: org.apache.sshd.common.util.net.SshdSocketAddress, session: org.apache.sshd.common.session.Session) =
@@ -137,6 +146,10 @@ class FakeMac : AutoCloseable {
     val hostFingerprint get() = Remote.fingerprint(Base64.getDecoder().decode(hostKeyLine.substringAfter(' ')))
 
     override fun close() = server.stop(true)
+
+    private class FakeChannel : ChannelSession() {
+        fun emitEof() { sendEof().verify(5, TimeUnit.SECONDS) }
+    }
 
     private inner class FakeCommand(private val command: String) : Command {
         private lateinit var input: InputStream
@@ -201,8 +214,11 @@ class FakeMac : AutoCloseable {
             attachSizes += "${env.env["COLUMNS"]}x${env.env["LINES"]}"
             env.addSignalListener({ _, _ -> attachSizes += "${env.env["COLUMNS"]}x${env.env["LINES"]}" }, org.apache.sshd.server.Signal.WINCH)
             val nonce = Regex("'ZMX_MANAGED=([0-9a-f]+)'").find(command)!!.groupValues[1]
+            lastAttachNonce = nonce
             attachDrop = { channel.session.close(true) } // обрыв = соединение пропало
             attachExit = { code -> exit.onExit(code) }
+            attachEof = { (channel as FakeChannel).emitEof() }
+            attachOut = { s -> synchronized(output) { output.write(s.toByteArray()); output.flush() } }
             synchronized(output) { output.write("hello\u001b]2;zmx-role;$nonce:$attachRole:${attaches.size}\u001b\\".toByteArray()); output.flush() }
             while (true) {
                 val b = input.read()

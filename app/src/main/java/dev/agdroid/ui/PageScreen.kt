@@ -276,6 +276,8 @@ fun PageWeb(
     barsHidden: Boolean = false,
     /** Системное «назад» сначала листает историю страницы (iOS #1399); у страницы панели и скрытой — нет: список и терминал над ней. */
     takesBack: Boolean = true,
+    /** Видима ли страница поверх терминала; скрытая остаётся смонтированной, но отдаёт фокус и hit testing терминалу. */
+    visible: Boolean = true,
 ) {
     if (page.source is PageSource.Pdf) return PdfPages(page.source.path, fetch, modifier, onLoad)
     if (page.source is PageSource.Text) {
@@ -470,6 +472,26 @@ fun PageWeb(
                     web = this
                     control.web = this
                 }
+            }, update = { w ->
+                if (!visible) {
+                    // Capture native focus / visible transition BEFORE revoking focusability and switching to GONE,
+                    // otherwise hasFocus() is already false and the departing WebView's IME stays open.
+                    val hidingNow = w.visibility == android.view.View.VISIBLE || w.hasFocus()
+                    if (hidingNow) {
+                        ctx.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                            ?.hideSoftInputFromWindow(w.windowToken, 0)
+                        w.clearFocus()
+                    }
+                    w.isFocusable = false
+                    w.isFocusableInTouchMode = false
+                    w.isClickable = false
+                    w.visibility = android.view.View.GONE
+                } else {
+                    w.visibility = android.view.View.VISIBLE
+                    w.isFocusable = true
+                    w.isFocusableInTouchMode = true
+                    w.isClickable = true
+                }
             }, onRelease = { it.destroy(); if (!page.persistent && !stillOpen()) PageProfiles.drop(page.page) })
             if (error != null) {
                 Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(24.dp).testTag("page-error"),
@@ -543,7 +565,8 @@ fun PageWeb(
         }
     }
 
-    outside?.let { u ->
+    LaunchedEffect(visible) { if (!visible) outside = null }
+    if (visible) outside?.let { u ->
         AlertDialog(onDismissRequest = { outside = null },
             title = { Text(stringResource(R.string.page_open_browser)) }, text = { Text(u.toString()) },
             confirmButton = { TextButton(onClick = { outside = null; runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, u)) } }) { Text(stringResource(R.string.open)) } },

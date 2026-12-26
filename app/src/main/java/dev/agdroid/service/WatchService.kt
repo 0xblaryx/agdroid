@@ -25,7 +25,19 @@ import dev.agdroid.ui.MainActivity
 class WatchService : Service() {
 
     private val watches = mutableMapOf<String, HostWatch>()
+    private val notifyWorker = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "watch-notify").apply { isDaemon = true }
+    }
+    @Volatile private var destroyed = false
     private var watchingAway: Boolean? = null
+    /** Test hooks invoked before O(1) admission and before off-lock NotificationManager IPC on [notifyWorker]. */
+    @Volatile internal var beforeNotifyEffect: ((AlertRules.Alert) -> Unit)? = null
+    @Volatile internal var beforeSettleEffect: ((Set<String>) -> Unit)? = null
+    @Volatile internal var beforeNotifyIpc: ((AlertRules.Alert) -> Unit)? = null
+    @Volatile internal var beforeSettleIpc: ((Set<String>) -> Unit)? = null
+    @Volatile internal var onNotifyIpcExecuted: ((AlertRules.Alert) -> Unit)? = null
+    @Volatile internal var onCancelIpcExecuted: ((String) -> Unit)? = null
+    @Volatile internal var onWorkerEffectDone: (() -> Unit)? = null
     /** Маки, за которыми следим: весь [Host], а не адрес — новый ключ мака или имя в уведомлениях тоже пересобирают слежение. */
     internal var watched: Set<Host> = emptySet()
         private set
@@ -52,7 +64,10 @@ class WatchService : Service() {
                     release = { CatalogHub.shared.release(h.streamKey, it) },
                     onAlert = { notify(h, it) },
                     onSettled = { waiting -> settle(h, waiting) },
+                    deliverAlert = { alert, gate -> notify(h, alert, gate) },
+                    deliverSettled = { waiting, gate -> settle(h, waiting, gate) },
                     watching = { Watching.session },
+                    watchingLeaveSeq = Watching.leaveSeq,
                     assumeAway = assumeAway,
                 )
                 watches[key(h)] = w
@@ -63,8 +78,10 @@ class WatchService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
         watches.values.forEach { it.stop() }
         watches.clear()
+        notifyWorker.shutdown()
         super.onDestroy()
     }
 
@@ -79,7 +96,7 @@ class WatchService : Service() {
             .setOngoing(true)
             .build()
 
-    internal fun notify(h: Host, a: AlertRules.Alert) {
+    internal fun notify(h: Host, a: AlertRules.Alert, gate: HostWatch.EffectGate? = null): Boolean {
         val title = dev.agdroid.core.TextSymbols.plain("${h.name}: ${a.sessionName}")
         val text = when {
             a.questionId == null -> getString(R.string.alert_waiting)
@@ -100,14 +117,81 @@ class WatchService : Service() {
             .setContentIntent(open(this, h, a.sessionId, id))
             .setExtras(android.os.Bundle().apply { putString(EXTRA_SESSION, a.sessionId) })
             .build()
-        getSystemService(NotificationManager::class.java).notify(key(h), id, n)
+        beforeNotifyEffect?.invoke(a)
+        if (gate == null) {
+            getSystemService(NotificationManager::class.java).notify(key(h), id, n)
+            onNotifyIpcExecuted?.invoke(a)
+            return true
+        }
+        val hostTag = key(h)
+        // Admit O(1) under CatalogStream.stateLock (no IPC under the lock), then deliver on the serialized
+        // service worker after rechecking watcher/snapshot/watching validity with ZERO locks held during IPC.
+        return gate.admit {
+            if (!destroyed && !notifyWorker.isShutdown) {
+                val submitted = runCatching {
+                    notifyWorker.execute {
+                        var delivered = false
+                        try {
+                            beforeNotifyIpc?.invoke(a)
+                            if (!destroyed && gate.stillValidForDelivery()) {
+                                getSystemService(NotificationManager::class.java).notify(hostTag, id, n)
+                                delivered = true
+                                gate.onDelivered()
+                                onNotifyIpcExecuted?.invoke(a)
+                            }
+                        } finally {
+                            if (!delivered) gate.onDropped()
+                            onWorkerEffectDone?.invoke()
+                        }
+                    }
+                }.isSuccess
+                if (!submitted) gate.onDropped()
+            } else {
+                gate.onDropped()
+            }
+        }
     }
 
     /** Снимает уведомления этого хоста о сессиях, что уже не ждут (iOS PushAlert `settled`, `unlisted`). */
-    internal fun settle(h: Host, waiting: Set<String>) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.activeNotifications.filter { it.tag == key(h) && it.notification.extras.getString(EXTRA_SESSION) !in waiting }
-            .forEach { nm.cancel(it.tag, it.id) }
+    internal fun settle(h: Host, waiting: Set<String>, gate: HostWatch.EffectGate? = null) {
+        beforeSettleEffect?.invoke(waiting)
+        val hostTag = key(h)
+        if (gate == null) {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.activeNotifications.filter { it.tag == hostTag && it.notification.extras.getString(EXTRA_SESSION) !in waiting }
+                .forEach {
+                    nm.cancel(it.tag, it.id)
+                    onCancelIpcExecuted?.invoke(it.notification.extras.getString(EXTRA_SESSION).orEmpty())
+                }
+            return
+        }
+        gate.admit {
+            if (!destroyed && !notifyWorker.isShutdown) {
+                runCatching {
+                    notifyWorker.execute {
+                        try {
+                            beforeSettleIpc?.invoke(waiting)
+                            if (!destroyed && gate.stillValidForDelivery()) {
+                                val nm = getSystemService(NotificationManager::class.java)
+                                val onlyConfirmed = gate.confirmedSettled
+                                val stale = nm.activeNotifications.filter { sbn ->
+                                    if (sbn.tag != hostTag) return@filter false
+                                    val sid = sbn.notification.extras.getString(EXTRA_SESSION)
+                                    if (onlyConfirmed != null) sid in onlyConfirmed else sid !in waiting
+                                }
+                                for (sbn in stale) {
+                                    if (destroyed || !gate.stillValidForDelivery()) break
+                                    nm.cancel(sbn.tag, sbn.id)
+                                    onCancelIpcExecuted?.invoke(sbn.notification.extras.getString(EXTRA_SESSION).orEmpty())
+                                }
+                            }
+                        } finally {
+                            onWorkerEffectDone?.invoke()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     companion object {
@@ -154,7 +238,22 @@ class WatchService : Service() {
     }
 }
 
-/** Какая сессия сейчас открыта терминалом на телефоне: по ней не уведомляем. */
+/** Какая сессия сейчас открыта терминалом на телефоне: по ней не уведомляем; при уходе будим [HostWatch]. */
 object Watching {
-    @Volatile var session: String? = null
+    private val lock = Any()
+    @Volatile private var current: String? = null
+    private val _leaveSeq = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    /** Monotonic counter bumped on every leave from a non-null session (never conflated by null->id->null). */
+    val leaveSeq: kotlinx.coroutines.flow.StateFlow<Long> = _leaveSeq
+    var session: String?
+        get() = current
+        set(value) {
+            synchronized(lock) {
+                val prev = current
+                current = value
+                if (prev != null && prev != value) {
+                    _leaveSeq.value = _leaveSeq.value + 1L
+                }
+            }
+        }
 }

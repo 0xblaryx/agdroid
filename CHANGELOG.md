@@ -6,6 +6,11 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Fixed
+
+- One-shot commands sent to the Mac now enforce a single deadline across open, execution, input, output and exit, cap output at 1 MiB, drain errors without deadlocking, and close only the affected channel so an open terminal keeps working (as on the iPhone).
+- Reconnecting to a sleeping or unreachable Mac now backs off to 5 minutes after repeated failures instead of retrying every 30 seconds all night, and shows plain-language errors on timeouts or oversized replies (as on the iPhone).
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

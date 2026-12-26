@@ -163,6 +163,7 @@
     <string name="compose_hint">Type or dictate</string>
     <string name="compose_insert">Insert</string>
     <string name="compose_paused">Typing is paused on this pane.</string>
+    <string name="compose_uncertain">Connection failed while sending — part of the text may have been pasted.</string>
     <string name="compose_move_down">Move the text panel down</string>
     <string name="compose_move_up">Move the text panel up</string>
     <string name="compose_sends">Send presses Enter</string>
@@ -402,4 +403,11 @@
     <string name="presence_key_invalidated">This phone\'s key no longer works (the screen lock was removed). Pair the host again.</string>
     <string name="presence_no_lock">Set a screen lock first: the phone\'s key needs a fingerprint or PIN to connect.</string>
     <string name="presence_repair_row">Pair again: connects without a fingerprint or PIN</string>
+    <string name="command_timed_out">the command timed out</string>
+    <string name="command_output_too_long">the reply was too long</string>
+    <string name="conn_unknown_host">could not resolve host</string>
+    <string name="conn_timed_out">connection timed out</string>
+    <string name="conn_refused">connection refused</string>
+    <string name="conn_unreachable">host unreachable</string>
+    <string name="conn_failed">could not connect</string>
 </resources>

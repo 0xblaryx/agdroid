@@ -1,5 +1,6 @@
 package dev.agdroid.ssh
 
+import dev.agdroid.core.Backoff
 import dev.agdroid.core.UiText
 import dev.agdroid.R
 import dev.agdroid.core.CatalogSnapshot
@@ -24,7 +25,8 @@ import kotlin.concurrent.thread
 class CatalogStream(
     private val connect: () -> HostConnection,
     private val silenceMs: Long = 35_000,
-    private val backoffMs: (Int) -> Long = { n -> (1000L shl (n - 1).coerceIn(0, 5)).coerceAtMost(30_000) },
+    private val backoffMs: (Int) -> Long = Backoff::delayMs,
+    private val sleep: ((Long) -> Unit)? = null,
 ) {
     sealed interface Status {
         data object Connecting : Status
@@ -44,15 +46,69 @@ class CatalogStream(
         val status: Status = Status.Connecting, val rows: List<SessionRow> = emptyList(), val fresh: Boolean = false,
         val windows: List<Pair<MacFeed.Window, CatalogSnapshot>> = emptyList(), val checkedClose: Boolean = false,
         val refused: List<Pair<MacFeed.Window, UiText>> = emptyList(), val loading: Boolean = false,
+        /** Monotonic live-session epoch published atomically with Live/fresh state so watchers never reuse an old away result. */
+        val liveEpoch: Long = 0L,
+        /** Authoritative per-session waiting-episode IDs tracked on every applied frame (never lost to StateFlow conflation). */
+        val waitingEpochs: Map<String, Long> = emptyMap(),
     )
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state
 
+    /**
+     * Linearizes state transitions with downstream watcher/notification ownership checks (never held over I/O).
+     */
+    internal val stateLock = Any()
+
     @Volatile private var running = false
     @Volatile private var conn: HostConnection? = null
+    @Volatile private var pendingLogin: HostConnection.CancelHandle? = null
     private var worker: Thread? = null
     private val wake = Object()
+    private val backoff = Backoff(backoffMs)
+    private var retryEpoch = 0L
+    /** Monotonic live-period counter bumped whenever a session ends or stops, so watchers detect disconnect/recovery synchronously. */
+    private val liveGen = AtomicLong(0L)
+    internal fun liveGeneration(): Long = liveGen.get()
+    /** Test hook called between publishing Retrying/Refused state and entering the wait monitor. */
+    @Volatile internal var beforeWait: (() -> Unit)? = null
+
+    private var waitingEpisodeSeq = 0L
+    private val activeWaitingEpisodes = mutableMapOf<String, Long>()
+
+    private fun publishState(transform: (State) -> State) {
+        synchronized(stateLock) {
+            val next = transform(_state.value)
+            // Track waiting-episode boundaries on every applied frame under stateLock so StateFlow conflation
+            // of a brief clear frame never lets Q2 inherit Q1's episode ID, while preserving episode IDs across
+            // stale/reconnecting periods and partial snapshots (loading or refused windows) so reconnects never
+            // re-alert an already-notified unanswered episode.
+            val waitingEpochs = if (next.status == Status.Live && next.fresh && next.liveEpoch > 0L) {
+                val presentIds = HashSet<String>()
+                for (row in next.rows) {
+                    if (row is SessionRow.Item) {
+                        val id = row.session.id
+                        presentIds += id
+                        if (row.session.needsYou && row.snooze?.held != true) {
+                            if (id !in activeWaitingEpisodes) {
+                                activeWaitingEpisodes[id] = ++waitingEpisodeSeq
+                            }
+                        } else {
+                            // Mac explicitly reported this session is no longer waiting.
+                            activeWaitingEpisodes.remove(id)
+                        }
+                    }
+                }
+                if (!next.loading && next.refused.isEmpty()) {
+                    activeWaitingEpisodes.keys.retainAll(presentIds)
+                }
+                activeWaitingEpisodes.toMap()
+            } else {
+                emptyMap()
+            }
+            _state.value = next.copy(waitingEpochs = waitingEpochs)
+        }
+    }
 
     fun start() {
         if (running) return
@@ -62,6 +118,9 @@ class CatalogStream(
 
     fun stop() {
         running = false
+        liveGen.incrementAndGet()
+        publishState { it.copy(fresh = false) }
+        pendingLogin?.cancel()
         runCatching { conn?.close() }
         synchronized(wake) { wake.notifyAll() }
         worker?.interrupt()
@@ -70,34 +129,52 @@ class CatalogStream(
     /** Повтор сразу (кнопка «Обновить», возврат в приложение). */
     fun retryNow() {
         if (!running) { start(); return }
-        synchronized(wake) { wake.notifyAll() }
+        synchronized(wake) {
+            retryEpoch++
+            backoff.reset()
+            wake.notifyAll()
+        }
     }
 
     private fun loop() {
-        var failures = 0
+        synchronized(wake) { backoff.reset() }
         while (running) {
-            _state.value = _state.value.copy(status = if (_state.value.rows.isEmpty()) Status.Connecting else _state.value.status)
+            val epoch = synchronized(wake) { retryEpoch }
+            publishState { it.copy(status = if (it.rows.isEmpty()) Status.Connecting else it.status) }
             // чужой ключ хоста повтором не исправить: ждём человека, как iOS `waitsForUser`
-            val outcome = try { session { failures = 0 } } catch (e: HostKeyMismatch) { Outcome.Refused(e.text, e.presented) }
+            val outcome = try { session { synchronized(wake) { backoff.reset() } } } catch (e: HostKeyMismatch) { Outcome.Refused(e.text, e.presented) }
                 catch (e: Exception) { Outcome.Retry(UiText.from(e)) }
             runCatching { conn?.close() }; conn = null
+            liveGen.incrementAndGet()
             if (!running) break
             when (outcome) {
                 is Outcome.Retry -> {
-                    failures++
-                    _state.value = _state.value.copy(status = Status.Retrying(outcome.reason), fresh = false)
-                    pause(backoffMs(failures))
+                    val delay = synchronized(wake) { backoff.nextDelayMs() }
+                    publishState { it.copy(status = Status.Retrying(outcome.reason), fresh = false) }
+                    beforeWait?.invoke()
+                    waitBackoff(epoch, delay)
                 }
-                is Outcome.Silent -> { _state.value = _state.value.copy(fresh = false) } // переоткрыть сразу
+                is Outcome.Silent -> { publishState { it.copy(fresh = false) } } // переоткрыть сразу
                 is Outcome.Refused -> {
-                    _state.value = _state.value.copy(status = Status.Refused(outcome.reason, outcome.keyChanged), fresh = false)
-                    pause(Long.MAX_VALUE)
+                    publishState { it.copy(status = Status.Refused(outcome.reason, outcome.keyChanged), fresh = false) }
+                    beforeWait?.invoke()
+                    pause(epoch, Long.MAX_VALUE)
                 }
             }
         }
     }
 
-    private fun pause(ms: Long) = synchronized(wake) { runCatching { if (ms == Long.MAX_VALUE) wake.wait() else wake.wait(ms) } }
+    private fun waitBackoff(epoch: Long, ms: Long) {
+        if (synchronized(wake) { !running || retryEpoch != epoch }) return
+        if (sleep != null) sleep.invoke(ms) else pause(epoch, ms)
+    }
+
+    private fun pause(epoch: Long, ms: Long) {
+        synchronized(wake) {
+            if (!running || retryEpoch != epoch) return
+            runCatching { if (ms == Long.MAX_VALUE) wake.wait() else wake.wait(ms) }
+        }
+    }
 
     private sealed interface Outcome {
         data class Retry(val reason: UiText) : Outcome
@@ -106,8 +183,24 @@ class CatalogStream(
     }
 
     private fun session(onSnapshot: () -> Unit): Outcome {
-        val c = connect().also { conn = it }
+        val handle = HostConnection.CancelHandle()
+        pendingLogin = handle
+        if (!running) {
+            handle.cancel()
+            return Outcome.Retry(UiText.of(R.string.link_dropped))
+        }
+        val c = try {
+            HostConnection.withCancel(handle) { connect() }
+        } finally {
+            if (pendingLogin === handle) pendingLogin = null
+        }
+        if (!running) {
+            runCatching { c.close() }
+            return Outcome.Retry(UiText.of(R.string.link_dropped))
+        }
+        conn = c
         versionProblem(c.run(Remote.agtermctl("version --json")).stdout)?.let { return Outcome.Refused(it) }
+        val sessionEpoch = liveGen.incrementAndGet()
         val s = c.open(Remote.agtermctl("catalog subscribe"))
         val feed = MacFeed()
         val out = s.stdin
@@ -133,14 +226,22 @@ class CatalogStream(
                 if (r.restart) return Outcome.Retry(UiText.of(R.string.mac_bad_frame))
                 if (r.changed) {
                     val ready = feed.windows.mapNotNull { w -> feed.snapshot(w.id)?.let { w to it } }
-                    if (ready.isNotEmpty()) onSnapshot()
-                    _state.value = State(Status.Live, SessionList.build(ready), fresh = true, windows = ready,
-                        checkedClose = feed.versions?.checkedClose == true,
-                        refused = feed.windows.mapNotNull { w -> feed.refusals[w.id]?.let { w to it } },
-                        loading = feed.windows.any { feed.snapshot(it.id) == null && it.id !in feed.refusals })
+                    val loading = feed.windows.any { feed.snapshot(it.id) == null && it.id !in feed.refusals }
+                    // Reset backoff on any authoritative live list, including an authoritative zero-window list.
+                    if (ready.isNotEmpty() || (!loading && feed.windows.isEmpty())) onSnapshot()
+                    publishState {
+                        State(Status.Live, SessionList.build(ready), fresh = true, windows = ready,
+                            checkedClose = feed.versions?.checkedClose == true,
+                            refused = feed.windows.mapNotNull { w -> feed.refusals[w.id]?.let { w to it } },
+                            loading = loading, liveEpoch = sessionEpoch)
+                    }
                 }
             }
         } finally {
+            // Invalidate the live snapshot BEFORE closing channel or reading stderr so watchers cannot evaluate
+            // stale rows or reuse an old away result during channel cleanup.
+            liveGen.incrementAndGet()
+            publishState { it.copy(fresh = false) }
             watchdog.interrupt()
             runCatching { s.close() }
         }

@@ -25,6 +25,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.agdroid.ssh.PaneController
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -236,6 +237,51 @@ class TerminalChromeTest {
             androidx.compose.ui.semantics.SemanticsProperties.EditableText, androidx.compose.ui.text.AnnotatedString("")))
     }
 
+    @Test fun staleFrameComposeInsertAndSendKeepDraftWhenDeliveryFails() {
+        var deliver = false
+        var sends by mutableStateOf(false)
+        val compose = ComposeState()
+        val attempts = mutableListOf<Pair<String, Boolean>>()
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                TerminalChrome(
+                    "agdroid-test", PaneController.Phase.Live, false,
+                    onTakeBack = {}, onKey = {}, onCtrl = {},
+                    compose = compose, composeSends = sends,
+                    onComposeDelivered = { text, send, _, _, done ->
+                        attempts += text to send
+                        done(if (deliver) dev.agdroid.core.ComposeDrafts.ClaimOutcome.DELIVERED else dev.agdroid.core.ComposeDrafts.ClaimOutcome.DISCARDED)
+                    },
+                ) { Box(it.testTag("term")) }
+            }
+        }
+        rule.onNodeWithContentDescription("Текст").performClick()
+        rule.onNodeWithTag("compose-field").performTextInput("keep this draft")
+
+        // Stale frame Insert (send = false) when EOF retired the session: draft must be kept and panel stays open.
+        rule.onNodeWithTag("compose-send").performClick()
+        rule.waitForIdle()
+        assertEquals("keep this draft", compose.text)
+        assertTrue(compose.open)
+        rule.onNodeWithTag("compose-field").assertExists()
+
+        // Stale frame Send (send = true) when EOF retired the session: draft must STILL be kept!
+        sends = true
+        rule.waitForIdle()
+        rule.onNodeWithTag("compose-send").performClick()
+        rule.waitForIdle()
+        assertEquals("keep this draft", compose.text)
+        assertTrue(compose.open)
+        assertEquals(listOf("keep this draft" to false, "keep this draft" to true), attempts)
+
+        // Once delivery succeeds, draft clears and panel closes cleanly.
+        deliver = true
+        rule.onNodeWithTag("compose-send").performClick()
+        rule.waitForIdle()
+        assertEquals("", compose.text)
+        assertTrue(!compose.open)
+    }
+
     @Test fun arrowsAreTappable() {
         show(PaneController.Phase.Live)
         rule.onNodeWithContentDescription("Вверх").performClick()
@@ -272,5 +318,119 @@ class TerminalChromeTest {
         assertEquals(left.center.y, down.center.y, 1f)
         assertEquals(right.center.y, down.center.y, 1f)
         assertTrue(left.right <= down.left && down.right <= right.left)
+    }
+
+    @Test fun staleCompletionAcrossPaneRecreationPreservesNewerDraftAndClearsMatchingOnce() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val composeDesc = ctx.getString(R.string.key_compose)
+        val drafts = dev.agdroid.core.ComposeDrafts()
+        var screen by mutableStateOf(1)
+        val pending = mutableListOf<Triple<Long, Long, (dev.agdroid.core.ComposeDrafts.ClaimOutcome) -> Unit>>()
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                androidx.compose.runtime.key(screen) {
+                    val compose = androidx.compose.runtime.remember { ComposeState(drafts = drafts, pane = "P", session = "S") }
+                    val shared by drafts.drafts.collectAsState()
+                    androidx.compose.runtime.LaunchedEffect(shared["P"]) { compose.syncFromDrafts(shared["P"]) }
+                    TerminalChrome(
+                        "agdroid-test", PaneController.Phase.Live, false,
+                        onTakeBack = {}, onKey = {}, onCtrl = {},
+                        compose = compose, composeSends = true,
+                        onComposeDelivered = { _, _, rev, claimId, done -> pending += Triple(rev, claimId, done) },
+                    ) { Box(it.testTag("term")) }
+                }
+            }
+        }
+        // 1) Screen 1 submits draft A (rev 1) while callback is held, then Screen 1 disposes and Screen 2 mounts.
+        rule.onNodeWithContentDescription(composeDesc).performClick()
+        rule.onNodeWithTag("compose-field").performTextInput("draft A")
+        rule.onNodeWithTag("compose-send").performClick()
+        rule.waitForIdle()
+        assertEquals(1, pending.size)
+        val (revA, claimA, doneA) = pending.removeAt(0)
+
+        screen = 2
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription(composeDesc).performClick()
+        // In-flight A is claimed across recreation: cannot resubmit A while in flight!
+        rule.onNodeWithTag("compose-send").assertIsNotEnabled()
+        rule.onNodeWithTag("compose-field").performTextInput(" + B")
+        rule.waitForIdle()
+        assertEquals("draft A + B", drafts.text("P"))
+
+        // Late completion of A must NOT erase newer draft B!
+        rule.runOnUiThread {
+            drafts.settleClaim("P", revA, claimA, dev.agdroid.core.ComposeDrafts.ClaimOutcome.DELIVERED)
+            doneA(dev.agdroid.core.ComposeDrafts.ClaimOutcome.DELIVERED)
+        }
+        rule.waitForIdle()
+        assertEquals("draft A + B", drafts.text("P"))
+        rule.onNodeWithTag("compose-field").assertTextEquals("draft A + B")
+
+        // 2) Now Screen 2 submits "draft A + B", disposes to Screen 3 WITHOUT edits on Screen 3 -> settlement clears it ONCE!
+        rule.onNodeWithTag("compose-send").performClick()
+        rule.waitForIdle()
+        assertEquals(1, pending.size)
+        val (revB, claimB, doneB) = pending.removeAt(0)
+        screen = 3
+        rule.waitForIdle()
+        assertEquals("draft A + B", drafts.text("P"))
+        rule.runOnUiThread {
+            drafts.settleClaim("P", revB, claimB, dev.agdroid.core.ComposeDrafts.ClaimOutcome.DELIVERED)
+            doneB(dev.agdroid.core.ComposeDrafts.ClaimOutcome.DELIVERED)
+        }
+        rule.waitForIdle()
+        assertEquals(null, drafts.text("P"))
+        rule.onNodeWithTag("draft-dot", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test fun delayedCallbackFromDiscardedSubmitNeverUnlocksRetryClaimOnSameRevision() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val composeDesc = ctx.getString(R.string.key_compose)
+        val drafts = dev.agdroid.core.ComposeDrafts()
+        var screen by mutableStateOf(1)
+        val pending = mutableListOf<Triple<Long, Long, (dev.agdroid.core.ComposeDrafts.ClaimOutcome) -> Unit>>()
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                androidx.compose.runtime.key(screen) {
+                    val compose = androidx.compose.runtime.remember { ComposeState(drafts = drafts, pane = "P", session = "S") }
+                    val shared by drafts.drafts.collectAsState()
+                    androidx.compose.runtime.LaunchedEffect(shared["P"]) { compose.syncFromDrafts(shared["P"]) }
+                    TerminalChrome(
+                        "agdroid-test", PaneController.Phase.Live, false,
+                        onTakeBack = {}, onKey = {}, onCtrl = {},
+                        compose = compose, composeSends = true,
+                        onComposeDelivered = { _, _, rev, claimId, done -> pending += Triple(rev, claimId, done) },
+                    ) { Box(it.testTag("term")) }
+                }
+            }
+        }
+        // 1) Screen 1 submits unchanged draft (claimA), writer settles DISCARDED in drafts, Main callback is HELD.
+        rule.onNodeWithContentDescription(composeDesc).performClick()
+        rule.onNodeWithTag("compose-field").performTextInput("unchanged")
+        rule.onNodeWithTag("compose-send").performClick()
+        rule.waitForIdle()
+        val (rev, claimA, doneA) = pending.removeAt(0)
+        assertTrue(drafts.settleClaim("P", rev, claimA, dev.agdroid.core.ComposeDrafts.ClaimOutcome.DISCARDED))
+
+        // 2) Recreate editor and retry unchanged draft -> acquires claimB on the EXACT SAME revision!
+        screen = 2
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription(composeDesc).performClick()
+        rule.onNodeWithTag("compose-send").performClick()
+        rule.waitForIdle()
+        assertEquals(1, pending.size)
+        val (revB, claimB, _) = pending.removeAt(0)
+        assertEquals(rev, revB)
+        assertTrue(claimB > claimA)
+        rule.onNodeWithTag("compose-send").assertIsNotEnabled()
+
+        // 3) Deliver A's delayed Main callback -> MUST NOT unlock B's claim or allow a 3rd submit!
+        rule.runOnUiThread { doneA(dev.agdroid.core.ComposeDrafts.ClaimOutcome.DISCARDED) }
+        rule.waitForIdle()
+        assertEquals(claimB, drafts.draft("P")!!.claimId)
+        rule.onNodeWithTag("compose-send").assertIsNotEnabled()
+        assertEquals(null, drafts.claim("P", rev))
+        assertEquals(0, pending.size)
     }
 }

@@ -13,12 +13,14 @@ class ComposeSend(
     private val later: (delayMs: Long, action: () -> Unit) -> () -> Unit,
 ) {
     private var pending: (() -> Unit)? = null
+    private var inFlight = false
+    private var sendEpoch = 0L
 
-    val sending get() = pending != null
+    val sending get() = pending != null || inFlight
 
     /** false — предыдущий Enter ещё не ушёл: второй вставки до него не будет. */
     fun send(text: String): Boolean {
-        if (pending != null) return false
+        if (pending != null || inFlight) return false
         paste(text)
         pending = later(GAP_MS) {
             pending = null
@@ -27,7 +29,38 @@ class ComposeSend(
         return true
     }
 
+    /**
+     * Completion-driven send: separates confirmed paste delivery from follow-up Return eligibility.
+     * - [done] receives `true` whenever [pasteAsync] confirms the paste was flushed to the host (even if [drop]
+     *   occurred before Main ran, so already-delivered text is cleared once and not accidentally duplicated).
+     * - Delayed [enterAction] is armed ONLY if [pasteAsync] succeeded AND [drop] did not advance [sendEpoch].
+     */
+    fun sendDelivered(
+        pasteAsync: (onSettled: (Boolean) -> Unit) -> Unit,
+        enterAction: () -> Unit = enter,
+        done: (Boolean) -> Unit = {},
+    ) {
+        if (pending != null || inFlight) {
+            done(false)
+            return
+        }
+        inFlight = true
+        val epoch = sendEpoch
+        pasteAsync { delivered ->
+            if (epoch == sendEpoch) inFlight = false
+            if (delivered && epoch == sendEpoch) {
+                pending = later(GAP_MS) {
+                    pending = null
+                    enterAction()
+                }
+            }
+            done(delivered)
+        }
+    }
+
     fun drop() {
+        sendEpoch++
+        inFlight = false
         pending?.invoke()
         pending = null
     }

@@ -594,47 +594,14 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     @Composable
     private fun CustomCommandsMenu(host: Host, session: String, window: String?, pane: String?, enabled: Boolean = true) {
         if (host.kind == "server" || window == null) return
-        var commands by remember { mutableStateOf(false) }
-        var names by remember { mutableStateOf<List<String>?>(null) }
-        var failure by remember { mutableStateOf<String?>(null) }
-        var commandOutcome by remember { mutableStateOf<String?>(null) }
-        var menu by remember { mutableStateOf(false) }
-        LaunchedEffect(enabled) { if (!enabled) { commands = false; menu = false } }
-        fun request(arguments: List<String>, operands: List<String> = emptyList(), done: (ActionReply) -> Unit) = thread {
-            val reply = runCatching {
+        dev.agdroid.ui.CustomCommandsMenu(host.name, session, window, pane, enabled) { arguments, operands ->
+            runCatching {
                 val c = HostLogin.open(host)
                 try { c.sessionAction(arguments, operands) } finally { c.close() }
-            }.getOrElse { ActionReply.Unanswered }
-            runOnUiThread { done(reply) }
-        }
-        Box {
-            IconButton(onClick = { menu = true }, enabled = enabled, modifier = Modifier.testTag("terminal-more")) { Icon(Icons.Outlined.MoreVert, stringResource(R.string.more)) }
-            DropdownMenu(menu, { menu = false }) {
-                DropdownMenuItem(text = { Text(stringResource(R.string.custom_commands)) }, modifier = Modifier.testTag("custom-commands-open"), onClick = {
-                    menu = false; commands = true; names = null; failure = null
-                    request(listOf("keymap", "list")) { r ->
-                        when (r) {
-                            is ActionReply.Ok -> names = ActionReply.commandNames(r.result)
-                            is ActionReply.Refused -> failure = r.reason.get(this@MainActivity)
-                            ActionReply.TooOld -> failure = getString(R.string.action_too_old, host.name)
-                            ActionReply.Unanswered -> failure = getString(R.string.custom_commands_unanswered, host.name)
-                        }
-                    }
-                })
+            }.getOrElse { e ->
+                if (e is dev.agdroid.core.HasUiText) ActionReply.Failed(e.text) else ActionReply.Unanswered
             }
         }
-        if (commands) CustomCommandsSheet(host.name, names, failure, onDismiss = { commands = false }, onRun = { name ->
-            commands = false
-            request(SessionAction.runArguments(session, window, pane), listOf(name)) { r ->
-                commandOutcome = when (r) {
-                    is ActionReply.Ok -> null
-                    is ActionReply.Refused -> r.reason.get(this@MainActivity)
-                    ActionReply.TooOld -> getString(R.string.action_too_old, host.name)
-                    ActionReply.Unanswered -> getString(R.string.custom_command_unanswered, host.name, name)
-                }
-            }
-        })
-        commandOutcome?.let { OutcomeDialog(host.name, it) { commandOutcome = null } }
     }
 
     @Composable
@@ -676,7 +643,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                         is ActionReply.Ok -> onOk(reply)
                         is ActionReply.Refused -> onRefused(reply)
                         ActionReply.TooOld -> outcome = getString(R.string.action_too_old, host.name)
-                        ActionReply.Unanswered -> outcome = unanswered
+                        ActionReply.Unanswered, is ActionReply.Failed -> outcome = unanswered
                     }
                 }
             }

@@ -22,6 +22,7 @@ fun HostConnection.pageClaim(args: String): PageAttach.Result = try {
     val r = run(Remote.agtermctl(args))
     PageAttach.parse(r.status, r.stdout)
 } catch (e: Exception) {
+    if (e is dev.agdroid.core.HasUiText) throw e
     PageAttach.Result.NoAnswer
 }
 

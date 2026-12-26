@@ -29,4 +29,35 @@ class ComposeSendTest {
         assertEquals(listOf("hi", "\r", "rm -rf build"), wrote)
         assertFalse(send.sending)
     }
+
+    @Test fun sendDeliveredClearsDeliveredPasteEvenAfterDropWhileSuppressingReturn() {
+        var settledCallback: ((Boolean) -> Unit)? = null
+        var doneResult: Boolean? = null
+        var enterCalled = false
+        send.sendDelivered(
+            pasteAsync = { cb -> settledCallback = cb },
+            enterAction = { enterCalled = true },
+            done = { doneResult = it },
+        )
+        // Leadership lost after paste flushed on wire, before Main runs callback:
+        send.drop()
+        settledCallback!!.invoke(true)
+        fire()
+        // Confirmed paste delivery STILL reports true (so delivered draft clears once), while Return is suppressed!
+        org.junit.Assert.assertEquals(true, doneResult)
+        assertFalse(enterCalled)
+        assertFalse(send.sending)
+
+        // Rejected/discarded paste reports false and does NOT arm Return.
+        var rejectedDone: Boolean? = null
+        send.sendDelivered(
+            pasteAsync = { cb -> cb(false) },
+            enterAction = { enterCalled = true },
+            done = { rejectedDone = it },
+        )
+        fire()
+        org.junit.Assert.assertEquals(false, rejectedDone)
+        assertFalse(enterCalled)
+        assertFalse(send.sending)
+    }
 }

@@ -9,6 +9,11 @@ public interface RemotePty {
     /** Ввод пользователя (уже закодированный эмулятором). */
     void write(byte[] data, int offset, int count);
 
+    /** Ответ эмулятора на VT-запрос программы (DSR/CPR/DA и т.п.): не считается вводом пользователя. */
+    default void writeReply(byte[] data, int offset, int count) {
+        write(data, offset, count);
+    }
+
     void resize(int columns, int rows);
 
     void close();

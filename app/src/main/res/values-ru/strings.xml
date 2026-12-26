@@ -162,6 +162,7 @@
     <string name="compose_hint">Наберите или надиктуйте</string>
     <string name="compose_insert">Вставить</string>
     <string name="compose_paused">Печать на этой панели приостановлена.</string>
+    <string name="compose_uncertain">Связь оборвалась при отправке — часть текста могла вставиться.</string>
     <string name="compose_move_down">Перенести панель текста вниз</string>
     <string name="compose_move_up">Перенести панель текста вверх</string>
     <string name="compose_sends">«Отправить» нажимает Enter</string>
@@ -403,4 +404,11 @@
     <string name="presence_key_invalidated">Ключ телефона больше не действует (снята блокировка экрана). Сопрягите хост заново.</string>
     <string name="presence_no_lock">Сначала включите блокировку экрана: ключу телефона для подключения нужен отпечаток или PIN.</string>
     <string name="presence_repair_row">Сопрягите заново: подключается без отпечатка и PIN</string>
+    <string name="command_timed_out">команда не ответила вовремя</string>
+    <string name="command_output_too_long">ответ оказался слишком длинным</string>
+    <string name="conn_unknown_host">не удалось найти адрес хоста</string>
+    <string name="conn_timed_out">время подключения истекло</string>
+    <string name="conn_refused">хост отклонил подключение</string>
+    <string name="conn_unreachable">хост недоступен</string>
+    <string name="conn_failed">не удалось подключиться</string>
 </resources>
