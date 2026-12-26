@@ -206,6 +206,8 @@
     <string name="page_forward">Forward</string>
     <string name="open">Open</string>
     <string name="page_gone">%1$s was closed on %2$s</string>
+    <string name="page_gone_plain">%1$s was closed</string>
+    <string name="page_unknown_origin">Invalid address</string>
     <string name="page_close">Close the page</string>
     <string name="page_hide">Show the terminal</string>
     <string name="notifications_switch">Alert me</string>

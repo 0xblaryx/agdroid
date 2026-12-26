@@ -3,20 +3,34 @@ package dev.agdroid.ui
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import dev.agdroid.R
 import dev.agdroid.core.CatalogSession
-import dev.agdroid.ssh.CatalogStream
+import dev.agdroid.core.PageCatalogWatch
+import dev.agdroid.core.PageLoadLatch
+import dev.agdroid.core.PageSource
+import dev.agdroid.core.PresentationPage
 import dev.agdroid.core.SessionRow
+import dev.agdroid.core.UiText
+import dev.agdroid.ssh.CatalogStream
 import dev.agdroid.ssh.FakeMac
 import dev.agdroid.ssh.HostCheck
 import dev.agdroid.ssh.HostConnection
 import dev.agdroid.ssh.PageLink
+import dev.agdroid.ssh.PageServeClient
+import dev.agdroid.ssh.PageSessionLink
 import dev.agdroid.ssh.ecKeyPair
 import dev.agdroid.ssh.ecOpenSsh
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.After
@@ -48,13 +62,23 @@ class PageScreenTest {
 
     private fun waitTag(tag: String) = rule.waitUntil(5000) { rule.onAllNodes(androidx.compose.ui.test.hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty() }
 
-    @Test fun urlPageShowsWebWithNavigationAndIdentity() {
+    @Test fun urlPageShowsWebWithNavigationAndOrigin() {
         mac.pageAttachReply = page("""{"url":{"_0":"https://example.com/"}}""")
         show()
         waitTag("page-web")
         rule.onNodeWithTag("page-nav").assertExists()
-        rule.onNodeWithText("mac · report.html").assertExists()
+        rule.onNodeWithText("example.com").assertExists()
+        rule.onNodeWithText("mac").assertExists()
+    }
+
+    @Test fun filePageShowsSessionTitleAndFileIdentity() {
+        mac.pageTokens += "T"
+        mac.pageAttachReply = page("""{"file":{"path":"/p/report.html"}}""")
+        mac.pageFiles["/p/report.html"] = "text/html" to "<p>hi</p>".toByteArray()
+        show()
+        waitTag("page-web")
         rule.onNodeWithText("Отчёт").assertExists()
+        rule.onNodeWithText("mac · report.html").assertExists()
     }
 
     @Test fun noNavigationBarWhenPageHasNone() {
@@ -191,5 +215,240 @@ class PageScreenTest {
         rule.runOnIdle { shadow.setCanGoBack(true); shadow.webViewClient.doUpdateVisitedHistory(w, "https://example.com/#card", false) }
         rule.runOnIdle { dispatcher!!.onBackPressed() }
         assertEquals(1 to 0, left to shadow.goBackInvocations)
+    }
+
+    /** Управляемый транспорт для проверки поведения `PageScreen` без SSH. */
+    private class StubPageLink(override val session: String = "S") : PageSessionLink {
+        private val _state = MutableStateFlow<PageLink.Phase>(PageLink.Phase.Opening)
+        override val state: StateFlow<PageLink.Phase> = _state
+        private val _liveEpoch = MutableStateFlow(0L)
+        override val liveEpoch: StateFlow<Long> = _liveEpoch
+        override val loadLatch = PageLoadLatch()
+        var retries = 0
+        var markedGone = false
+        var closed = false
+
+        var fetches = 0
+        var fetchOverride: ((String) -> PageServeClient.Response)? = null
+
+        fun emitLive(page: PresentationPage) {
+            _liveEpoch.value = _liveEpoch.value + 1L
+            _state.value = PageLink.Phase.Live(page)
+        }
+
+        fun emitReconnecting(page: PresentationPage?) {
+            loadLatch.onConnectionLost()
+            _state.value = PageLink.Phase.Reconnecting(page, UiText.of(R.string.link_dropped))
+        }
+
+        fun emitFailed(reason: String) {
+            _state.value = PageLink.Phase.Failed(UiText.raw(reason))
+        }
+
+        override fun start() {}
+        override fun retry() { retries++ }
+        override fun markGone() { markedGone = true; _state.value = PageLink.Phase.Gone }
+        override fun fetch(path: String, timeoutMs: Long): PageServeClient.Response {
+            fetches++
+            return fetchOverride?.invoke(path) ?: PageServeClient.Response("text/html", "<p>ok</p>".toByteArray())
+        }
+        override fun bridge(request: String) = """{"ok":true}"""
+        override fun close() { closed = true }
+    }
+
+    private fun findWebView(v: android.view.View): android.webkit.WebView? = v as? android.webkit.WebView
+        ?: (v as? android.view.ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { findWebView(g.getChildAt(it)) } }
+
+    @Test fun redirectsUpdateTopAppBarOriginWithoutCredentialsOrPath() {
+        val link = StubPageLink()
+        val p = PresentationPage("P", "T", "https://example.com/", PageSource.Url("https://user:secret@example.com:443/start?a=1"), navigation = true, browse = true)
+        var root: android.view.View? = null
+        rule.setContent {
+            root = androidx.compose.ui.platform.LocalView.current
+            MaterialTheme(colorScheme = darkColorScheme()) { PageScreen("Документация", "mac", link, onBack = {}) }
+        }
+        link.emitLive(p)
+        waitTag("page-web")
+        rule.onNodeWithText("example.com").assertExists()
+
+        val w = findWebView(root!!.rootView)!!
+        val client = org.robolectric.Shadows.shadowOf(w).webViewClient
+        rule.runOnIdle { client.onPageFinished(w, "https://alice:pw@docs.example:8443/private/page?token=1") }
+        rule.onNodeWithText("docs.example:8443").assertExists()
+
+        rule.runOnIdle { client.onPageStarted(w, "http://bob:hunter2@staging.example:8080/login", null) }
+        rule.onNodeWithText("http://staging.example:8080").assertExists()
+
+        rule.runOnIdle { client.doUpdateVisitedHistory(w, "http://plain.example:80/home", false) }
+        rule.onNodeWithText("http://plain.example").assertExists()
+
+        // Некорректный URL с логином/паролем и портом 0 никогда не светит учётные данные в заголовке
+        rule.runOnIdle { client.onPageStarted(w, "https://user:secret@example.com:0/private?token=123", null) }
+        rule.onNodeWithText("Некорректный адрес").assertExists()
+    }
+
+    @Test fun interruptedLoadReloadsOnceOnRejoinWhileCompletedPagePreservesState() {
+        val link = StubPageLink()
+        val p1 = PresentationPage("P1", "T1", "index.html", PageSource.File("/docs/index.html", "/docs"), navigation = true)
+        val p2 = PresentationPage("P2", "T2", "index.html", PageSource.File("/docs/index.html", "/docs"), navigation = true)
+        val p3 = PresentationPage("P3", "T3", "index.html", PageSource.File("/docs/index.html", "/docs"), navigation = true)
+        var root: android.view.View? = null
+        rule.setContent {
+            root = androidx.compose.ui.platform.LocalView.current
+            MaterialTheme(colorScheme = darkColorScheme()) { PageScreen("Отчёт", "mac", link, onBack = {}) }
+        }
+        link.emitLive(p1)
+        waitTag("page-web")
+        val w = findWebView(root!!.rootView)!!
+        val shadow = org.robolectric.Shadows.shadowOf(w)
+        val url = dev.agdroid.core.PageOrigin.url("P1", "/docs/index.html")
+        rule.runOnIdle { shadow.webViewClient.onPageStarted(w, url, null) }
+
+        // Обрыв во время загрузки + поздний onPageFinished -> один reload при возврате
+        link.emitReconnecting(p1)
+        rule.runOnIdle { shadow.webViewClient.onPageFinished(w, url) }
+        val reloadsBefore = shadow.reloadInvocations
+        link.emitLive(p2)
+        rule.waitUntil(3000) { shadow.reloadInvocations == reloadsBefore + 1 }
+
+        // Чистое завершение загрузки -> следующий обрыв и возврат дают 0 перезагрузок
+        rule.runOnIdle { shadow.webViewClient.onPageStarted(w, url, null); shadow.webViewClient.onPageFinished(w, url) }
+        link.emitReconnecting(p2)
+        link.emitLive(p3)
+        rule.waitForIdle()
+        assertEquals(reloadsBefore + 1, shadow.reloadInvocations)
+    }
+
+    @Test fun reconnectingKeepsWebViewMountedAndGatesNavigationAndSystemBack() {
+        val link = StubPageLink()
+        val p = PresentationPage("P1", "T1", "index.html", PageSource.File("/docs/index.html", "/docs"), navigation = true)
+        var left = 0
+        var root: android.view.View? = null
+        var dispatcher: androidx.activity.OnBackPressedDispatcher? = null
+        rule.setContent {
+            root = androidx.compose.ui.platform.LocalView.current
+            dispatcher = androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
+            androidx.activity.compose.BackHandler { left++ }
+            MaterialTheme(colorScheme = darkColorScheme()) { PageScreen("Отчёт", "mac", link, onBack = { left++ }) }
+        }
+        link.emitLive(p)
+        waitTag("page-web")
+        val w = findWebView(root!!.rootView)!!
+        val shadow = org.robolectric.Shadows.shadowOf(w)
+        val url = dev.agdroid.core.PageOrigin.url("P1", "/docs/second.html")
+        rule.runOnIdle {
+            shadow.setCanGoBack(true)
+            shadow.webViewClient.onPageFinished(w, url)
+        }
+        rule.onNodeWithTag("page-nav-back").assertIsEnabled()
+        rule.onNodeWithTag("page-nav-reload").assertIsEnabled()
+
+        // При переподключении WebView остаётся на экране, но навигация и системное «назад» закрыты
+        link.emitReconnecting(p)
+        waitTag("page-banner")
+        rule.onNodeWithTag("page-web").assertExists()
+        rule.onNodeWithTag("page-nav-back").assertIsNotEnabled()
+        rule.onNodeWithTag("page-nav-forward").assertIsNotEnabled()
+        rule.onNodeWithTag("page-nav-reload").assertIsNotEnabled()
+
+        // shouldOverrideUrlLoading блокирует переходы, пока !live
+        val req = object : android.webkit.WebResourceRequest {
+            override fun getUrl() = android.net.Uri.parse(url)
+            override fun isForMainFrame() = true
+            override fun isRedirect() = false
+            override fun hasGesture() = true
+            override fun getMethod() = "GET"
+            override fun getRequestHeaders() = emptyMap<String, String>()
+        }
+        assertTrue(shadow.webViewClient.shouldOverrideUrlLoading(w, req))
+        // POST-отправка формы обходит shouldOverrideUrlLoading: interceptor отвечает 204 и не трогает DOM/fetch/latch
+        val postReq = object : android.webkit.WebResourceRequest {
+            override fun getUrl() = android.net.Uri.parse(url)
+            override fun isForMainFrame() = true
+            override fun isRedirect() = false
+            override fun hasGesture() = true
+            override fun getMethod() = "POST"
+            override fun getRequestHeaders() = emptyMap<String, String>()
+        }
+        val fetchesBefore = link.fetches
+        val postResp = shadow.webViewClient.shouldInterceptRequest(w, postReq)
+        assertEquals(204, postResp?.statusCode)
+        assertEquals(fetchesBefore, link.fetches)
+        assertEquals(PageLoadLatch.LoadState.LOADED, link.loadLatch.currentLoadState())
+
+        // Даже если транспорт оборвался до рекомпозиции Compose (live=true в UI, но liveNow=false на ссылке),
+        // POST всё равно получает 204, а не 404
+        link.emitLive(p)
+        rule.waitForIdle()
+        link.emitReconnecting(p) // без waitForIdle: проверяем синхронное чтение liveNow до кадра Compose
+        val racingPostResp = shadow.webViewClient.shouldInterceptRequest(w, postReq)
+        assertEquals(204, racingPostResp?.statusCode)
+        assertEquals(fetchesBefore, link.fetches)
+        assertEquals(PageLoadLatch.LoadState.LOADED, link.loadLatch.currentLoadState())
+
+        // И если сам запрос POST упал с TransportLost, пока liveNow ещё true (SSH write error до EOF или после rejoin),
+        // ответ всё равно 204, а не 404
+        link.emitLive(p)
+        rule.waitForIdle()
+        link.fetchOverride = { throw PageServeClient.TransportLost("channel closed") }
+        val writeLostPostResp = shadow.webViewClient.shouldInterceptRequest(w, postReq)
+        assertEquals(204, writeLostPostResp?.statusCode)
+        assertEquals(PageLoadLatch.LoadState.LOADED, link.loadLatch.currentLoadState())
+        link.fetchOverride = null
+
+        // Обычный отказ мака на живом канале (не TransportLost) остаётся 404
+        link.fetchOverride = { throw PageServeClient.Failed("file is outside the page's folder") }
+        val serverRefusedPostResp = shadow.webViewClient.shouldInterceptRequest(w, postReq)
+        assertEquals(404, serverRefusedPostResp?.statusCode)
+        link.fetchOverride = null
+        link.emitReconnecting(p)
+        rule.waitForIdle()
+
+        rule.runOnIdle { dispatcher!!.onBackPressed() }
+        assertEquals("во время переподключения системное «назад» не листает WebView", 0, shadow.goBackInvocations)
+        assertTrue("системное «назад» уходит с экрана", left >= 1)
+    }
+
+    @Test fun liveRenamePendingSnapshotFailedRetryAndConfirmedGoneAreDistinct() {
+        val link = StubPageLink()
+        val p = PresentationPage("P1", "T1", "index.html", PageSource.File("/docs/index.html", "/docs"))
+        var catalog by mutableStateOf<PageCatalogWatch>(PageCatalogWatch.Pending)
+        rule.setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                PageScreen("Старое имя", "mac", link, onBack = { backs++ }, catalog = catalog)
+            }
+        }
+        link.emitLive(p)
+        waitTag("page-web")
+        rule.onNodeWithText("Старое имя").assertExists()
+
+        // Живое переименование из каталога
+        catalog = PageCatalogWatch.Present("Новое имя")
+        rule.onNodeWithText("Новое имя").assertExists()
+
+        // Временный Pending каталога не сбрасывает имя и не помечает Gone
+        catalog = PageCatalogWatch.Pending
+        rule.onNodeWithText("Новое имя").assertExists()
+        rule.onNodeWithTag("page-web").assertExists()
+
+        // Временная ошибка (Failed) предлагает «Повторить»
+        link.emitFailed("temporary refusal")
+        waitTag("page-message")
+        rule.onNodeWithText("temporary refusal").assertExists()
+        rule.onNodeWithTag("page-retry").assertExists().performClick()
+        assertEquals(1, link.retries)
+
+        // Восстановление после Retry
+        link.emitLive(p)
+        waitTag("page-web")
+
+        // Подтверждённое удаление из каталога (Gone) — без бесполезной кнопки «Повторить»
+        catalog = PageCatalogWatch.Gone
+        waitTag("page-message")
+        assertTrue(link.markedGone)
+        rule.onNodeWithText("«Новое имя» закрыта на mac").assertExists()
+        rule.onNodeWithTag("page-retry").assertDoesNotExist()
+        rule.onNodeWithText("Назад").performClick()
+        assertEquals(1, backs)
     }
 }

@@ -181,4 +181,64 @@ object PageOrigin {
     fun host(page: String) = page.lowercase() + ".agterm-page.invalid"
     fun url(page: String, path: String) = "https://" + host(page) + encodePath(path)
     private fun encodePath(path: String) = path.split('/').joinToString("/") { java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+
+    /**
+     * Веб-origin для заголовка страницы (agtermCore `HtmlOverlay.swift:139-158` + iOS `PageLayer.swift:46-47`):
+     * без логина/пароля, пути, query и fragment; `https://` и стандартные порты (443/80) опускаются,
+     * `http://` и нестандартный порт сохраняются явно. Для не-HTTP(S) адресов возвращает null.
+     */
+    fun webOrigin(raw: String): String? {
+        val s = raw.trim()
+        val sep = s.indexOf("://")
+        if (sep <= 0) return null
+        val scheme = s.substring(0, sep).lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        val rest = s.substring(sep + 3)
+        val end = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }.let { if (it < 0) rest.length else it }
+        val authority = rest.substring(0, end)
+        if (authority.isEmpty()) return null
+        val hostPort = authority.substringAfterLast('@')
+        if (hostPort.isEmpty()) return null
+        val (host, portStr) = if (hostPort.startsWith("[")) {
+            val close = hostPort.indexOf(']')
+            if (close <= 1) return null
+            val h = hostPort.substring(0, close + 1).lowercase()
+            val after = hostPort.substring(close + 1)
+            val p = when {
+                after.isEmpty() -> null
+                after.startsWith(":") -> after.substring(1)
+                else -> return null
+            }
+            h to p
+        } else {
+            val colon = hostPort.lastIndexOf(':')
+            val pair = if (colon >= 0) hostPort.substring(0, colon).lowercase() to hostPort.substring(colon + 1)
+            else hostPort.lowercase() to null
+            if (pair.first.contains(':')) return null
+            pair
+        }
+        if (host.isEmpty() || host.any { it.isWhitespace() }) return null
+        val port = if (portStr.isNullOrEmpty()) null else portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        val defaultPort = if (scheme == "https") 443 else 80
+        val effectivePort = port ?: defaultPort
+        val withPort = if (effectivePort == defaultPort) host else "$host:$effectivePort"
+        return if (scheme == "https") withPort else "$scheme://$withPort"
+    }
+
+    /**
+     * Текущее отображаемое имя/origin страницы (agtermCore `HtmlOverlay.swift:448-459` + iOS `PageLayer.swift:46-47`):
+     * для URL-страницы — актуальный origin после редиректов (или `about:blank`), а при ошибке разбора возвращает null,
+     * чтобы в заголовке никогда не утекли логин, пароль, путь или query; для файловых и markdown-страниц — имя файла.
+     */
+    fun shownIdentity(page: PresentationPage, currentAddress: String?): String? = when (val s = page.source) {
+        is PageSource.Url -> {
+            val shown = (currentAddress?.takeIf { it.isNotBlank() } ?: s.url).trim()
+            if (shown.equals("about:blank", ignoreCase = true)) "about:blank" else webOrigin(shown)
+        }
+        is PageSource.File, is PageSource.Markdown -> {
+            val path = currentAddress?.takeIf { it.startsWith("/") }
+            path?.substringAfterLast('/')?.takeIf { it.isNotEmpty() } ?: page.identity
+        }
+        else -> page.identity
+    }
 }

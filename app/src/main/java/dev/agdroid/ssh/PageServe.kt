@@ -35,13 +35,16 @@ fun HostConnection.pageServe(token: String, onClosed: () -> Unit = {}): PageServ
  */
 class PageServeClient(private val session: Session, private val onClosed: () -> Unit) : AutoCloseable {
     class Response(val mimeType: String, val body: ByteArray)
-    class Failed(message: String) : IOException(message)
+    open class Failed(message: String) : IOException(message)
+    /** Отказ из-за обрыва транспорта/канала (в отличие от отказа мака на живом канале). */
+    class TransportLost(message: String) : Failed(message)
 
     private class Pending {
         val done = CountDownLatch(1)
         var mime = "application/octet-stream"
         val body = ByteArrayOutputStream()
         var error: String? = null
+        var transportLost = false
         var stamp: kotlinx.serialization.json.JsonObject? = null
         var offset = 0L
         var unchanged = false
@@ -82,10 +85,14 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
                 }
             } catch (_: Exception) {
             } finally {
+                // сначала сообщаем владельцу (PageLink защёлкнет cutShort до любого отказа fetch), затем закрываем и будим ждущие запросы
+                runCatching { onClosed() }
                 closed = true
-                pending.keys.toList().forEach { id -> pending[id]?.error = "channel closed"; finish(id) }
                 runCatching { session.close() }
-                onClosed()
+                pending.keys.toList().forEach { id ->
+                    pending[id]?.let { it.transportLost = true; it.error = "channel closed" }
+                    finish(id)
+                }
             }
         }
     }
@@ -113,19 +120,25 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
         request(timeoutMs, bridges, cancel = false) { id -> PageServeFrame.bridge(id, request) }.reply ?: throw Failed("no reply")
 
     private fun request(timeoutMs: Long, slots: Semaphore = inFlight, cancel: Boolean = true, frame: (Int) -> String): Pending {
-        if (closed) throw Failed("channel closed")
+        if (closed) throw TransportLost("channel closed")
         if (!slots.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) throw Failed("timeout")
         try {
             val id = nextId.getAndIncrement()
             val p = Pending()
             pending[id] = p
-            send(frame(id))
+            try {
+                send(frame(id))
+            } catch (e: IOException) {
+                pending.remove(id)
+                runCatching { session.close() }
+                throw TransportLost("channel closed")
+            }
             if (!p.done.await(timeoutMs, TimeUnit.MILLISECONDS)) {
                 pending.remove(id)
                 if (cancel) runCatching { send(PageServeFrame.cancel(id)) }
                 throw Failed("timeout")
             }
-            p.error?.let { throw Failed(it) }
+            p.error?.let { throw if (p.transportLost) TransportLost(it) else Failed(it) }
             return p
         } finally { slots.release() }
     }

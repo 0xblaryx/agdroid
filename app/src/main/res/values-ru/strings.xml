@@ -205,6 +205,8 @@
     <string name="page_forward">Вперёд</string>
     <string name="open">Открыть</string>
     <string name="page_gone">«%1$s» закрыта на %2$s</string>
+    <string name="page_gone_plain">«%1$s» закрыта</string>
+    <string name="page_unknown_origin">Некорректный адрес</string>
     <string name="page_close">Закрыть страницу</string>
     <string name="page_hide">Показать терминал</string>
     <string name="notifications_switch">Присылать уведомления</string>

@@ -289,11 +289,35 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                             onRemoved = { store.remove(s.host); hosts = store.all(); screen = Screen.Hosts },
                             onRenamed = { renamed -> store.save(renamed); hosts = store.all(); screen = s.copy(host = renamed) }) }
                         is Screen.Terminal -> PaneScreen(s.host, s.session, s.window, s.keeping, onBack = back)
-                        is Screen.Page -> {
+                        is Screen.Page -> key(s.host.streamKey, s.session.id) {
+                            val stream = remember(s.host) {
+                                CatalogHub.shared.acquire(s.host.streamKey) { HostLogin.open(s.host) }
+                            }
+                            DisposableEffect(stream) { onDispose { CatalogHub.shared.release(s.host.streamKey, stream) } }
+                            val catalogState by stream.state.collectAsState()
+                            val watch = remember(catalogState, s.session.id, s.window) {
+                                dev.agdroid.core.PageCatalog.observe(
+                                    sessionId = s.session.id,
+                                    windowId = s.window,
+                                    live = catalogState.status == CatalogStream.Status.Live,
+                                    fresh = catalogState.fresh,
+                                    loading = catalogState.loading,
+                                    windows = catalogState.windows,
+                                    refusedWindows = catalogState.refused.mapTo(HashSet()) { it.first.id },
+                                )
+                            }
                             val link = remember(s.host, s.session.id) {
                                 PageLink({ HostLogin.open(s.host) }, s.session.id)
                             }
-                            PageScreen(s.session.name, s.host.name, link, onBack = back,
+                            // epoch растёт при каждом новом подключении каталога (включая сторож тишины), так что быстрый reconnect не схлопнется в StateFlow
+                            var seenCatalogEpoch by remember(s.host, s.session.id) { androidx.compose.runtime.mutableLongStateOf(catalogState.epoch) }
+                            LaunchedEffect(catalogState.epoch) {
+                                if (catalogState.epoch > seenCatalogEpoch) {
+                                    seenCatalogEpoch = catalogState.epoch
+                                    link.reconnectNow()
+                                }
+                            }
+                            PageScreen(s.session.name, s.host.name, link, onBack = back, catalog = watch,
                                 actions = { live -> CustomCommandsMenu(s.host, s.session.id, s.window, null, enabled = live) })
                         }
                     }

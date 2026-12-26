@@ -165,4 +165,169 @@ class PageIntegrationTest {
         while (mac.pageRequests.count { it.contains("\"cancel\"") } < asked.size && System.currentTimeMillis() < until) Thread.sleep(20)
         assertEquals(asked.toSet(), mac.pageRequests.filter { it.contains("\"cancel\"") }.map { Regex("\"id\":(\\d+)").find(it)!!.groupValues[1] }.toSet())
     }
+
+    @Test fun closedLinkIgnoresInFlightConnectAndStopsRetries() {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+        mac.pageAttachReply = reply("T1", """{"url":{"_0":"https://example.com/"}}""")
+        val l = PageLink({
+            attempts.incrementAndGet()
+            entered.countDown()
+            release.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            connect()
+        }, "SESSION-1", retryBaseMs = 20).also { link = it }
+
+        l.start()
+        assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        // Закрываем ссылку, пока connect() ещё в полёте
+        l.close()
+        release.countDown()
+        // После освобождения connect() закрытая ссылка не должна перейти в Live/Failed/Reconnecting и не должна повторять
+        val settleUntil = System.currentTimeMillis() + 250
+        while (System.currentTimeMillis() < settleUntil) {
+            assertEquals(PageLink.Phase.Opening, l.state.value)
+            Thread.sleep(20)
+        }
+        assertEquals(1, attempts.get())
+        assertEquals(0L, l.liveEpoch.value)
+    }
+
+    @Test fun retryRecoversFromFailureWhileMarkedGoneStaysGone() {
+        mac.pageAttachReply = """{"ok":false,"error":"temporary refusal"}"""
+        val l = start()
+        runBlocking { withTimeout(5000) { l.state.first { it is PageLink.Phase.Failed } } }
+
+        // Повторная попытка восстанавливает страницу (URL — без канала page-serve)
+        mac.pageAttachReply = reply("T1", """{"url":{"_0":"https://example.com/"}}""")
+        l.retry()
+        live(l)
+        assertTrue(mac.commands.none { it.contains("page-serve") })
+
+        // Подтверждённый уход из каталога переводит в Gone; повторная попытка после Gone игнорируется
+        l.markGone()
+        assertEquals(PageLink.Phase.Gone, l.state.value)
+        val attachesBefore = mac.pageAttaches.size
+        l.retry()
+        assertEquals(PageLink.Phase.Gone, l.state.value)
+        assertEquals(attachesBefore, mac.pageAttaches.size)
+    }
+
+    @Test fun channelDropMidLoadLatchesCutShortBeforeRejoinAndIncrementsLiveEpoch() {
+        mac.pageTokens += "T1"
+        mac.pageAttachReply = reply("T1", """{"file":{"path":"/p/i.html"}}""")
+        mac.pageFiles["/p/i.html"] = "text/html" to "ok".toByteArray()
+        val l = start()
+        val first = live(l)
+        runBlocking { withTimeout(5000) { l.liveEpoch.first { it >= 1L } } }
+        assertEquals(1L, l.liveEpoch.value)
+        assertEquals(dev.agdroid.core.PageLoadLatch.RejoinAction.REPLACE, l.loadLatch.onRejoin(first.page.source))
+        l.loadLatch.onLoadStarted()
+
+        // Канал падает, пока загрузка ещё не завершилась
+        mac.pageTokens += "T2"
+        mac.pageAttachReply = reply("T2", """{"file":{"path":"/p/i.html"}}""")
+        val waitDropHandle = System.currentTimeMillis() + 5000
+        while (mac.pageServeDrop == null && System.currentTimeMillis() < waitDropHandle) Thread.sleep(10)
+        mac.pageServeDrop!!.invoke()
+        runBlocking { withTimeout(5000) { l.state.first { it is PageLink.Phase.Reconnecting } } }
+        assertTrue("cutShort должен защёлкнуться при обрыве", l.loadLatch.isCutShort())
+
+        // Поздний onLoadFinished не снимает защёлку
+        l.loadLatch.onLoadFinished()
+        assertTrue(l.loadLatch.isCutShort())
+
+        // При возврате связи liveEpoch растёт, и onRejoin просит ровно одну перезагрузку
+        runBlocking { withTimeout(5000) { l.liveEpoch.first { it >= 2L } } }
+        val second = live(l)
+        assertEquals(dev.agdroid.core.PageLoadLatch.RejoinAction.RELOAD_CURRENT, l.loadLatch.onRejoin(second.page.source))
+        l.loadLatch.onLoadFinished()
+        assertEquals(dev.agdroid.core.PageLoadLatch.RejoinAction.NONE, l.loadLatch.onRejoin(second.page.source))
+    }
+
+    @Test fun capturedBridgeDoesNotCrossReconnect() {
+        mac.pageTokens += "T1"
+        mac.pageAttachReply = reply("T1", """{"file":{"path":"/p/i.html"}}""")
+        val l = start()
+        live(l)
+        val bound = l.captureBridge()!!
+
+        // Канал 1 обрывается и переподключается как канал 2
+        mac.pageTokens += "T2"
+        mac.pageAttachReply = reply("T2", """{"file":{"path":"/p/i.html"}}""")
+        val waitDropHandle = System.currentTimeMillis() + 5000
+        while (mac.pageServeDrop == null && System.currentTimeMillis() < waitDropHandle) Thread.sleep(10)
+        mac.pageServeDrop!!.invoke()
+        runBlocking { withTimeout(5000) { l.liveEpoch.first { it >= 2L } } }
+        live(l)
+
+        // Захваченный до обрыва bridge обязан упасть и не отправлять мутацию по новому каналу
+        try {
+            bound("""{"cmd":"session.notify","args":{"text":"stale"}}""")
+            fail("captured bridge must fail after its channel dropped")
+        } catch (e: PageServeClient.Failed) {
+            assertEquals("channel closed", e.message)
+        }
+        assertTrue(mac.pageRequests.none { it.contains("stale") })
+    }
+
+    @Test fun reconnectNowReloadsFailedUrlPageWithoutPageServe() {
+        mac.pageAttachReply = reply("T1", """{"url":{"_0":"https://example.com/"}}""")
+        val l = start()
+        val first = live(l)
+        assertEquals(dev.agdroid.core.PageLoadLatch.RejoinAction.REPLACE, l.loadLatch.onRejoin(first.page.source))
+        l.loadLatch.onLoadFinished()
+
+        // Догруженную URL-страницу возврат каталога не трогает
+        l.reconnectNow()
+        assertEquals(1L, l.liveEpoch.value)
+
+        // Упавшую URL-страницу возврат каталога (включая watchdog fresh=false->true) перезагружает один раз
+        l.loadLatch.onLoadStarted()
+        l.loadLatch.onLoadFailed()
+        l.reconnectNow()
+        assertEquals(2L, l.liveEpoch.value)
+        assertEquals(dev.agdroid.core.PageLoadLatch.RejoinAction.RELOAD_CURRENT, l.loadLatch.onRejoin(first.page.source))
+        assertTrue(mac.commands.none { it.contains("page-serve") })
+    }
+
+    @Test fun catalogWatchdogRecoveryIncrementsEpochEvenWhenStatusStaysLive() {
+        val stream = CatalogStream(::connect, silenceMs = 120)
+        try {
+            stream.start()
+            val first = runBlocking { withTimeout(5000) { stream.state.first { it.epoch >= 1L && it.fresh } } }
+            assertEquals(1L, first.epoch)
+            assertEquals(CatalogStream.Status.Live, first.status)
+            assertTrue(first.rows.isNotEmpty())
+
+            // Тишина включает сторожа (Outcome.Silent): со старыми строками status остаётся Live, но новое подключение поднимает epoch
+            val second = runBlocking { withTimeout(5000) { stream.state.first { it.epoch >= 2L && it.fresh } } }
+            assertEquals(2L, second.epoch)
+            assertEquals(CatalogStream.Status.Live, second.status)
+        } finally {
+            stream.stop()
+        }
+    }
+
+    @Test fun channelDropFailsInFlightFetchWithTransportLost() {
+        mac.pageTokens += "T1"
+        mac.pageAttachReply = reply("T1", """{"file":{"path":"/p/i.html"}}""")
+        mac.pageFiles["/p/i.html"] = "text/html" to "ok".toByteArray()
+        mac.pageSilent += "/p/hang.js"
+        val l = start()
+        live(l)
+
+        val caught = java.util.concurrent.atomic.AtomicReference<Throwable?>(null)
+        val fetchDone = java.util.concurrent.CountDownLatch(1)
+        kotlin.concurrent.thread(isDaemon = true) {
+            try { l.fetchImmediate("/p/hang.js", timeoutMs = 5000) } catch (t: Throwable) { caught.set(t) }
+            fetchDone.countDown()
+        }
+        val waitHang = System.currentTimeMillis() + 5000
+        while (mac.pageRequests.none { it.contains("hang.js") } && System.currentTimeMillis() < waitHang) Thread.sleep(10)
+
+        mac.pageServeDrop!!.invoke()
+        assertTrue(fetchDone.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue("dropped in-flight fetch must throw TransportLost, got: ${caught.get()}", caught.get() is PageServeClient.TransportLost)
+    }
 }

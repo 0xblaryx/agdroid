@@ -6,6 +6,10 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Fixed
+
+- Standalone pages now stay readable and scrollable while reconnecting (with navigation and Mac actions paused until back online), reload once on rejoin only if a load failed or was cut short while preserving completed form input and history, show the live redirected origin in the top bar without credentials or path, update their title live when renamed, and tell transient failures (with Retry) apart from pages closed on the Mac (as on the iPhone).
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

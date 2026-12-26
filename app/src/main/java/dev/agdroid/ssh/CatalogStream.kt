@@ -44,6 +44,8 @@ class CatalogStream(
         val status: Status = Status.Connecting, val rows: List<SessionRow> = emptyList(), val fresh: Boolean = false,
         val windows: List<Pair<MacFeed.Window, CatalogSnapshot>> = emptyList(), val checkedClose: Boolean = false,
         val refused: List<Pair<MacFeed.Window, UiText>> = emptyList(), val loading: Boolean = false,
+        /** Монотонный номер живого подключения каталога: растёт при каждом новом подключении, в т.ч. после сторожа тишины. */
+        val epoch: Long = 0L,
     )
 
     private val _state = MutableStateFlow(State())
@@ -75,10 +77,20 @@ class CatalogStream(
 
     private fun loop() {
         var failures = 0
+        var sessionEpoch = 0L
         while (running) {
             _state.value = _state.value.copy(status = if (_state.value.rows.isEmpty()) Status.Connecting else _state.value.status)
+            var counted = false
             // чужой ключ хоста повтором не исправить: ждём человека, как iOS `waitsForUser`
-            val outcome = try { session { failures = 0 } } catch (e: HostKeyMismatch) { Outcome.Refused(e.text, e.presented) }
+            val outcome = try {
+                session(
+                    onSnapshot = {
+                        failures = 0
+                        if (!counted) { counted = true; sessionEpoch++ }
+                        sessionEpoch
+                    },
+                )
+            } catch (e: HostKeyMismatch) { Outcome.Refused(e.text, e.presented) }
                 catch (e: Exception) { Outcome.Retry(UiText.from(e)) }
             runCatching { conn?.close() }; conn = null
             if (!running) break
@@ -105,7 +117,7 @@ class CatalogStream(
         data class Refused(val reason: UiText, val keyChanged: String? = null) : Outcome
     }
 
-    private fun session(onSnapshot: () -> Unit): Outcome {
+    private fun session(onSnapshot: () -> Long): Outcome {
         val c = connect().also { conn = it }
         versionProblem(c.run(Remote.agtermctl("version --json")).stdout)?.let { return Outcome.Refused(it) }
         val s = c.open(Remote.agtermctl("catalog subscribe"))
@@ -133,11 +145,12 @@ class CatalogStream(
                 if (r.restart) return Outcome.Retry(UiText.of(R.string.mac_bad_frame))
                 if (r.changed) {
                     val ready = feed.windows.mapNotNull { w -> feed.snapshot(w.id)?.let { w to it } }
-                    if (ready.isNotEmpty()) onSnapshot()
+                    val epoch = if (ready.isNotEmpty() || (feed.windows.isEmpty() && feed.refusals.isEmpty())) onSnapshot() else _state.value.epoch
                     _state.value = State(Status.Live, SessionList.build(ready), fresh = true, windows = ready,
                         checkedClose = feed.versions?.checkedClose == true,
                         refused = feed.windows.mapNotNull { w -> feed.refusals[w.id]?.let { w to it } },
-                        loading = feed.windows.any { feed.snapshot(it.id) == null && it.id !in feed.refusals })
+                        loading = feed.windows.any { feed.snapshot(it.id) == null && it.id !in feed.refusals },
+                        epoch = epoch)
                 }
             }
         } finally {
