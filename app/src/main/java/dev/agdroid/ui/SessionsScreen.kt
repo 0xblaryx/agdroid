@@ -33,6 +33,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -268,10 +271,15 @@ fun SessionsScreen(
     // часы для фильтра: отсечка сдвигается, даже когда каталог молчит
     val now by produceState(System.currentTimeMillis(), within) { while (within != null) { delay(30_000); value = System.currentTimeMillis() } }
     val cutoff = within?.let { now / 1000.0 - it * 60 }
+    val density = LocalDensity.current
+    var topBarDp by remember { mutableStateOf(64f) }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+    val availableHeight = (maxHeight.value - topBarDp).coerceAtLeast(0f).dp
     Scaffold(
         modifier = Modifier.readableScreen(MaterialTheme.colorScheme.background),
         topBar = {
             TopAppBar(
+                modifier = Modifier.onSizeChanged { topBarDp = with(density) { it.height.toDp().value } },
                 title = {
                     Column {
                         Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -327,21 +335,37 @@ fun SessionsScreen(
         },
         // док панелей в нижней панели: кнопка «Новая сессия» встаёт над ним, а не на нём
         bottomBar = {
-            val tabs = if (sidebarPanels && panelLink != null && state.status is CatalogStream.Status.Live) dev.agdroid.core.Panels.tabs(state.windows) else emptyList()
+            val dockLive = state.status is CatalogStream.Status.Live && state.fresh
+            val tabs = if (sidebarPanels && panelLink != null && state.status !is CatalogStream.Status.Refused)
+                dev.agdroid.core.Panels.tabs(state.windows) else emptyList()
             var panelTab by remember { mutableStateOf(initialPanelTab) }
             var panelFolded by remember { mutableStateOf(initialPanelFolded) }
-            // окна, которого мак больше не показывает, нет и среди вкладок
-            LaunchedEffect(state.windows.map { it.first.id }) {
-                if (panelTab != null && state.windows.isNotEmpty() && state.windows.none { it.first.id.equals(panelTab, ignoreCase = true) }) {
+            val pending = if (state.pendingWindows.isNotEmpty()) state.pendingWindows
+                else if (state.loading && panelTab != null) setOf(panelTab!!) else emptySet()
+            // сбрасываем выбранную вкладку, только когда список окон свежий, все каталоги дошли и окна нет даже среди отклонённых
+            LaunchedEffect(dockLive, state.loading, state.windows.map { it.first.id }, state.refused.map { it.first.id }, state.pendingWindows) {
+                if (dockLive && !state.loading && panelTab != null && (state.windows.isNotEmpty() || state.refused.isNotEmpty()) &&
+                    state.windows.none { it.first.id.equals(panelTab, ignoreCase = true) } &&
+                    state.refused.none { it.first.id.equals(panelTab, ignoreCase = true) } &&
+                    state.pendingWindows.none { it.equals(panelTab, ignoreCase = true) }
+                ) {
                     panelTab = null; onPanelTab(null)
                 }
             }
-            dev.agdroid.core.Panels.shown(tabs, panelTab, emptySet())?.let { shown ->
-                PanelDock(tabs, shown, named = state.windows.size > 1, folded = panelFolded, live = true, hidden = searching,
+            dev.agdroid.core.Panels.shown(tabs, panelTab, pending)?.let { shown ->
+                PanelDock(
+                    tabs = tabs,
+                    shown = shown,
+                    named = state.windows.size > 1,
+                    folded = panelFolded,
+                    live = dockLive,
+                    hidden = searching,
                     onToggle = { panelFolded = !panelFolded; onPanelFolded(panelFolded) },
                     onChoose = { panelTab = it; onPanelTab(it) },
-                    onCommand = onPanelCommand?.let { cmd -> { verb: String -> cmd(verb, shown) } },
-                    link = panelLink!!)
+                    onCommand = if (dockLive) onPanelCommand?.let { cmd -> { verb: String -> cmd(verb, shown) } } else null,
+                    link = panelLink!!,
+                    availableHeight = availableHeight,
+                )
             }
         },
         floatingActionButton = {
@@ -433,6 +457,7 @@ fun SessionsScreen(
             }
             }
         }
+    }
     }
 }
 

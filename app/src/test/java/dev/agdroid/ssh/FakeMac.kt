@@ -170,7 +170,7 @@ class FakeMac : AutoCloseable {
                         command.contains("' 'attach' '") -> attach(channel, env)
                         command.contains("' 'screen' '") -> screenReply?.let { write(it); exit.onExit(0) } ?: exit.onExit(1)
                         command.contains("' 'type' '") -> { typed += input.readBytes().toString(Charsets.ISO_8859_1); exit.onExit(0) }
-                        command.contains("agtermctl '\\''session'") -> {
+                        command.contains("agtermctl '\\''session'") || command.contains("agtermctl '\\''sidebar'") -> {
                             val plain = command.substringAfter("agtermctl ").replace("'", "").replace("\\", "")
                             sessionCommands += plain
                             when (val r = sessionReply(plain)) {

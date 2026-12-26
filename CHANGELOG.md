@@ -6,6 +6,10 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Fixed
+
+- A sidebar panel whose page fails to load now reloads on the Mac, a failed panel attach retries locally, and a panel the Mac cannot serve explains why; while reconnecting, panel content stays inert to taps, focus and page actions until live again, and in landscape the panel height is capped so the session list stays usable (as on the iPhone).
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

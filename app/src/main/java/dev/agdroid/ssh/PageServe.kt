@@ -84,8 +84,8 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
             } finally {
                 closed = true
                 pending.keys.toList().forEach { id -> pending[id]?.error = "channel closed"; finish(id) }
-                runCatching { session.close() }
                 onClosed()
+                runCatching { session.close() }
             }
         }
     }

@@ -283,6 +283,7 @@
     <string name="panel_actions">Panel actions</string>
     <string name="panel_close">Close</string>
     <string name="panel_gone">The panel closed on the Mac.</string>
+    <string name="panel_unavailable">The Mac cannot serve this panel.</string>
     <string name="working_panel_reload">Reloading panel…</string>
     <string name="working_panel_close">Closing panel…</string>
     <string name="action_unanswered_panel">%1$s did not answer. Check the panel on the Mac.</string>

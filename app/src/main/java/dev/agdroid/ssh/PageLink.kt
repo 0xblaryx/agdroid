@@ -14,7 +14,7 @@ import kotlin.concurrent.thread
  * Обрыв канала страницу не убирает: открываем заново через секунду (новый токен), WebView остаётся.
  * Мак недоступен — повтор 1, 2, 4 … 30 с; отказ мака — конец, с его причиной.
  */
-class PageLink(
+open class PageLink(
     private val connect: () -> HostConnection,
     val session: String,
     private val retryBaseMs: Long = 1000,
@@ -34,19 +34,25 @@ class PageLink(
     }
 
     private val _state = MutableStateFlow<Phase>(Phase.Opening)
-    val state: StateFlow<Phase> = _state
+    open val state: StateFlow<Phase> get() = _state
     private val lock = Object()
+    private val wake = Object()
     @Volatile private var closing = false
     private var conn: HostConnection? = null
     @Volatile private var client: PageServeClient? = null
     private var shown: PresentationPage? = null
 
-    fun start() { thread(name = "page-link", isDaemon = true) { open(0) } }
+    open fun start() { thread(name = "page-link", isDaemon = true) { open(0) } }
 
     private fun open(failures: Int) {
         if (closing) return
         val result = try {
-            val c = synchronized(lock) { conn ?: connect().also { conn = it } }
+            val c = synchronized(lock) { if (closing) return; conn } ?: run {
+                val fresh = connect()
+                val discard = synchronized(lock) { if (closing) true else { conn = fresh; false } }
+                if (discard) { runCatching { fresh.close() }; return }
+                fresh
+            }
             PageAttach.expect(c.pageClaim(claim), expectPage)
         } catch (e: Exception) {
             dropConnection()
@@ -57,17 +63,50 @@ class PageLink(
                 val page = result.page
                 shown = page
                 if (page.source.usesChannel) {
-                    try {
-                        client = synchronized(lock) { conn!! }.pageServe(page.token) { onChannelLost() }
+                    val c = synchronized(lock) { if (closing) return; conn } ?: return retry(failures + 1, UiText.of(R.string.link_dropped))
+                    val ref = arrayOfNulls<PageServeClient>(1)
+                    val opened = try {
+                        c.pageServe(page.token) {
+                            val me = synchronized(lock) { ref[0] }
+                            if (me != null) onChannelLost(me)
+                        }
                     } catch (e: Exception) {
+                        synchronized(lock) { client = null }
                         dropConnection(); return retry(failures + 1, UiText.from(e))
                     }
+                    // замок не держится на сетевом pageServe (close() с UI-потока не подвиснет), но публикация Live атомарна
+                    val outcome = synchronized(lock) {
+                        ref[0] = opened
+                        when {
+                            closing -> -1
+                            opened.closed -> {
+                                client = null
+                                _state.value = Phase.Reconnecting(shown, UiText.of(R.string.link_dropped))
+                                0
+                            }
+                            else -> {
+                                client = opened
+                                _state.value = Phase.Live(page)
+                                1
+                            }
+                        }
+                    }
+                    if (outcome < 0) { runCatching { opened.close() }; return }
+                    if (outcome == 0) {
+                        dropConnection()
+                        return retry(failures + 1, UiText.of(R.string.link_dropped))
+                    }
+                } else {
+                    synchronized(lock) { if (!closing) _state.value = Phase.Live(page) }
                 }
-                _state.value = Phase.Live(page)
             }
-            PageAttach.Result.NoAnswer -> { dropConnection(); retry(failures + 1, UiText.of(R.string.mac_no_answer)) }
-            is PageAttach.Result.Refused -> _state.value = if (result.reason.startsWith("no such session")) Phase.Gone else Phase.Failed(
-                if (result.loopback) UiText.of(R.string.page_loopback) else UiText.raw(result.reason))
+            PageAttach.Result.NoAnswer -> { synchronized(lock) { client = null }; dropConnection(); retry(failures + 1, UiText.of(R.string.mac_no_answer)) }
+            is PageAttach.Result.Refused -> {
+                synchronized(lock) { client = null }
+                dropConnection()
+                _state.value = if (result.reason.startsWith("no such session")) Phase.Gone else Phase.Failed(
+                    if (result.loopback) UiText.of(R.string.page_loopback) else UiText.raw(result.reason))
+            }
         }
     }
 
@@ -75,23 +114,36 @@ class PageLink(
         if (closing) return
         _state.value = Phase.Reconnecting(shown, reason)
         val delay = (retryBaseMs shl (failures - 1).coerceIn(0, 5)).coerceAtMost(30 * retryBaseMs)
-        Thread.sleep(delay)
+        pause(delay)
         open(failures)
     }
 
-    private fun onChannelLost() {
-        if (closing) return
+    private fun onChannelLost(lost: PageServeClient) {
+        val mine = synchronized(lock) {
+            if (closing || client !== lost) false
+            else {
+                client = null
+                _state.value = Phase.Reconnecting(shown, UiText.of(R.string.link_dropped))
+                true
+            }
+        }
+        if (!mine) return
+        dropConnection()
         thread(name = "page-link", isDaemon = true) {
-            _state.value = Phase.Reconnecting(shown, UiText.of(R.string.link_dropped))
-            Thread.sleep(retryBaseMs)
+            pause(retryBaseMs)
             open(0)
         }
     }
 
-    private fun dropConnection() = synchronized(lock) { runCatching { conn?.close() }; conn = null }
+    private fun pause(ms: Long) = synchronized(wake) { if (!closing && ms > 0) runCatching { wake.wait(ms) } }
+
+    private fun dropConnection() {
+        val old = synchronized(lock) { conn.also { conn = null } }
+        runCatching { old?.close() }
+    }
 
     /** Файл страницы по абсолютному пути на маке; во время переподключения ждёт новый канал до [timeoutMs]. */
-    fun fetch(path: String, timeoutMs: Long = 30_000): PageServeClient.Response {
+    open fun fetch(path: String, timeoutMs: Long = 30_000): PageServeClient.Response {
         val until = System.currentTimeMillis() + timeoutMs
         while (true) {
             val c = client
@@ -101,22 +153,46 @@ class PageLink(
         }
     }
 
-    /** Запрос страницы к маку ([PageServeClient.bridge]); во время переподключения ждёт новый канал. */
-    fun bridge(request: String): String {
-        val until = System.currentTimeMillis() + 30_000
-        while (true) {
-            val c = client
-            if (c != null && !c.closed) return c.bridge(request)
-            if (closing || System.currentTimeMillis() > until) throw PageServeClient.Failed("no channel")
-            Thread.sleep(100)
+    /** Жива ли именно страница [token] прямо сейчас: проверяет и фазу, и флаг закрытия канала без задержки onClosed. */
+    open fun isLive(token: String): Boolean {
+        val (live, c) = synchronized(lock) { (_state.value as? Phase.Live) to client }
+        if (closing || live == null || live.page.token != token) return false
+        return !live.page.source.usesChannel || (c != null && !c.closed)
+    }
+
+    /**
+     * Запрос страницы к маку ([PageServeClient.bridge]). Пока связь не жива, отказывает сразу, не дожидаясь нового
+     * канала: действие, вызванное во время переподключения, не должно сработать позже на новом канале.
+     */
+    open fun bridge(request: String): String = bridge(request, expectedToken = null)
+
+    /**
+     * Запрос моста строго через канал страницы с токеном [expectedToken] (если задан): рабочий поток старого WebView,
+     * проснувшийся уже после переподключения, не выполнит команду на новом канале.
+     */
+    open fun bridge(request: String, expectedToken: String?): String {
+        val (live, c) = synchronized(lock) { (_state.value as? Phase.Live) to client }
+        if (closing || live == null || (expectedToken != null && live.page.token != expectedToken) || c == null || c.closed) {
+            throw PageServeClient.Failed("channel closed")
         }
+        return c.bridge(request)
     }
 
     /** Уход с экрана: снимаем каналы, страница на маке остаётся. */
     override fun close() {
-        closing = true
-        runCatching { client?.close() }
-        dropConnection()
+        val (oldClient, oldConn) = synchronized(lock) {
+            closing = true
+            val c = client.also { client = null }
+            val h = conn.also { conn = null }
+            c to h
+        }
+        synchronized(wake) { wake.notifyAll() }
+        if (oldClient != null || oldConn != null) {
+            thread(name = "page-link-close", isDaemon = true) {
+                runCatching { oldClient?.close() }
+                runCatching { oldConn?.close() }
+            }
+        }
     }
 
     companion object {

@@ -120,6 +120,50 @@ class PageIntegrationTest {
         assertEquals(2, mac.pageAttaches.size)
     }
 
+    // запрос моста во время переподключения отказывает сразу и не уходит на мак после возврата связи
+    @Test fun bridgeRefusesImmediatelyWhileReconnectingAndWorksAfterRecovery() {
+        mac.pageTokens += "T1"
+        mac.pageAttachReply = reply("T1", """{"file":{"path":"/p/i.html"}}""")
+        mac.pageFiles["/p/i.html"] = "text/html" to "ok".toByteArray()
+        val seen = java.util.concurrent.CopyOnWriteArrayList<String>()
+        mac.pageBridge = { r -> seen += r; """{"ok":true,"result":{"text":"done"}}""" }
+        val l = start(); live(l)
+        assertTrue(l.isLive("T1"))
+        assertTrue(!l.isLive("T2"))
+        assertEquals("""{"ok":true,"result":{"text":"done"}}""", l.bridge("""{"cmd":"session.notify","args":{"text":"live"}}"""))
+        val until = System.currentTimeMillis() + 5000
+        while (mac.pageServeDrop == null && System.currentTimeMillis() < until) Thread.sleep(10)
+        // держим переподключение открытым: мак молчит на attach
+        mac.pageAttachReply = ""
+        mac.pageServeDrop!!.invoke()
+        runBlocking { withTimeout(5000) { l.state.first { it is PageLink.Phase.Reconnecting && it.page != null } } }
+        assertTrue(!l.isLive("T1"))
+        val t0 = System.nanoTime()
+        try {
+            l.bridge("""{"cmd":"session.notify","args":{"text":"during-reconnect"}}""")
+            fail("bridge must fail while reconnecting")
+        } catch (e: PageServeClient.Failed) {
+            assertEquals("channel closed", e.message)
+        }
+        assertTrue("bridge must fail immediately without waiting", (System.nanoTime() - t0) < 2_000_000_000L)
+        // связь вернулась с новым токеном: старый запрос так и не ушёл, старый токен T1 на новом канале T2 отклонён, новый проходит
+        mac.pageTokens += "T2"
+        mac.pageAttachReply = reply("T2", """{"file":{"path":"/p/i.html"}}""")
+        runBlocking { withTimeout(5000) { l.state.first { it is PageLink.Phase.Live && it.page.token == "T2" } } }
+        assertTrue(!l.isLive("T1") && l.isLive("T2"))
+        try {
+            l.bridge("""{"cmd":"session.notify","args":{"text":"stale-token"}}""", expectedToken = "T1")
+            fail("bridge with old token T1 must not execute on new channel T2")
+        } catch (e: PageServeClient.Failed) {
+            assertEquals("channel closed", e.message)
+        }
+        assertEquals("""{"ok":true,"result":{"text":"done"}}""", l.bridge("""{"cmd":"session.notify","args":{"text":"after"}}""", expectedToken = "T2"))
+        assertEquals(
+            listOf("""{"cmd":"session.notify","args":{"text":"live"}}""", """{"cmd":"session.notify","args":{"text":"after"}}"""),
+            seen.toList(),
+        )
+    }
+
     @Test fun refusalEndsWithMacReason() {
         mac.pageAttachReply = """{"ok":false,"error":"a text or document page cannot be shown on another Mac"}"""
         val l = start()

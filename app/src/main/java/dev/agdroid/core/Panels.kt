@@ -10,6 +10,35 @@ object Panels {
     /** Доля высоты списка, выше которой страница не растёт, как у колонки мака (`SidebarPanel.maxShare`). */
     const val MAX_SHARE = 0.4f
 
+    /** Желаемый минимум высоты списка сессий над развёрнутым доком, как на маке (`SidebarPanel.minListHeight`). */
+    const val MIN_LIST_HEIGHT_DP = 160f
+
+    /** Минимум высоты развёрнутого тела панели, чтобы пояснение ошибки и кнопки Retry/Reload оставались доступны. */
+    const val MIN_PAGE_HEIGHT_DP = 72f
+
+    /** Нижний предел высоты списка на коротком экране, чтобы панель никогда не сжимала список до нуля. */
+    const val LIST_FLOOR_DP = 88f
+
+    /**
+     * Высота страницы панели в dp: запрошенная [requestedDp], но не выше доли [MAX_SHARE] доступной высоты под шапкой
+     * и с резервом [MIN_LIST_HEIGHT_DP] для списка сессий после обвязки дока [chromeDp]
+     * (agterm `SidebarPanel.maxShare`, `SidebarPanel.minListHeight`). На коротком экране с вкладками, где резерв
+     * 160 dp обнулил бы тело панели и скрыл ошибки/Retry, оставляем странице до [MIN_PAGE_HEIGHT_DP], не опуская
+     * список ниже [LIST_FLOOR_DP].
+     */
+    fun pageHeightDp(requestedDp: Int, availableDp: Float, chromeDp: Float): Float {
+        if (requestedDp <= 0 || availableDp <= 0f) return 0f
+        val remaining = (availableDp - chromeDp.coerceAtLeast(0f)).coerceAtLeast(0f)
+        if (remaining <= 0f) return 0f
+        val shareCap = availableDp * MAX_SHARE
+        val roomCap = (remaining - MIN_LIST_HEIGHT_DP).coerceAtLeast(0f)
+        val floorCap = minOf(MIN_PAGE_HEIGHT_DP, (remaining - LIST_FLOOR_DP).coerceAtLeast(0f))
+        return minOf(requestedDp.toFloat(), shareCap, maxOf(roomCap, floorCap))
+    }
+
+    /** Непустая причина ошибки панели из каталога; null — каталог не назвал деталей. */
+    fun catalogErrorDetail(panel: CatalogPanel): String? = panel.error?.trim()?.takeIf { it.isNotEmpty() }
+
     fun tabs(windows: List<Pair<MacFeed.Window, CatalogSnapshot>>): List<Tab> =
         windows.mapNotNull { (w, snap) -> snap.panel?.let { Tab(w.id, w.name.ifBlank { it.title }, it) } }
 

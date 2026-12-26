@@ -282,6 +282,7 @@
     <string name="panel_actions">Действия с панелью</string>
     <string name="panel_close">Закрыть</string>
     <string name="panel_gone">Панель закрыта на маке.</string>
+    <string name="panel_unavailable">Мак не может отдать эту панель.</string>
     <string name="working_panel_reload">Перезагружаю панель…</string>
     <string name="working_panel_close">Закрываю панель…</string>
     <string name="action_unanswered_panel">%1$s не ответил. Проверьте панель на маке.</string>
