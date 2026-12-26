@@ -193,4 +193,24 @@ class PaneOverlayTest {
         rule.mainClock.advanceTimeBy(1000)
         waitGone("ask")
     }
+
+    // подтверждённая, но не выполненная команда: на маке человек ждал бы обновлённую страницу
+    @Test fun macReloadCommandsReachThePage() {
+        lateinit var root: android.view.View
+        show { root = androidx.compose.ui.platform.LocalView.current }
+        openUrlPage()
+        waitTag("pane-page")
+        fun web(v: android.view.View = root.rootView): android.webkit.WebView? = v as? android.webkit.WebView
+            ?: (v as? android.view.ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { web(g.getChildAt(it)) } }
+        rule.waitForIdle()
+        val page = org.robolectric.Shadows.shadowOf(web()!!)
+        assertTrue(page.lastLoadedUrl == "https://example.com/")
+        rule.runOnUiThread { web()!!.loadUrl("about:blank") }
+        listOf("reloadCurrent", "reloadOriginal").forEachIndexed { i, action ->
+            send("page.command", """"page":{"page":"$pageId","seq":${i + 1},"action":"$action"}""")
+            rule.waitUntil(5000) { stream.pages.shown.value.single().state.appliedSeq == i + 1 }
+        }
+        rule.waitUntil(5000) { rule.waitForIdle(); page.lastLoadedUrl == "https://example.com/" }
+        assertTrue(page.reloadInvocations == 1)
+    }
 }

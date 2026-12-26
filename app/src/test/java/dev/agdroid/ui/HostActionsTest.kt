@@ -187,4 +187,39 @@ class HostActionsTest {
             }
         } }
     }
+
+    // чужая команда или чужая сессия здесь — действие на маке, которого не просили
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun aCustomCommandRunsOnceInTheOpenSessionAndItsRefusalIsShown() = onMac { mac, _ ->
+        mac.sessionReply = { if (it.startsWith("keymap list")) """{"ok":true,"result":{"keymap":{"commands":[{"name":"build"},{"name":"--deploy all"}]}}}""" else """{"ok":false,"error":"no such command"}""" }
+        rule.onNodeWithTag("session:$id").performClick()
+        waitForTag("terminal-more")
+        rule.onNodeWithTag("terminal-more").performClick()
+        rule.onNodeWithTag("custom-commands-open").performClick()
+        waitFor("--deploy all")
+        rule.onNodeWithText("--deploy all").performClick()
+        waitFor("no such command")
+        assertEquals(listOf("keymap list --json", "keymap run --target $id --window $window --json -- --deploy all"), mac.sessionCommands.toList())
+    }
+
+    @Test fun aSnoozeGoesToTheSessionWithTheChosenTime() = onMac { mac, _ ->
+        menu(id, RowAction.SNOOZE)
+        waitForTag("snooze:1h")
+        rule.onNodeWithTag("snooze:1h").performClick()
+        rule.waitUntil(10_000) { mac.sessionCommands.isNotEmpty() }
+        assertEquals(listOf("session snooze --target $id --window $window --for=1h --json"), mac.sessionCommands.toList())
+    }
+
+    // срок держит родитель: режим пробуждения меняют у него, а не у компаньона, чью строку держали
+    @Test fun aCompanionsWakeModeIsChangedOnItsSnoozedParent() = onMac { mac, _ ->
+        mac.add("P", "parent", ""","snooze":{"until":${System.currentTimeMillis() / 1000 + 3600},"mode":"never","showing":false}""")
+        mac.add("T", "tests", ""","parent":"P"""")
+        waitForTag("sessions-snoozed")
+        rule.onNodeWithTag("sessions-snoozed").performClick()
+        menu("T", RowAction.WAKE_MODE)
+        waitForTag("wake:ON_BLOCKED")
+        rule.onNodeWithTag("wake:ON_BLOCKED").performClick()
+        rule.waitUntil(10_000) { mac.sessionCommands.isNotEmpty() }
+        assertEquals(listOf("session snooze --target P --window $window --wake=on-blocked --json"), mac.sessionCommands.toList())
+    }
 }

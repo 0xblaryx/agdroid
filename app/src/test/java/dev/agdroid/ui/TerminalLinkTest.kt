@@ -69,4 +69,14 @@ class TerminalLinkTest {
         rule.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
         rule.waitUntil(5_000) { tries.get() > before }
     }
+
+    // после возврата в приложение пробел с аппаратной клавиатуры нажимал «Назад» и закрывал сессию
+    @Test fun theTerminalHasTheKeyboardFocusAfterTheAppReturns() {
+        rule.setContent { TerminalScreen("t", PaneController({ throw java.io.IOException("no Mac") }, pane, false), onBack = {}) }
+        fun focused() = rule.runOnIdle { rule.activity.window.decorView.terminal()!!.hasFocus() }
+        rule.runOnIdle { rule.activity.window.decorView.terminal()!!.clearFocus() }
+        rule.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+        rule.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        assertTrue(focused())
+    }
 }

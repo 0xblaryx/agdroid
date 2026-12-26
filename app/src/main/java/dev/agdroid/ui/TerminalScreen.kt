@@ -112,6 +112,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.view.doOnLayout
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.termux.terminal.TerminalSession
@@ -647,6 +648,7 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
 
     // страница поверх терминала: клавиатура не должна печатать в скрытую под ней строку
     val covered = stream?.pages?.shown?.collectAsState()?.value?.any { !it.state.hidden } == true
+    val covering = androidx.compose.runtime.rememberUpdatedState(covered)
     LaunchedEffect(covered) {
         val view = holder[0] ?: return@LaunchedEffect
         if (covered && view.hasFocus()) {
@@ -657,6 +659,11 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
 
     val compose = remember(controller) { ComposeState(atBottom = ComposePrefs.atBottom(context), drafts, draftPane.orEmpty(), draftSession.orEmpty()) }
     val bars = remember(controller) { PageBars() }
+    // без фокуса у терминала первая клавиша аппаратной клавиатуры ставит его на «Назад», и пробел закрывает сессию;
+    // ждём разметки: виду без размера Android фокус не даёт
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+        holder[0]?.doOnLayout { v -> if (!covering.value && !compose.open) v.requestFocus() }
+    }
     val scope = rememberCoroutineScope()
     val sender = remember(session) {
         dev.agdroid.core.ComposeSend(

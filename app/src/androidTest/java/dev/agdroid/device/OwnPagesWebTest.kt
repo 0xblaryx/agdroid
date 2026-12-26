@@ -32,10 +32,12 @@ class OwnPagesWebTest {
             PageWeb(PresentationPage("11111111-1111-1111-1111-111111111111", "T", "x", source),
                 { path -> files.getValue(path).let { PageServeClient.Response(it.first, it.second) } }, Modifier.fillMaxSize())
         }
-        rule.waitUntil(15_000) {
-            val b = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return@waitUntil false
-            (0 until b.height step 20).any { b.getPixel(b.width / 2, it) == red }
-        }
+        rule.waitUntil(15_000) { seesRed() }
+    }
+
+    private fun seesRed(): Boolean {
+        val b = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return false
+        return (0 until b.height step 20).any { b.getPixel(b.width / 2, it) == red }
     }
 
     private val picture = java.io.ByteArrayOutputStream().also {
@@ -67,4 +69,24 @@ class OwnPagesWebTest {
         rule.onNodeWithText(InstrumentationRegistry.getInstrumentation().targetContext.getString(dev.agdroid.R.string.page_reload)).performClick()
         rule.waitUntil(15_000) { rule.onAllNodes(error).fetchSemanticsNodes().isEmpty() }
     }
+
+    @Test fun aPdf() = shows(PageSource.Pdf("/n/d.pdf"), mapOf("/n/d.pdf" to ("application/pdf" to pdf())))
+
+    // файл, который система не читает, — ошибка на странице; после замены на маке «Обновить» показывает новый
+    @Test fun aBrokenPdfSaysSoAndReloads() {
+        var body = "%PDF-1.7 broken".toByteArray()
+        rule.setContent { PageWeb(PresentationPage("11111111-1111-1111-1111-111111111111", "T", "x", PageSource.Pdf("/n/d.pdf")),
+            { PageServeClient.Response("application/pdf", body) }, Modifier.fillMaxSize()) }
+        rule.waitUntil(15_000) { rule.onAllNodes(hasTestTag("page-error")).fetchSemanticsNodes().isNotEmpty() }
+        body = pdf()
+        rule.onNodeWithText(InstrumentationRegistry.getInstrumentation().targetContext.getString(dev.agdroid.R.string.page_reload)).performClick()
+        rule.waitUntil(15_000) { seesRed() }
+    }
+
+    private fun pdf() = java.io.ByteArrayOutputStream().also { out ->
+        val d = android.graphics.pdf.PdfDocument()
+        val p = d.startPage(android.graphics.pdf.PdfDocument.PageInfo.Builder(300, 400, 1).create())
+        p.canvas.drawColor(red)
+        d.finishPage(p); d.writeTo(out); d.close()
+    }.toByteArray()
 }

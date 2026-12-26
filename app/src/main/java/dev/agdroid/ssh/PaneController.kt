@@ -58,7 +58,8 @@ class PaneController(
     @Volatile private var rows = 24
     private var sink: RemotePty.Sink? = null
     private var attachSerial = 0
-    private val viewer = java.util.UUID.randomUUID().toString()
+    /** Id аренды: снятый мак больше не принимает, на каждое открытие — новый (`ControlArgs.viewer`). */
+    @Volatile private var viewer = java.util.UUID.randomUUID().toString()
     private val _presence = MutableStateFlow(false)
     /** Мак подтвердил аренду: до этого [write] ввод не пропускает. */
     val presence: StateFlow<Boolean> = _presence
@@ -122,6 +123,7 @@ class PaneController(
     /** Приложение снова на экране: панель возвращается, если на маке ею не занялись (`reclaim`). */
     fun resume() = later {
         if (!paused || closing) return@later
+        viewer = java.util.UUID.randomUUID().toString()
         paused = false
         if (_state.value != Phase.Opening && _state.value !is Phase.Reconnecting) return@later
         val (claim, reclaim) = asked

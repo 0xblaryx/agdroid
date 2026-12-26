@@ -73,6 +73,7 @@ class FakeMac : AutoCloseable {
     @Volatile var attachExit: ((Int) -> Unit)? = null
     /** question presence / answer: строки команд, ответы мака, что пришло на stdin. */
     val presences = CopyOnWriteArrayList<String>()
+    private val closedViewers = CopyOnWriteArrayList<String>()
     @Volatile var presenceReply = """{"ok":true}"""
     val answers = CopyOnWriteArrayList<String>()
     @Volatile var answerReply = """{"ok":true}"""
@@ -167,7 +168,14 @@ class FakeMac : AutoCloseable {
                         command.contains("version --json") -> { write(version); exit.onExit(0) }
                         command.contains("zmx tree --json") -> { write(tree); exit.onExit(0) }
                         command.contains("agdroid-away") -> { awayProbes.incrementAndGet(); write(awayReply); exit.onExit(0) }
-                        command.contains("question presence") -> { presences += command; write(presenceReply); exit.onExit(if (presenceReply.contains("\"ok\":true")) 0 else 1) }
+                        command.contains("question presence") -> {
+                            presences += command
+                            // снятый viewer мак больше не принимает (agtermCore `HeldQuestions.open`)
+                            val viewer = command.substringAfter("--viewer ").substringBefore(" --")
+                            val reply = if (command.contains("--close")) presenceReply.also { closedViewers += viewer }
+                                else if (viewer in closedViewers) """{"ok":false,"error":"viewer closed"}""" else presenceReply
+                            write(reply); exit.onExit(if (reply.contains("\"ok\":true")) 0 else 1)
+                        }
                         command.contains("question answer") -> {
                             answers += input.bufferedReader().readLine()
                             write(answerReply); exit.onExit(if (answerReply.contains("\"ok\":true")) 0 else 1)
@@ -180,7 +188,7 @@ class FakeMac : AutoCloseable {
                         command.contains("' 'attach' '") -> attach(channel, env)
                         command.contains("' 'screen' '") -> screenReply?.let { write(it); exit.onExit(0) } ?: exit.onExit(1)
                         command.contains("' 'type' '") -> { typed += input.readBytes().toString(Charsets.ISO_8859_1); exit.onExit(0) }
-                        command.contains("agtermctl '\\''session'") -> {
+                        command.contains("agtermctl '\\''session'") || command.contains("agtermctl '\\''keymap'") -> {
                             val plain = command.substringAfter("agtermctl ").replace("'", "").replace("\\", "")
                             sessionCommands += plain
                             when (val r = sessionReply(plain)) {
