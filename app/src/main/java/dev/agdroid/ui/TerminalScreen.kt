@@ -170,6 +170,9 @@ fun TerminalChrome(
     composeSends: Boolean = true,
     composeColors: ComposeColors = ComposeColors(MaterialTheme.colorScheme.surface, MaterialTheme.colorScheme.onSurface),
     covered: Boolean = false,
+    composeEnabled: Boolean = phase == PaneController.Phase.Live && !covered,
+    /** Атомарная отправка из «Текста»: возвращает true, только если отправка принята; при false черновик сохраняется. */
+    submitCompose: ((text: String, send: Boolean) -> Boolean)? = null,
     /** Панель на связи, но её история ещё не пришла вся ([ReplayHold.opening]). */
     opening: Boolean = false,
     /** Страница поверх терминала раскрыта на весь экран поверх панелей (прокрутили вниз): размер терминала не меняется. */
@@ -280,12 +283,17 @@ fun TerminalChrome(
                     Box(Modifier.matchParentSize().pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } } })
                     ComposePanel(
                         compose, colors = composeColors, sends = composeSends,
-                        reason = if (live) null else stringResource(R.string.compose_paused),
-                        enabled = live && compose.text.isNotEmpty(),
+                        reason = if (composeEnabled) null else stringResource(R.string.compose_paused),
+                        enabled = composeEnabled && compose.text.isNotEmpty(),
                         travel = { room -> maxOf(0, room - panelHeight) },
                         modifier = Modifier.align(if (compose.atBottom) Alignment.BottomCenter else Alignment.TopCenter)
                             .padding(8.dp).onSizeChanged { panelHeight = it.height },
-                        onSubmit = { onCompose(compose.text, composeSends); compose.text = ""; compose.open = false },
+                        onSubmit = {
+                            if (!composeEnabled) return@ComposePanel
+                            val accepted = if (submitCompose != null) submitCompose(compose.text, composeSends)
+                            else { onCompose(compose.text, composeSends); true }
+                            if (accepted) { compose.text = ""; compose.open = false }
+                        },
                     )
                 }
             }
@@ -319,7 +327,12 @@ fun TerminalChrome(
  */
 class ComposeState(atBottom: Boolean = false, private val drafts: dev.agdroid.core.ComposeDrafts? = null,
                    private val pane: String = "", private val session: String = "") {
-    var open by mutableStateOf(false)
+    private var openState by mutableStateOf(false)
+    @Volatile var openNow: Boolean = false
+        private set
+    var open: Boolean
+        get() = openState
+        set(value) { openNow = value; openState = value }
     private var typed by mutableStateOf(drafts?.text(pane).orEmpty())
     var text: String
         get() = typed
@@ -552,16 +565,42 @@ enum class TerminalKey(val label: String, val keyCode: Int = 0, val bytes: Strin
 
 /** Экран терминала одной сессии: эмулятор Termux поверх [PaneController]. */
 @Composable
-fun TerminalScreen(title: String, controller: PaneController, subtitle: String? = null, side: String? = null, onBack: (() -> Unit)? = null, stream: dev.agdroid.ssh.PresentStream? = null,
-                   header: @Composable () -> Unit = {}, actions: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {},
-                   switchPane: ((Int) -> Unit)? = null,
-                   /** Где хранить «Текст» этой панели: черновики хоста, имя панели и сессии. */
-                   drafts: dev.agdroid.core.ComposeDrafts? = null, draftPane: String? = null, draftSession: String? = null,
-                   /** Открыть оригинал картинки с мака по пути; ответ — открылся ли (иначе показываем превью). */
-                   openOriginal: ((String, (Boolean) -> Unit) -> Unit)? = null) {
+fun TerminalScreen(
+    title: String,
+    controller: PaneController,
+    subtitle: String? = null,
+    side: String? = null,
+    onBack: (() -> Unit)? = null,
+    stream: dev.agdroid.ssh.PresentStream? = null,
+    header: @Composable () -> Unit = {},
+    actions: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {},
+    switchPane: ((Int) -> Unit)? = null,
+    /** Где хранить «Текст» этой панели: черновики хоста, имя панели и сессии. */
+    drafts: dev.agdroid.core.ComposeDrafts? = null,
+    draftPane: String? = null,
+    draftSession: String? = null,
+    /** Открыть оригинал картинки с мака по пути; ответ — открылся ли (иначе показываем превью). */
+    openOriginal: ((String, (Boolean) -> Unit) -> Unit)? = null,
+    /** Сторона разделения для карточки вопроса (независимо от скрытия строки половин). */
+    askSide: String? = null,
+    /** Переключатель половин в модальном окне вопроса при скрытой шапке. */
+    askSplitSwitch: (@Composable (prepareSwitch: () -> Unit) -> Unit)? = null,
+    /** Доступны ли соседние живые половины разделения для бокового свайпа поверх покрывающей страницы. */
+    canSwitchPrev: Boolean = false,
+    canSwitchNext: Boolean = false,
+    /** Свежесть каталога окна сессии (реактивная и проверка в момент отправки команды). */
+    isWindowFresh: Boolean = true,
+    windowFreshNow: () -> Boolean = { isWindowFresh },
+    /** Кнопки команд мака, получающие актуальную доступность и проверку перед отправкой. */
+    commandActions: @Composable androidx.compose.foundation.layout.RowScope.(enabled: Boolean, canDispatch: () -> Boolean) -> Unit = { _, _ -> },
+    /** Тестовый перехватчик горизонтальной прокрутки для покрывающих страниц. */
+    pageScrollProbe: HorizontalScrollProbe? = null,
+) {
     val original = androidx.compose.runtime.rememberUpdatedState(openOriginal)
+    val freshNow = androidx.compose.runtime.rememberUpdatedState(windowFreshNow)
     val context = LocalContext.current
     val phase by controller.state.collectAsState()
+    val presenceOk by controller.presence.collectAsState()
     var ctrl by remember { mutableStateOf(false) }
     val holder = remember { arrayOfNulls<TerminalView>(1) }
     val hold = remember(controller) { ReplayHold { holder[0] } }
@@ -570,9 +609,10 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
             s.setRoleListener { controller.onRoleReport(it) }
         }
     }
+    val mounted = remember(controller) { java.util.concurrent.atomic.AtomicBoolean(true) }
     DisposableEffect(controller) {
         controller.onRedraw = { holder[0]?.post { hold.reprint() } }
-        onDispose { controller.onRedraw = null; hold.stop(); controller.close() }
+        onDispose { mounted.set(false); controller.onRedraw = null; hold.stop(); controller.close() }
     }
     LaunchedEffect(hold, phase) {
         when (phase) {
@@ -581,9 +621,8 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
             else -> hold.release() // последние слова панели видны
         }
     }
-    // масштаб пальцами меняет сетку, а значит размер панели на маке: только пока телефон ведёт панель и вопроса нет (как iOS)
-    val askShown = stream?.ask?.collectAsState()?.value != null
-    val zoomable = androidx.compose.runtime.rememberUpdatedState(phase == PaneController.Phase.Live && !askShown)
+    val askState = stream?.askState?.collectAsState()?.value
+    val askShown = askState != null
     // поток событий сессии: мак узнаёт, что панель ведёт телефон, и шлёт сюда вопросы и страницы
     if (stream != null) {
         DisposableEffect(stream) {
@@ -592,7 +631,7 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
             onDispose { controller.onTyped = null; stream.close() }
         }
         LaunchedEffect(stream, phase) { stream.setLeading(phase == PaneController.Phase.Live) }
-        AskDialog(stream)
+        AskDialog(stream, side = askSide, splitSwitch = askSplitSwitch)
     }
     // статус агента, как в подзаголовке iPhone: пока поток событий жив; без статуса — idle
     val link = stream?.link?.collectAsState()?.value
@@ -625,8 +664,9 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
     }
     DisposableEffect(Unit) { onDispose { TerminalLook.background = null } }
 
-    // страница поверх терминала: клавиатура не должна печатать в скрытую под ней строку
-    val covered = stream?.pages?.shown?.collectAsState()?.value?.isNotEmpty() == true
+    // только видимая (не скрытая) страница перекрывает терминал (iOS `PanePages.covering`)
+    val shownPages = stream?.pages?.shown?.collectAsState()?.value.orEmpty()
+    val covered = shownPages.any { !it.state.hidden }
     LaunchedEffect(covered) {
         val view = holder[0] ?: return@LaunchedEffect
         if (covered && view.hasFocus()) {
@@ -637,16 +677,52 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
 
     val compose = remember(controller) { ComposeState(atBottom = ComposePrefs.atBottom(context), drafts, draftPane.orEmpty(), draftSession.orEmpty()) }
     val bars = remember(controller) { PageBars() }
+    val pageInteractive = dev.agdroid.core.PaneEligibility.pageInput(live = phase == PaneController.Phase.Live, askOpen = askShown)
+    val composeSubmitOk = dev.agdroid.core.PaneEligibility.composeSubmit(
+        live = phase == PaneController.Phase.Live,
+        presenceOk = presenceOk,
+        askOpen = askShown,
+        visiblePageCovering = covered,
+    )
+    val commandsEnabled = dev.agdroid.core.PaneEligibility.customCommands(
+        live = phase == PaneController.Phase.Live,
+        presenceOk = presenceOk,
+        windowFresh = isWindowFresh,
+        askOpen = askShown,
+        visiblePageCovering = covered,
+        composeOpen = compose.open,
+    )
+    fun canDispatchInput(allowCompose: Boolean = false): Boolean {
+        if (!mounted.get() || controller.isClosed) return false
+        val live = controller.state.value == PaneController.Phase.Live
+        val present = controller.presenceOk
+        val asking = stream?.askState?.value != null
+        val pageCovering = stream?.pages?.hasCovering == true
+        return if (allowCompose) dev.agdroid.core.PaneEligibility.composeSubmit(live, present, asking, pageCovering)
+        else dev.agdroid.core.PaneEligibility.terminalInput(live, present, asking, pageCovering, compose.openNow)
+    }
+    fun canDispatchCommand(): Boolean = mounted.get() && !controller.isClosed && dev.agdroid.core.PaneEligibility.customCommands(
+        live = controller.state.value == PaneController.Phase.Live,
+        presenceOk = controller.presenceOk,
+        windowFresh = freshNow.value(),
+        askOpen = stream?.askState?.value != null,
+        visiblePageCovering = stream?.pages?.hasCovering == true,
+        composeOpen = compose.openNow,
+    )
+    // масштаб пальцами меняет сетку, а значит размер панели на маке: только пока телефон ведёт панель без вопроса и видимой страницы
+    val zoomable = androidx.compose.runtime.rememberUpdatedState(phase == PaneController.Phase.Live && !askShown && !covered && !compose.open)
+    val inputEligible = androidx.compose.runtime.rememberUpdatedState(::canDispatchInput)
     val scope = rememberCoroutineScope()
     val sender = remember(session) {
         dev.agdroid.core.ComposeSend(
-            paste = { session.emulator?.paste(it) }, // с bracketed paste, если программа его включила
-            enter = { session.write("\r".toByteArray(), 0, 1) },
+            // paste вызывается синхронно сразу после проверки в submitCompose; enter через 300 мс перепроверяет ввод.
+            paste = { session.emulator?.paste(it) },
+            enter = { if (canDispatchInput(allowCompose = true)) session.write("\r".toByteArray(), 0, 1) },
             later = { ms, action -> val job = scope.launch { delay(ms); action() }; { job.cancel() } },
         )
     }
-    // Enter после вставки уходит, только пока панель всё ещё ведёт телефон
-    LaunchedEffect(phase) { if (phase != PaneController.Phase.Live) sender.drop() }
+    // Enter после вставки уходит, только пока ввод всё ещё открыт (лид, присутствие, без вопроса и видимой страницы)
+    LaunchedEffect(composeSubmitOk) { if (!composeSubmitOk) sender.drop() }
     // курсор терминала прячется, пока каретка — в «Тексте» (iOS #1295)
     LaunchedEffect(compose.open) { holder[0]?.setCursorHidden(compose.open) }
     // схему Termux эффект выше обновит позже этой композиции: цвета мака берём из его темы напрямую
@@ -658,29 +734,52 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
 
     TerminalChrome(
         title = title, phase = phase, ctrl = ctrl, subtitle = subtitle, side = side, onBack = onBack, agentStatus = agentStatus,
-        compose = compose, composeSends = ComposePrefs.sends(context), covered = covered, opening = hold.opening, expandOverlay = covered && bars.hidden,
+        compose = compose, composeSends = ComposePrefs.sends(context), composeEnabled = composeSubmitOk,
+        submitCompose = { text, send ->
+            val emu = session.emulator
+            if (emu == null || !canDispatchInput(allowCompose = true)) false
+            else {
+                val before = controller.writeCount
+                hold.release()
+                if (send) sender.send(text) else emu.paste(text)
+                // Если PaneController.write отбросил запись из-за потери лида/присутствия, не стираем черновик.
+                val accepted = controller.writeCount > before
+                if (!accepted && send) sender.drop()
+                accepted
+            }
+        },
+        covered = covered, opening = hold.opening, expandOverlay = covered && bars.hidden,
         composeColors = ComposeColors(Color(background), Color(foreground)),
         overlay = {
             if (stream != null) {
-                PaneOverlay(stream.pages, bars)
+                PaneOverlay(stream.pages, bars, interactive = pageInteractive,
+                    canSwitchPrev = canSwitchPrev, canSwitchNext = canSwitchNext, onSwitchPane = switchPane, scrollProbe = pageScrollProbe)
                 HudOverlay(stream, Color(background), Color(foreground)) // над страницами, как на маке
             }
         },
         header = header,
-        actions = actions,
+        actions = {
+            actions()
+            commandActions(commandsEnabled, ::canDispatchCommand)
+        },
         onTakeBack = { controller.takeBack() },
         onRetrySize = { controller.retrySize() },
         onPhoneSize = { controller.openAtPhoneSize() },
-        onPaste = { hold.release(); SessionClient(context) { holder[0] }.onPasteTextFromClipboard(session) },
+        onPaste = {
+            if (!canDispatchInput()) return@TerminalChrome
+            hold.release()
+            SessionClient(context) { holder[0] }.onPasteTextFromClipboard(session)
+        },
         onKeyboard = {
+            if (!canDispatchInput()) return@TerminalChrome
             val view = holder[0] ?: return@TerminalChrome
             val imm = context.getSystemService(InputMethodManager::class.java)
             val shown = androidx.core.view.ViewCompat.getRootWindowInsets(view)?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == true
             if (shown) imm.hideSoftInputFromWindow(view.windowToken, 0) else { view.requestFocus(); imm.showSoftInput(view, 0) }
         },
-        onCtrl = { ctrl = !ctrl },
-        onCompose = { text, send -> hold.release(); if (send) sender.send(text) else session.emulator?.paste(text) },
+        onCtrl = { if (canDispatchInput()) ctrl = !ctrl },
         onKey = { key ->
+            if (!canDispatchInput()) return@TerminalChrome
             hold.release()
             val view = holder[0]
             when {
@@ -699,7 +798,8 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
                     setSmoothScroll(ComposePrefs.smoothScroll(ctx))
                     // Nerd Font: значки приглашений (git, папки) вместо квадратов
                     setTypeface(Typeface.createFromAsset(ctx.assets, "fonts/JetBrainsMonoNerdFontMono-Regular.ttf"))
-                    setTerminalViewClient(ViewClient(this, readCtrl = { ctrl.also { if (it) ctrl = false } }, zoomable = { zoomable.value }, onImage = { viewed = it }, onLink = { asked = it }, openOriginal = { original.value }))
+                    setTerminalViewClient(ViewClient(this, readCtrl = { ctrl.also { if (it) ctrl = false } }, zoomable = { zoomable.value },
+                        inputEligible = { inputEligible.value(false) }, onImage = { viewed = it }, onLink = { asked = it }, openOriginal = { original.value }))
                     isFocusable = true
                     isFocusableInTouchMode = true
                     // мак ведёт — размер телефона ему не уходит, и повтора не будет
@@ -710,8 +810,8 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
                     requestFocus()
                 }
             },
-            // разделённая сессия: свайп вбок тянет к соседней половине (iOS #1324)
-            update = { v -> v.setPaneSwitch(switchPane?.let { s -> TerminalView.PaneSwitch { s(it) } }) },
+            // разделённая сессия: свайп вбок тянет к соседней половине (iOS #1324), но не из-под вопроса, страницы или «Текста»
+            update = { v -> v.setPaneSwitch(switchPane?.takeIf { !askShown && !covered && !compose.open }?.let { s -> TerminalView.PaneSwitch { s(it) } }) },
         )
     }
 }
@@ -780,6 +880,7 @@ fun saveFontSize(c: Context, sp: Float) =
     c.getSharedPreferences(FONT_PREFS, Context.MODE_PRIVATE).edit().putFloat(FONT_KEY, TerminalFontSize.clamped(sp)).apply()
 
 private class ViewClient(private val view: TerminalView, private val readCtrl: () -> Boolean, private val zoomable: () -> Boolean,
+                         private val inputEligible: () -> Boolean = { true },
                          private val onImage: (android.graphics.Bitmap) -> Unit,
                          private val onLink: (String) -> Unit,
                          private val openOriginal: () -> ((String, (Boolean) -> Unit) -> Unit)? = { null }) : TerminalViewClient {
@@ -795,6 +896,7 @@ private class ViewClient(private val view: TerminalView, private val readCtrl: (
         return 1f
     }
     override fun onSingleTapUp(e: MotionEvent) {
+        if (!inputEligible()) return
         view.requestFocus()
         view.context.getSystemService(InputMethodManager::class.java).showSoftInput(view, 0)
     }
@@ -822,14 +924,14 @@ private class ViewClient(private val view: TerminalView, private val readCtrl: (
     override fun shouldUseCtrlSpaceWorkaround() = false
     override fun isTerminalViewSelected() = true
     override fun copyModeChanged(copyMode: Boolean) {}
-    override fun onKeyDown(keyCode: Int, e: KeyEvent, session: TerminalSession) = false
+    override fun onKeyDown(keyCode: Int, e: KeyEvent, session: TerminalSession) = !inputEligible()
     override fun onKeyUp(keyCode: Int, e: KeyEvent) = false
     override fun onLongPress(event: MotionEvent) = false
     override fun readControlKey() = readCtrl()
     override fun readAltKey() = false
     override fun readShiftKey() = false
     override fun readFnKey() = false
-    override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession) = false
+    override fun onCodePoint(codePoint: Int, ctrlDown: Boolean, session: TerminalSession) = !inputEligible()
     override fun onEmulatorSet() {}
     override fun logError(tag: String, message: String) { android.util.Log.e(tag, message) }
     override fun logWarn(tag: String, message: String) {}

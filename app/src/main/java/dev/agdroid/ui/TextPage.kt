@@ -280,6 +280,11 @@ fun TextPageView(
     modifier: Modifier = Modifier,
     active: Boolean = true,
     onLoad: (WebLoad, String?) -> Unit = { _, _ -> },
+    interactive: Boolean = true,
+    swipeEnabled: Boolean = false,
+    canSwitchPrev: Boolean = false,
+    canSwitchNext: Boolean = false,
+    onSwitchPane: ((Int) -> Unit)? = null,
 ) {
     val src = page.source as PageSource.Text
     val colors = pageColors()
@@ -288,13 +293,18 @@ fun TextPageView(
     val scope = rememberCoroutineScope()
     var loadedOnce by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    val interactiveState = androidx.compose.runtime.rememberUpdatedState(interactive)
+    val swipeEnabledState = androidx.compose.runtime.rememberUpdatedState(swipeEnabled)
+    val canSwitchPrevState = androidx.compose.runtime.rememberUpdatedState(canSwitchPrev && onSwitchPane != null)
+    val canSwitchNextState = androidx.compose.runtime.rememberUpdatedState(canSwitchNext && onSwitchPane != null)
+    val switchPaneState = androidx.compose.runtime.rememberUpdatedState(onSwitchPane)
 
     Column(modifier.fillMaxSize()) {
         TextTools(controller, state, searchOpen, onSearch = { scope.launch { controller.search(it) } },
             onOpenSearch = { controller.searchOpen.value = true })
         Box(Modifier.weight(1f).fillMaxWidth().background(Color(android.graphics.Color.parseColor(colors.background)))) {
             AndroidView(modifier = Modifier.fillMaxSize().testTag("page-text"), factory = { c ->
-                WebView(c).apply {
+                SwipeWebView(c).apply {
                     settings.javaScriptEnabled = true
                     settings.blockNetworkLoads = true
                     settings.allowFileAccess = false
@@ -310,10 +320,50 @@ fun TextPageView(
                     }
                     controller.ready = CompletableDeferred()
                     controller.web = this
+                    val swipeHandler = PageSwipeTouchHandler(
+                        isInteractive = { interactiveState.value && swipeEnabledState.value },
+                        capabilities = {
+                            dev.agdroid.core.PageSwipe.Capabilities(
+                                canSwitchPrev = canSwitchPrevState.value,
+                                canSwitchNext = canSwitchNextState.value,
+                            )
+                        },
+                        scrollProbe = WebViewScrollProbe(this),
+                        onCancelUnderlying = { cancel -> onTouchEvent(cancel) },
+                        onAction = { action ->
+                            when (action) {
+                                dev.agdroid.core.PageSwipe.Action.SWITCH_PREV -> switchPaneState.value?.invoke(-1)
+                                dev.agdroid.core.PageSwipe.Action.SWITCH_NEXT -> switchPaneState.value?.invoke(1)
+                                else -> Unit
+                            }
+                        },
+                    )
+                    onHorizontalOverscroll = swipeHandler::onHorizontalOverscroll
+                    setOnTouchListener { v, e ->
+                        if (!interactiveState.value) true else swipeHandler.onTouch(v, e)
+                    }
                     loadDataWithBaseURL("https://text.agterm-page.invalid/", textPageHtml(colors.css(styled = true)), "text/html", "utf-8", null)
                 }
             }, onRelease = { controller.web = null; it.destroy() })
-            error?.let { Text(it, Modifier.align(Alignment.Center).padding(24.dp), color = MaterialTheme.colorScheme.error) }
+            error?.let {
+                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+                    .pageSwipeSurface(
+                        enabled = interactive && swipeEnabled,
+                        capabilities = dev.agdroid.core.PageSwipe.Capabilities(
+                            canSwitchPrev = canSwitchPrev && onSwitchPane != null,
+                            canSwitchNext = canSwitchNext && onSwitchPane != null,
+                        ),
+                        onAction = { action ->
+                            when (action) {
+                                dev.agdroid.core.PageSwipe.Action.SWITCH_PREV -> onSwitchPane?.invoke(-1)
+                                dev.agdroid.core.PageSwipe.Action.SWITCH_NEXT -> onSwitchPane?.invoke(1)
+                                else -> Unit
+                            }
+                        },
+                    ).testTag("page-error"), contentAlignment = Alignment.Center) {
+                    Text(it, Modifier.padding(24.dp), color = MaterialTheme.colorScheme.error)
+                }
+            }
         }
     }
 

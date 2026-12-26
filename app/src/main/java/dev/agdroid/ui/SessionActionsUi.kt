@@ -18,7 +18,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
+import androidx.compose.foundation.layout.Box
+import dev.agdroid.core.ActionReply
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -202,6 +208,62 @@ fun OutcomeDialog(host: String, text: String, onDismiss: () -> Unit) {
         title = { Text(host) }, text = { Text(text) },
         confirmButton = { TextButton(onClick = onDismiss, modifier = Modifier.testTag("outcome-ok")) { Text(stringResource(R.string.ok)) } },
     )
+}
+
+/**
+ * «⋮ → Свои команды» мака (iOS `CustomCommands`, `PaneView.commandsUsable`): повторно проверяет [canDispatch]
+ * в момент запроса списка и запуска команды, чтобы устаревший каталог или перекрывший экран вопрос/страница не
+ * отправили команду в неверную панель.
+ */
+@Composable
+fun CustomCommandsMenuControl(
+    hostName: String,
+    runArguments: () -> List<String>,
+    enabled: Boolean,
+    canDispatch: () -> Boolean = { enabled },
+    onRequest: (arguments: List<String>, operands: List<String>, done: (ActionReply) -> Unit) -> Unit,
+) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    var commands by remember { mutableStateOf(false) }
+    var names by remember { mutableStateOf<List<String>?>(null) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    var commandOutcome by remember { mutableStateOf<String?>(null) }
+    var menu by remember { mutableStateOf(false) }
+    LaunchedEffect(enabled) { if (!enabled) { commands = false; menu = false } }
+    Box {
+        IconButton(onClick = { if (canDispatch()) menu = true }, enabled = enabled, modifier = Modifier.testTag("terminal-more")) {
+            Icon(Icons.Outlined.MoreVert, stringResource(R.string.more))
+        }
+        DropdownMenu(menu && enabled, { menu = false }) {
+            DropdownMenuItem(text = { Text(stringResource(R.string.custom_commands)) }, modifier = Modifier.testTag("custom-commands-open"), onClick = {
+                menu = false
+                if (!canDispatch()) return@DropdownMenuItem
+                commands = true; names = null; failure = null
+                onRequest(listOf("keymap", "list"), emptyList()) { r ->
+                    if (!canDispatch()) { commands = false; return@onRequest }
+                    when (r) {
+                        is ActionReply.Ok -> names = ActionReply.commandNames(r.result)
+                        is ActionReply.Refused -> failure = r.reason.get(ctx)
+                        ActionReply.TooOld -> failure = ctx.getString(R.string.action_too_old, hostName)
+                        ActionReply.Unanswered -> failure = ctx.getString(R.string.custom_commands_unanswered, hostName)
+                    }
+                }
+            })
+        }
+    }
+    if (commands && enabled) CustomCommandsSheet(hostName, names, failure, onDismiss = { commands = false }, onRun = { name ->
+        commands = false
+        if (!canDispatch()) return@CustomCommandsSheet
+        onRequest(runArguments(), listOf(name)) { r ->
+            commandOutcome = when (r) {
+                is ActionReply.Ok -> null
+                is ActionReply.Refused -> r.reason.get(ctx)
+                ActionReply.TooOld -> ctx.getString(R.string.action_too_old, hostName)
+                ActionReply.Unanswered -> ctx.getString(R.string.custom_command_unanswered, hostName, name)
+            }
+        }
+    })
+    commandOutcome?.let { OutcomeDialog(hostName, it) { commandOutcome = null } }
 }
 
 /** Свои команды мака (iOS `CustomCommandsSheet`): null — ещё загружаются. */

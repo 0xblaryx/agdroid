@@ -75,3 +75,12 @@ fun shownSideLabel(session: CatalogSession, shown: String): String? {
     val l = PaneSides.labels(session)[i]
     return sideName(l.side) + if (l.asking) " ◆" else ""
 }
+
+/** Сторона показанной половины для карточки вопроса (iOS `PaneView.shownSide` -> `AskCard`), независимо от скрытия шапки. */
+@Composable
+fun askSideLabel(session: CatalogSession, shown: String): String? {
+    if (session.panes.size <= 1) return null
+    val i = session.panes.indexOfFirst { it.identity == shown }.takeIf { it >= 0 } ?: return null
+    val side = sideName(PaneSides.labels(session)[i].side)
+    return stringResource(R.string.ask_pane_side, side)
+}

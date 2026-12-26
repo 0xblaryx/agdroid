@@ -6,6 +6,15 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Added
+
+- Swiping sideways across a page over a terminal now switches split panes when one is beside it, or steps back and forward in the page's history, while leaving the screen edges to Android Back and letting wide tables and code blocks scroll first (as on the iPhone).
+- An ask in a split session names which pane asked, and when the split switch row is hidden, brings the switch right into the ask dialog so you can move to the other side safely (as on the iPhone).
+
+### Fixed
+
+- Hiding a page over a terminal no longer keeps the terminal treated as covered, and custom commands stay disabled until the window's session list is fresh and the terminal can take input.
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

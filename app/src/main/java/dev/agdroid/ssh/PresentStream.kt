@@ -26,11 +26,24 @@ class PresentStream(
     private val pane: String,
     private val silenceMs: Long = 30_000,
     private val backoffMs: (Int) -> Long = { n -> (1000L shl (n - 1).coerceIn(0, 5)).coerceAtMost(30_000) },
+    private val openTransport: (() -> Transport)? = null,
 ) : AutoCloseable {
+    /** Поток кадров презентации (по умолчанию SSH-канал; в device-тестах — локальные пайпы без мака). */
+    interface Transport : AutoCloseable {
+        val input: java.io.InputStream
+        val output: OutputStream
+    }
+
     enum class Link { CONNECTING, LIVE, NEEDS_UPDATE, ENDED }
 
     private val _link = MutableStateFlow(Link.CONNECTING)
     val link: StateFlow<Link> = _link
+    /** Атомарное состояние вопроса (вопрос + отправлен ли ответ), чтобы переключение половины не теряло границу между ними. */
+    data class AskState(val ask: Presentation.Ask, val sent: Boolean = false)
+
+    private val askLock = Object()
+    private val _askState = MutableStateFlow<AskState?>(null)
+    val askState: StateFlow<AskState?> = _askState
     /** Вопрос на экране (только пока ведём панель). */
     private val _ask = MutableStateFlow<Presentation.Ask?>(null)
     val ask: StateFlow<Presentation.Ask?> = _ask
@@ -54,7 +67,7 @@ class PresentStream(
     private val lock = Object()
     @Volatile private var closing = false
     @Volatile private var out: OutputStream? = null
-    @Volatile private var channel: Session? = null
+    @Volatile private var channel: AutoCloseable? = null
     @Volatile private var conn: HostConnection? = null
     @Volatile var gen: Int? = null
         private set
@@ -70,23 +83,30 @@ class PresentStream(
             val gate = Presentation.Gate()
             var watchdog: Thread? = null
             try {
-                val c = synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }
-                val s = c.open(Remote.agtermctl(Presentation.cmd(session)))
-                channel = s; out = s.stdin
+                val t = openTransport?.invoke() ?: run {
+                    val c = synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }
+                    val s = c.open(Remote.agtermctl(Presentation.cmd(session)))
+                    object : Transport {
+                        override val input = s.stdout
+                        override val output = s.stdin
+                        override fun close() = s.close()
+                    }
+                }
+                channel = t; out = t.output
                 synchronized(lock) { reported = null; gen = null }
                 write(Presentation.hello())
                 lastFrame = System.currentTimeMillis()
                 // сторож тишины; его будят (interrupt) на выходе из потока — это не ошибка
                 watchdog = thread(name = "present-silence", isDaemon = true) {
                     try {
-                        while (channel === s && !closing) {
+                        while (channel === t && !closing) {
                             Thread.sleep(minOf(1000, silenceMs))
-                            if (System.currentTimeMillis() - lastFrame > silenceMs) { runCatching { s.close() }; break }
+                            if (System.currentTimeMillis() - lastFrame > silenceMs) { runCatching { t.close() }; break }
                         }
                     } catch (_: InterruptedException) {
                     }
                 }
-                s.stdout.bufferedReader().useLines { lines ->
+                t.input.bufferedReader().useLines { lines ->
                     for (line in lines) {
                         lastFrame = System.currentTimeMillis()
                         val f = Presentation.parse(line) ?: continue
@@ -141,10 +161,20 @@ class PresentStream(
                 val a = f.ask
                 if (!leading || (a.pane != null && !a.pane.equals(pane, true)) || a.buttons.isEmpty()) {
                     gen?.let { write(Presentation.askRejected(it, a)) }
-                } else { _sent.value = false; _ask.value = a } // новый вопрос заменяет показанный
+                } else synchronized(askLock) {
+                    _askState.value = AskState(a, sent = false)
+                    _sent.value = false
+                    _ask.value = a // новый вопрос заменяет показанный
+                }
             }
-            is Frame.AskDismiss -> _ask.value?.let { a ->
-                if (a.id == f.id && a.owner == f.owner && (f.offer == null || f.offer == a.offer)) { _ask.value = null; _sent.value = false }
+            is Frame.AskDismiss -> synchronized(askLock) {
+                _askState.value?.ask?.let { a ->
+                    if (a.id == f.id && a.owner == f.owner && (f.offer == null || f.offer == a.offer)) {
+                        _askState.value = null
+                        _ask.value = null
+                        _sent.value = false
+                    }
+                }
             }
             is Frame.PageRequest -> pages.request(f, leading, pane)
             is Frame.PageClose -> pages.closeFromOrigin(f.page, f.reason)
@@ -202,26 +232,44 @@ class PresentStream(
         if (leading) clearStatus("select")
     }
 
+    /** Отпустить панель перед сменой половины: отзывает лид и возвращает неотвеченный вопрос, не трогая уже отправленный. */
+    fun releaseForSwitch() = setLeading(false)
+
     /** Ответ (кнопка и форма, уже проверенные по правилам хоста); после него карточка ждёт ask.dismiss. */
-    fun answer(ask: Presentation.Ask, answer: AskForm.Answer) {
-        if (_ask.value != ask || _sent.value) return
-        val g = gen ?: return
-        write(Presentation.askResolve(g, ask, answer))
-        _sent.value = true
+    fun answer(ask: Presentation.Ask, answer: AskForm.Answer): Boolean {
+        val g = gen ?: return false
+        synchronized(askLock) {
+            val cur = _askState.value ?: return false
+            if (cur.ask != ask || cur.sent) return false
+            _askState.value = cur.copy(sent = true)
+            _sent.value = true
+            write(Presentation.askResolve(g, ask, answer))
+        }
+        return true
     }
 
     /** HUD истёк по `remaining`: мак снимает его у себя сам и кадра может не прислать. */
     fun expireHud(hud: dev.agdroid.core.Hud) { _hud.compareAndSet(hud, null) }
 
     /** Вопрос истёк по `remaining`: снимаем без отказа (02 §2.7). */
-    fun expire(ask: Presentation.Ask) { if (_ask.value == ask) { _ask.value = null; _sent.value = false } }
+    fun expire(ask: Presentation.Ask) = synchronized(askLock) {
+        if (_askState.value?.ask == ask) {
+            _askState.value = null
+            _ask.value = null
+            _sent.value = false
+        }
+    }
 
     private fun dropAsk(refuse: Boolean) {
-        val a = _ask.value ?: return
-        val answered = _sent.value
-        _ask.value = null; _sent.value = false
+        val cur = synchronized(askLock) {
+            val prev = _askState.value ?: return
+            _askState.value = null
+            _ask.value = null
+            _sent.value = false
+            prev
+        }
         // отвеченный вопрос не отдаём обратно: мак уже получил ответ
-        if (refuse && !answered) gen?.let { write(Presentation.askRejected(it, a)) }
+        if (refuse && !cur.sent) gen?.let { write(Presentation.askRejected(it, cur.ask)) }
     }
 
     private fun send(line: String) = write(line)
@@ -237,19 +285,29 @@ class PresentStream(
     override fun close() {
         if (closing) return
         closing = true
-        writer.shutdown() // уже поставленные кадры уйдут, новые — нет
+        val unanswered = synchronized(askLock) {
+            val prev = _askState.value
+            _askState.value = null
+            _ask.value = null
+            _sent.value = false
+            prev?.takeIf { !it.sent }?.ask
+        }
+        writer.shutdown() // уже поставленные кадры (в т.ч. ask.resolve) дойдут, новые — нет
         thread(name = "present-close", isDaemon = true) {
+            runCatching { writer.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS) }
             leading = false
             val g = gen
             val o = out
-            if (g != null && o != null) runCatching {
+            val needsLeadWithdrawal = synchronized(lock) { reported != emptyList<String>() }.also {
+                if (it) synchronized(lock) { reported = emptyList() }
+            }
+            if (g != null && o != null && (needsLeadWithdrawal || unanswered != null)) runCatching {
                 synchronized(o) {
-                    o.write((Presentation.leadReport(g, emptyList()) + "\n").toByteArray())
-                    _ask.value?.takeIf { !_sent.value }?.let { o.write((Presentation.askRejected(g, it) + "\n").toByteArray()) }
+                    if (needsLeadWithdrawal) o.write((Presentation.leadReport(g, emptyList()) + "\n").toByteArray())
+                    unanswered?.let { o.write((Presentation.askRejected(g, it) + "\n").toByteArray()) }
                     o.flush()
                 }
             }
-            _ask.value = null
             pages.takeDown()
             runCatching { channel?.close() }
             runCatching { conn?.close() }
@@ -279,6 +337,9 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
     private val _shown = MutableStateFlow<List<Shown>>(emptyList())
     /** Открытые страницы, последняя — сверху. */
     val shown: StateFlow<List<Shown>> = _shown
+    /** Верхняя видимая (не скрытая) страница поверх терминала; null — терминал открыт (iOS `PanePages.covering`). */
+    fun covering(list: List<Shown> = _shown.value): Shown? = list.lastOrNull { !it.state.hidden }
+    val hasCovering: Boolean get() = covering() != null
     private val _commands = MutableSharedFlow<Presentation.PageCommand>(extraBufferCapacity = 16)
     val commands: SharedFlow<Presentation.PageCommand> = _commands
     private val lock = Object()

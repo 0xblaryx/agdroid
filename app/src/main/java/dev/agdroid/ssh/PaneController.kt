@@ -60,6 +60,11 @@ class PaneController(
     private val viewer = java.util.UUID.randomUUID().toString()
     @Volatile var presenceOk = false
         private set
+    private val _presence = MutableStateFlow(false)
+    /** Подтверждена ли аренда `question presence` на маке (реактивный поток для UI и проверок). */
+    val presence: StateFlow<Boolean> = _presence
+    /** true после [close]: контроллер больше не должен пропускать команды или ввод. */
+    val isClosed: Boolean get() = closing
     /** Сетка хоста, которую держит терминал; null — терминал по размеру телефона. */
     @Volatile private var fixed: Pair<Int, Int>? = null
     @Volatile private var phoneSize = false
@@ -111,19 +116,24 @@ class PaneController(
     /** Перед Ctrl+L агенту: он может напечатать весь разговор заново. Не из главного потока. */
     @Volatile var onRedraw: (() -> Unit)? = null
 
+    /** Монотонный счётчик реально принятых к отправке в PTY записей (для проверки, что вставка не была отброшена). */
+    private val acceptedWrites = java.util.concurrent.atomic.AtomicLong(0)
+    val writeCount: Long get() = acceptedWrites.get()
+
     override fun write(data: ByteArray, offset: Int, count: Int) {
-        if (_state.value != Phase.Live) return // ввод не-лидера демон всё равно выбросит
-        if (!presenceOk) return
+        if (closing || _state.value != Phase.Live || !presenceOk) return // ввод не-лидера демон всё равно выбросит
+        val s = session ?: return
         val bytes = data.copyOfRange(offset, offset + count)
-        writeRaw(bytes)
+        acceptedWrites.incrementAndGet()
+        writeRaw(bytes, s)
         onTyped?.invoke(bytes)
     }
 
     /** Сеть только не из главного потока (Android запрещает): ввод идёт через свою очередь. */
     private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "pane-writer").apply { isDaemon = true } }
 
-    private fun writeRaw(bytes: ByteArray) {
-        val s = session ?: return
+    private fun writeRaw(bytes: ByteArray, target: Session? = session) {
+        val s = target ?: return
         writer.execute {
             runCatching { synchronized(s) { s.stdin.write(bytes); s.stdin.flush() } }
                 .onFailure { System.err.println("agdroid: ввод не ушёл: $it") } // без android.util.Log: класс гоняется в JVM-тестах
@@ -143,6 +153,8 @@ class PaneController(
     override fun close() {
         if (closing) return
         closing = true
+        presenceOk = false
+        _presence.value = false
         val s = session
         thread(name = "pane-close") {
             runCatching { s?.close() }
@@ -159,7 +171,9 @@ class PaneController(
 
     private fun renewPresence() {
         // как iOS (QuestionPresence/PaneSession.acknowledged): ввод открыт, пока последний ответ мака держит метку
-        presenceOk = runCatching { connection().questionPresence(pane.identity, viewer) }.getOrDefault(false)
+        val ok = runCatching { connection().questionPresence(pane.identity, viewer) }.getOrDefault(false)
+        presenceOk = ok
+        _presence.value = ok
     }
 
     /** Агент в панели сейчас: подсказка из каталога или первая программа переднего плана на маке. */

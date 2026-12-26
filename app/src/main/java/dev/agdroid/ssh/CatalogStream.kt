@@ -44,7 +44,35 @@ class CatalogStream(
         val status: Status = Status.Connecting, val rows: List<SessionRow> = emptyList(), val fresh: Boolean = false,
         val windows: List<Pair<MacFeed.Window, CatalogSnapshot>> = emptyList(), val checkedClose: Boolean = false,
         val refused: List<Pair<MacFeed.Window, UiText>> = emptyList(), val loading: Boolean = false,
-    )
+    ) {
+        /** Свежий ли каталог конкретного окна мака (iOS `PaneView.catalogFresh`): команды без него не запускаются. */
+        fun isWindowFresh(window: String?): Boolean =
+            window != null && status == Status.Live && fresh && windows.any { it.first.id.equals(window, ignoreCase = true) }
+
+        /** Актуальная строка сессии из каталога окна (нужна, если мак разделил одиночную сессию уже после открытия). */
+        fun liveSession(window: String?, sessionId: String): dev.agdroid.core.CatalogSession? = windows
+            .firstOrNull { window != null && it.first.id.equals(window, ignoreCase = true) }
+            ?.second?.workspaces?.asSequence()?.flatMap { it.sessions.asSequence() }
+            ?.firstOrNull { it.id.equals(sessionId, ignoreCase = true) }
+
+        /** Свежий ли каталог окна и жива ли в нём конкретная панель [paneId] (иначе команда могла бы уйти в оставшуюся половину). */
+        fun hasLivePane(window: String?, sessionId: String, paneId: String): Boolean =
+            commandPaneTarget(window, sessionId, paneId) != null
+
+        /**
+         * По одному снимку каталога проверяет свежесть окна и живость [paneId], возвращая аргумент `--pane-id`
+         * (null для одиночной сессии, [paneId] для разделённой) или null, если окно не свежее либо панель уже ушла.
+         */
+        fun commandPaneTarget(window: String?, sessionId: String, paneId: String): CommandTarget? {
+            if (!isWindowFresh(window)) return null
+            val live = liveSession(window, sessionId) ?: return null
+            if (live.panes.none { it.identity.equals(paneId, ignoreCase = true) && it.held != true }) return null
+            return CommandTarget(paneArg = paneId.takeIf { live.panes.size > 1 })
+        }
+    }
+
+    /** Результат единой проверки снимка каталога для `keymap run`: [paneArg] — значение `--pane-id` или null для одиночной панели. */
+    data class CommandTarget(val paneArg: String?)
 
     private val _state = MutableStateFlow(State())
     val state: StateFlow<State> = _state

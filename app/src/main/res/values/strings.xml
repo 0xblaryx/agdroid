@@ -254,6 +254,7 @@
     <string name="pane_top">Top</string>
     <string name="pane_bottom">Bottom</string>
     <string name="pane_stopped">%1$s · stopped</string>
+    <string name="ask_pane_side">%1$s pane</string>
     <string name="new_session">New session</string>
     <string name="new_session_create">Create session</string>
     <string name="new_session_workspace">New workspace</string>

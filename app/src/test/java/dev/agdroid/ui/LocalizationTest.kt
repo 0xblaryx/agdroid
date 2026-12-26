@@ -66,6 +66,19 @@ class LocalizationTest {
         assertEquals("timeout", UiText.raw("timeout").get(c))
     }
 
+    @Test fun askSideLabelInEnglish() {
+        val split = CatalogSession("S", "split", axis = "vertical", panes = listOf(CatalogPane("A", "a"), CatalogPane("B", "b")))
+        val horiz = CatalogSession("H", "split", axis = "horizontal", panes = listOf(CatalogPane("A", "a"), CatalogPane("B", "b")))
+        var left: String? = null
+        var bottom: String? = null
+        rule.setContent {
+            left = askSideLabel(split, "A")
+            bottom = askSideLabel(horiz, "B")
+        }
+        assertEquals("Left pane", left)
+        assertEquals("Bottom pane", bottom)
+    }
+
     @Test fun everyStringHasRussian() {
         fun names(path: String): Set<String> {
             val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(File(path))

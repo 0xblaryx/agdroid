@@ -253,6 +253,7 @@
     <string name="pane_top">Верхняя</string>
     <string name="pane_bottom">Нижняя</string>
     <string name="pane_stopped">%1$s · остановлена</string>
+    <string name="ask_pane_side">%1$s панель</string>
     <string name="new_session">Новая сессия</string>
     <string name="new_session_create">Создать сессию</string>
     <string name="new_session_workspace">Новая папка</string>

@@ -276,11 +276,23 @@ fun PageWeb(
     barsHidden: Boolean = false,
     /** Системное «назад» сначала листает историю страницы (iOS #1399); у страницы панели и скрытой — нет: список и терминал над ней. */
     takesBack: Boolean = true,
+    /** Верхняя интерактивная страница поверх терминала (или самостоятельный экран страницы); false глушит жесты и «Назад». */
+    interactive: Boolean = true,
+    /** Включает боковой свайп по странице (переключение половин разделения и история WebView). */
+    swipeEnabled: Boolean = takesBack,
+    /** В разделённой сессии есть живая половина слева/сверху (`step = -1`) или справа/снизу (`step = +1`). */
+    canSwitchPrev: Boolean = false,
+    canSwitchNext: Boolean = false,
+    onSwitchPane: ((Int) -> Unit)? = null,
+    /** Тестовый перехватчик проверки горизонтальной прокрутки; null — штатный [WebViewScrollProbe]. */
+    scrollProbe: HorizontalScrollProbe? = null,
 ) {
-    if (page.source is PageSource.Pdf) return PdfPages(page.source.path, fetch, modifier, onLoad)
+    if (page.source is PageSource.Pdf) return PdfPages(page.source.path, fetch, modifier, onLoad,
+        swipeEnabled = interactive && swipeEnabled, canSwitchPrev = canSwitchPrev, canSwitchNext = canSwitchNext, onSwitchPane = onSwitchPane)
     if (page.source is PageSource.Text) {
         val t = remember(page.page) { TextController(log = false, follow = false, path = page.source.path) }
-        return TextPageView(page, fetch, null, t, modifier, onLoad = onLoad)
+        return TextPageView(page, fetch, null, t, modifier, onLoad = onLoad,
+            interactive = interactive, swipeEnabled = swipeEnabled, canSwitchPrev = canSwitchPrev, canSwitchNext = canSwitchNext, onSwitchPane = onSwitchPane)
     }
     val ctx = LocalContext.current
     val colors = pageColors()
@@ -291,7 +303,7 @@ fun PageWeb(
     var canBack by remember { mutableStateOf(false) }
     var canForward by remember { mutableStateOf(false) }
     // включён только пока есть куда листать: иначе predictive back показал бы уход со страницы, а не случилось бы ничего
-    androidx.activity.compose.BackHandler(enabled = takesBack && canBack) { web?.goBack() }
+    androidx.activity.compose.BackHandler(enabled = interactive && takesBack && canBack) { web?.goBack() }
     val origin = PageOrigin.host(page.page)
     val firstHost = (page.source as? PageSource.Url)?.let { Uri.parse(it.url).host }
     val assets = remember { { name: String -> ctx.assets.open(name).bufferedReader().use { it.readText() } } }
@@ -322,10 +334,28 @@ fun PageWeb(
     }
 
     val bars = rememberUpdatedState(onBars)
+    val interactiveState = rememberUpdatedState(interactive)
+    val swipeEnabledState = rememberUpdatedState(swipeEnabled)
+    val canSwitchPrevState = rememberUpdatedState(canSwitchPrev && onSwitchPane != null)
+    val canSwitchNextState = rememberUpdatedState(canSwitchNext && onSwitchPane != null)
+    val switchPaneState = rememberUpdatedState(onSwitchPane)
+    val probeOverride = rememberUpdatedState(scrollProbe)
+    fun performSwipe(action: dev.agdroid.core.PageSwipe.Action, w: WebView?) = when (action) {
+        dev.agdroid.core.PageSwipe.Action.SWITCH_PREV -> switchPaneState.value?.invoke(-1)
+        dev.agdroid.core.PageSwipe.Action.SWITCH_NEXT -> switchPaneState.value?.invoke(1)
+        dev.agdroid.core.PageSwipe.Action.HISTORY_BACK -> if (w?.canGoBack() == true) w.goBack() else Unit
+        dev.agdroid.core.PageSwipe.Action.HISTORY_FORWARD -> if (w?.canGoForward() == true) w.goForward() else Unit
+    }
+    val surfaceCapabilities = dev.agdroid.core.PageSwipe.Capabilities(
+        canSwitchPrev = canSwitchPrev && onSwitchPane != null,
+        canSwitchNext = canSwitchNext && onSwitchPane != null,
+        canGoBack = canBack,
+        canGoForward = canForward,
+    )
     Column(modifier.fillMaxSize()) {
         Box(Modifier.weight(1f).fillMaxWidth().background(Color(android.graphics.Color.parseColor(colors.background)))) {
             AndroidView(modifier = Modifier.fillMaxSize().testTag("page-web"), factory = { c ->
-                WebView(c).apply {
+                SwipeWebView(c).apply {
                     PageProfiles.attach(this, page.page, page.persistent)
                     val scroll = dev.agdroid.core.ScrollBars((24 * c.resources.displayMetrics.density).toInt())
                     var told = false
@@ -346,7 +376,23 @@ fun PageWeb(
                     val taps = if (page.source !is PageSource.Image) null else android.view.GestureDetector(c, object : android.view.GestureDetector.SimpleOnGestureListener() {
                         override fun onSingleTapConfirmed(e: android.view.MotionEvent): Boolean { if (bars.value != null) tell(scroll.toggle()); return false }
                     })
-                    setOnTouchListener { _, e ->
+                    val swipeHandler = PageSwipeTouchHandler(
+                        isInteractive = { interactiveState.value && swipeEnabledState.value },
+                        capabilities = {
+                            dev.agdroid.core.PageSwipe.Capabilities(
+                                canSwitchPrev = canSwitchPrevState.value,
+                                canSwitchNext = canSwitchNextState.value,
+                                canGoBack = canGoBack(),
+                                canGoForward = canGoForward(),
+                            )
+                        },
+                        scrollProbe = probeOverride.value ?: WebViewScrollProbe(this),
+                        onCancelUnderlying = { cancel -> taps?.onTouchEvent(cancel); onTouchEvent(cancel) },
+                        onAction = { action -> performSwipe(action, this) },
+                    )
+                    onHorizontalOverscroll = swipeHandler::onHorizontalOverscroll
+                    setOnTouchListener { v, e ->
+                        if (!interactiveState.value) return@setOnTouchListener true
                         when (e.actionMasked) {
                             android.view.MotionEvent.ACTION_DOWN -> touching = true
                             android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
@@ -354,6 +400,7 @@ fun PageWeb(
                                 if (bars.value != null) tell(scroll.hidden)
                             }
                         }
+                        if (swipeHandler.onTouch(v, e)) return@setOnTouchListener true
                         taps?.onTouchEvent(e); false
                     }
                     // свой JS у markdown и текста (рендер и прокрутка), у HTML и ссылки — по флагу страницы, у документа — никогда
@@ -472,14 +519,20 @@ fun PageWeb(
                 }
             }, onRelease = { it.destroy(); if (!page.persistent && !stillOpen()) PageProfiles.drop(page.page) })
             if (error != null) {
-                Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(24.dp).testTag("page-error"),
+                Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
+                    .pageSwipeSurface(enabled = interactive && swipeEnabled, capabilities = surfaceCapabilities, onAction = { performSwipe(it, web) })
+                    .padding(24.dp).testTag("page-error"),
                     verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(stringResource(R.string.page_load_failed), style = MaterialTheme.typography.titleMedium)
                     Text(error.orEmpty(), Modifier.padding(top = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Button(onClick = { error = null; control.reloadOriginal() }, Modifier.padding(top = 16.dp)) { Text(stringResource(R.string.page_reload)) }
+                    Button(onClick = { error = null; control.reloadOriginal() }, modifier = Modifier.padding(top = 16.dp), enabled = interactive) { Text(stringResource(R.string.page_reload)) }
                 }
             } else if (loading) {
-                CircularProgressIndicator(Modifier.align(Alignment.Center).testTag("page-loading"))
+                Box(Modifier.fillMaxSize()
+                    .pageSwipeSurface(enabled = interactive && swipeEnabled, capabilities = surfaceCapabilities, onAction = { performSwipe(it, web) })
+                    .testTag("page-loading"), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
             }
         }
         if (showNavigation && (page.source !is PageSource.Markdown || links != null) && !barsHidden) {
@@ -576,7 +629,16 @@ class PdfDoc(private val file: java.io.File) : AutoCloseable {
 
 /** PDF без WebView (он PDF не показывает): байты по каналу → PdfRenderer; страницы рисуются по мере прокрутки. */
 @Composable
-private fun PdfPages(path: String, fetch: (String) -> PageServeClient.Response, modifier: Modifier, onLoad: (WebLoad, String?) -> Unit) {
+private fun PdfPages(
+    path: String,
+    fetch: (String) -> PageServeClient.Response,
+    modifier: Modifier,
+    onLoad: (WebLoad, String?) -> Unit,
+    swipeEnabled: Boolean = false,
+    canSwitchPrev: Boolean = false,
+    canSwitchNext: Boolean = false,
+    onSwitchPane: ((Int) -> Unit)? = null,
+) {
     val ctx = LocalContext.current
     var doc by remember { mutableStateOf<PdfDoc?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -598,7 +660,15 @@ private fun PdfPages(path: String, fetch: (String) -> PageServeClient.Response, 
         }
     }
     val width = ctx.resources.displayMetrics.widthPixels
-    Box(modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer).testTag("page-pdf")) {
+    val pdfCaps = dev.agdroid.core.PageSwipe.Capabilities(
+        canSwitchPrev = canSwitchPrev && onSwitchPane != null,
+        canSwitchNext = canSwitchNext && onSwitchPane != null,
+    )
+    Box(modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer)
+        .pageSwipeSurface(enabled = swipeEnabled, capabilities = pdfCaps, onAction = { a ->
+            if (a == dev.agdroid.core.PageSwipe.Action.SWITCH_PREV) onSwitchPane?.invoke(-1)
+            else if (a == dev.agdroid.core.PageSwipe.Action.SWITCH_NEXT) onSwitchPane?.invoke(1)
+        }).testTag("page-pdf")) {
         val d = doc
         when {
             error != null -> Text(stringResource(R.string.page_load_failed) + "\n" + error, Modifier.align(Alignment.Center).padding(24.dp))
