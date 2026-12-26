@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -52,7 +54,10 @@ class PaneOverlayTest {
         runBlocking { withTimeout(5000) { stream.link.first { it == PresentStream.Link.LIVE } } }
         stream.setLeading(true)
         mac.awaitPresent { it.contains("lead.report") && it.contains(pane) }
-        rule.setContent { MaterialTheme(colorScheme = darkColorScheme()) { Box(Modifier.fillMaxSize()) { PaneOverlay(stream.pages) }; AskDialog(stream) } }
+        rule.setContent {
+            val look by stream.look.collectAsState()
+            MaterialTheme(colorScheme = darkColorScheme()) { Box(Modifier.fillMaxSize()) { PaneOverlay(stream.pages, hostLook = look) }; AskDialog(stream) }
+        }
     }
 
     private fun waitTag(tag: String) = rule.waitUntil(5000) { rule.onAllNodes(hasTestTag(tag)).fetchSemanticsNodes().isNotEmpty() }
@@ -163,5 +168,33 @@ class PaneOverlayTest {
         waitTag("ask")
         rule.mainClock.advanceTimeBy(1000)
         waitGone("ask")
+    }
+
+    @Test fun appearanceFramePropagatesHostLookIntoPaneOverlayWebView() {
+        var root: android.view.View? = null
+        stream = PresentStream({ HostConnection.open("127.0.0.1", mac.port, "me", HostCheck.Pinned(mac.hostKeyLine), HostConnection.Auth.Key(phone)) }, "S", pane, backoffMs = { 50 })
+        stream.start()
+        runBlocking { withTimeout(5000) { stream.link.first { it == PresentStream.Link.LIVE } } }
+        stream.setLeading(true)
+        mac.awaitPresent { it.contains("lead.report") && it.contains(pane) }
+        rule.setContent {
+            root = androidx.compose.ui.platform.LocalView.current
+            val look by stream.look.collectAsState()
+            MaterialTheme(colorScheme = Palettes.light) { Box(Modifier.fillMaxSize()) { PaneOverlay(stream.pages, hostLook = look) } }
+        }
+        send("appearance", """"appearance":{"background":"#1e1e2e","foreground":"#cdd6f4","palette":["#45475a","#f38ba8"]}""")
+        openUrlPage()
+        waitTag("pane-page")
+        fun find(v: android.view.View): android.webkit.WebView? = v as? android.webkit.WebView
+            ?: (v as? android.view.ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { find(g.getChildAt(it)) } }
+        rule.waitUntil(5000) {
+            val w = find(root!!.rootView)
+            w != null && org.robolectric.Shadows.shadowOf(w).backgroundColor == android.graphics.Color.parseColor("#1e1e2e")
+        }
+        send("appearance", """"appearance":{"background":"#fdf6e3","foreground":"#24292f","palette":["#111111","#cf222e"]}""")
+        rule.waitUntil(5000) {
+            val w = find(root!!.rootView)
+            w != null && org.robolectric.Shadows.shadowOf(w).backgroundColor == android.graphics.Color.parseColor("#fdf6e3")
+        }
     }
 }

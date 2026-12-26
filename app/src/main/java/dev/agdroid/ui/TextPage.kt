@@ -3,6 +3,7 @@ package dev.agdroid.ui
 import android.annotation.SuppressLint
 import android.os.Handler
 import android.os.Looper
+import android.view.ContextThemeWrapper
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -42,6 +43,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,11 +60,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.agdroid.R
 import dev.agdroid.core.DiffPage
+import dev.agdroid.core.HostLook
 import dev.agdroid.core.JsonLines
 import dev.agdroid.core.LogReport
 import dev.agdroid.core.LogTail
 import dev.agdroid.core.PageSource
+import dev.agdroid.core.PageTheme
 import dev.agdroid.core.PresentationPage
+import java.util.concurrent.atomic.AtomicReference
 import dev.agdroid.core.TextPage
 import dev.agdroid.core.TextState
 import dev.agdroid.ssh.PageServeClient
@@ -280,9 +285,13 @@ fun TextPageView(
     modifier: Modifier = Modifier,
     active: Boolean = true,
     onLoad: (WebLoad, String?) -> Unit = { _, _ -> },
+    hostLook: HostLook? = null,
 ) {
     val src = page.source as PageSource.Text
-    val colors = pageColors()
+    val colors = pageColors(hostLook, page.backgroundColor)
+    val currentColors = remember { AtomicReference(colors) }
+    SideEffect { currentColors.set(colors) }
+    val lastApplied = remember { AtomicReference<PageColors?>(null) }
     val state by controller.state.collectAsState()
     val searchOpen by controller.searchOpen.collectAsState()
     val scope = rememberCoroutineScope()
@@ -294,27 +303,49 @@ fun TextPageView(
             onOpenSearch = { controller.searchOpen.value = true })
         Box(Modifier.weight(1f).fillMaxWidth().background(Color(android.graphics.Color.parseColor(colors.background)))) {
             AndroidView(modifier = Modifier.fillMaxSize().testTag("page-text"), factory = { c ->
-                WebView(c).apply {
+                val initial = currentColors.get()
+                WebView(ContextThemeWrapper(c, webThemeRes(initial.dark))).apply {
                     settings.javaScriptEnabled = true
                     settings.blockNetworkLoads = true
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
                     runCatching { settings.isAlgorithmicDarkeningAllowed = false }
-                    setBackgroundColor(android.graphics.Color.parseColor(colors.background))
+                    lastApplied.set(initial)
+                    setBackgroundColor(android.graphics.Color.parseColor(initial.background))
+                    applyWebColorScheme(this, initial.dark)
                     val main = Handler(Looper.getMainLooper())
                     addJavascriptInterface(object {
                         @JavascriptInterface fun scrolled(at: Boolean) { main.post { controller.scrolled(at) } }
                     }, "Agdroid")
                     webViewClient = object : WebViewClient() {
-                        override fun onPageFinished(view: WebView, url: String?) { controller.ready.complete(Unit) }
+                        override fun onPageFinished(view: WebView, url: String?) {
+                            val latest = currentColors.get()
+                            if (latest != initial) {
+                                view.setBackgroundColor(android.graphics.Color.parseColor(latest.background))
+                                if (latest.dark != initial.dark) applyWebColorScheme(view, latest.dark)
+                                view.evaluateJavascript(PageTheme.updateScript(latest.css(styled = true)), null)
+                            }
+                            controller.ready.complete(Unit)
+                        }
                     }
                     controller.ready = CompletableDeferred()
                     controller.web = this
-                    loadDataWithBaseURL("https://text.agterm-page.invalid/", textPageHtml(colors.css(styled = true)), "text/html", "utf-8", null)
+                    loadDataWithBaseURL("https://text.agterm-page.invalid/", textPageHtml(initial.css(styled = true)), "text/html", "utf-8", null)
                 }
             }, onRelease = { controller.web = null; it.destroy() })
             error?.let { Text(it, Modifier.align(Alignment.Center).padding(24.dp), color = MaterialTheme.colorScheme.error) }
         }
+    }
+
+    // живое обновление темы без перезагрузки текста, поиска и прокрутки
+    LaunchedEffect(controller, colors) {
+        val prev = lastApplied.getAndSet(colors)
+        if (prev == colors) return@LaunchedEffect
+        controller.web?.let { w ->
+            w.setBackgroundColor(android.graphics.Color.parseColor(colors.background))
+            if (prev?.dark != colors.dark) applyWebColorScheme(w, colors.dark)
+        }
+        controller.js(PageTheme.updateScript(colors.css(styled = true)))
     }
 
     // начальные перенос и слежение

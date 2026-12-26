@@ -96,26 +96,3 @@ object MarkdownPage {
         }
     }
 }
-
-/**
- * Тема страницы (04 §5.1): `<style id="agterm-theme">` с цветами телефона. color-scheme и color — только у
- * «оформленных» страниц (markdown и HTML-файл), у ссылок только переменные.
- */
-object PageTheme {
-    fun css(background: String, foreground: String, dark: Boolean, palette: List<String>, styled: Boolean): String {
-        val vars = buildString {
-            append("--agterm-background: $background; --agterm-foreground: $foreground;")
-            palette.forEachIndexed { i, c -> append(" --agterm-color-$i: $c;") }
-        }
-        val scheme = if (styled) "color-scheme: ${if (dark) "dark" else "light"}; color: $foreground; background-color: $background; " else ""
-        return ":where(html) { $scheme$vars }"
-    }
-
-    /** Палитра как у iPhone (`PhonePageTheme`): чёрный, red, green, yellow, blue, purple, cyan, gray, gray, те же 6, белый. */
-    fun palette(dark: Boolean): List<String> {
-        val six = if (dark) listOf("#ff453a", "#32d74b", "#ffd60a", "#0a84ff", "#bf5af2", "#64d2ff")
-                  else listOf("#ff3b30", "#34c759", "#ffcc00", "#007aff", "#af52de", "#32ade6")
-        val gray = if (dark) "#98989d" else "#8e8e93"
-        return listOf("#000000") + six + listOf(gray, gray) + six + listOf("#ffffff")
-    }
-}

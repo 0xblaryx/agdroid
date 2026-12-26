@@ -6,6 +6,10 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Fixed
+
+- Pages over a terminal now follow the Mac terminal's shared colors, 16-color palette and explicit page background (while standalone pages and sidebar panels keep the phone's colors), and update live on theme changes without reloading the page or losing open documents, form inputs, scroll position or history (as on the iPhone).
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

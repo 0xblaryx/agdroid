@@ -48,6 +48,7 @@ import dev.agdroid.core.FormDraft
 import dev.agdroid.core.answer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.setValue
+import dev.agdroid.core.HostLook
 import dev.agdroid.core.PageSource
 import dev.agdroid.ssh.PanePages
 import dev.agdroid.ssh.PresentStream
@@ -58,7 +59,7 @@ import kotlinx.coroutines.delay
  * Скрытая страница живёт дальше (WebView не пересоздаётся), а поверх терминала остаётся кнопка «показать».
  */
 @Composable
-fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars() }) {
+fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars() }, hostLook: HostLook? = null) {
     val shown by pages.shown.collectAsState()
     val hidden = remember { mutableStateMapOf<String, Boolean>() }
     val controls = remember { mutableMapOf<String, PageControl>() }
@@ -122,13 +123,13 @@ fun BoxScope.PaneOverlay(pages: PanePages, bars: PageBars = remember { PageBars(
                     }
                     ctl.reloadOriginal = { reloads[s.page.page] = (reloads[s.page.page] ?: 0) + 1 }
                     key(reloads[s.page.page]) { TextPageView(s.page, { path -> pages.fetch(s.page.page, path) },
-                        s.page.textLog?.let { { stamp -> pages.tail(s.page.page, stamp) } }, t, Modifier.weight(1f), active = !isHidden, onLoad = onLoad) }
+                        s.page.textLog?.let { { stamp -> pages.tail(s.page.page, stamp) } }, t, Modifier.weight(1f), active = !isHidden, onLoad = onLoad, hostLook = hostLook) }
                 } else {
                     // проброс: WebView видит ту же ссылку с портом телефона
                     val shownPage = if (fw != null) s.page.copy(source = PageSource.Url(fw.url)) else s.page
                     PageWeb(shownPage, { path -> pages.fetch(s.page.page, path) }, Modifier.weight(1f), showNavigation = false, control = ctl, onLoad = onLoad,
                         bridge = { request -> pages.bridge(s.page.page, request) },
-                        stillOpen = { pages.shown.value.any { it.page.page == s.page.page } }, onBars = { bars.hidden = it }, takesBack = !isHidden)
+                        stillOpen = { pages.shown.value.any { it.page.page == s.page.page } }, onBars = { bars.hidden = it }, takesBack = !isHidden, hostLook = hostLook)
                 }
             }
         }

@@ -32,4 +32,22 @@ class PageBridgeTest {
         assertEquals(PageBridge.Own.Reload(current = true), PageBridge.own(j("""{"cmd":"session.overlay.reload","args":{"current":true}}""")))
         assertEquals(PageBridge.Own.Navigate("back"), PageBridge.own(j("""{"cmd":"session.overlay.navigate","args":{"to":"back"}}""")))
     }
+
+    @Test fun noScriptPoliciesBlockForeignFormsAndFrames() {
+        val bridgedFilePolicy = PageBridge.noScriptPolicy("N1")
+        assertTrue(bridgedFilePolicy.contains("script-src 'nonce-N1'"))
+        assertTrue(bridgedFilePolicy.contains("form-action 'self'"))
+        assertTrue(bridgedFilePolicy.contains("frame-src 'self'"))
+
+        val plainFilePolicy = PageBridge.noScriptPolicy()
+        assertTrue(plainFilePolicy.contains("script-src 'none'"))
+        assertTrue(plainFilePolicy.contains("form-action 'self'"))
+        assertTrue(plainFilePolicy.contains("frame-src 'self'"))
+
+        val docPolicy = PageBridge.documentNoScriptPolicy()
+        assertTrue(docPolicy.contains("default-src 'none'"))
+        assertTrue(docPolicy.contains("script-src 'none'"))
+        assertTrue(docPolicy.contains("frame-src 'none'"))
+        assertTrue(docPolicy.contains("form-action 'none'"))
+    }
 }

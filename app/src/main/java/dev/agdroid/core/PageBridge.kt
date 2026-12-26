@@ -63,11 +63,22 @@ object PageBridge {
     }.toString()
 
     /**
-     * Страница без `--js`: WebView не умеет пускать скрипт отдельно от страницы, как мир WebKit на iPhone, поэтому
-     * JavaScript включён, а политика пускает только наши скрипты с [nonce]. `frame-src 'self'`: чужой фрейм политику не
-     * наследует и запустил бы свои скрипты; фреймы своего origin получают ту же политику.
+     * Страница без `--js` с мостом: WebView не умеет пускать скрипт отдельно от страницы, как мир WebKit на iPhone,
+     * поэтому JavaScript включён, а политика пускает только наши скрипты с [nonce]. `frame-src 'self'`: чужой фрейм
+     * политику не наследует и запустил бы свои скрипты; `form-action 'self'`: POST-форма не может увести на чужой хост
+     * мимо `shouldOverrideUrlLoading`.
      */
-    fun noScriptPolicy(nonce: String) = "script-src 'nonce-$nonce'; object-src 'none'; frame-src 'self'"
+    fun noScriptPolicy(nonce: String) = "script-src 'nonce-$nonce'; object-src 'none'; frame-src 'self'; form-action 'self'"
+
+    /** Страница без `--js` и без моста: скрипты автора запрещены полностью (`script-src 'none'`). */
+    fun noScriptPolicy() = "script-src 'none'; object-src 'none'; frame-src 'self'; form-action 'self'"
+
+    /**
+     * Политика для `PageSource.Document` (отдаётся HTTP-заголовком ответа независимо от разбора HTML):
+     * запрещает сеть, любые скрипты, фреймы и отправку форм, оставляя встроенные стили и data-картинки/шрифты.
+     */
+    fun documentNoScriptPolicy() =
+        "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; script-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'"
 
     /**
      * Скрипт моста: адаптер `data-agterm` (iOS `adapterScript`, дословно по поведению) и с [javascript] —
