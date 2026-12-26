@@ -51,11 +51,76 @@ data class PairingCode(
             return PairingCode(host, port, user, fps, seed, confirm)
         }
 
-        private fun isDialable(h: String): Boolean {
-            if (h.contains(':')) return h.all { it.isLetterOrDigit() || it == ':' || it == '.' } // IPv6
-            if (h.isEmpty() || h.length > 253) return false
-            return h.trimEnd('.').split('.').all { label ->
-                label.length in 1..63 && label.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' }
+        /**
+         * Проверяет, что [address] — один IPv4/IPv6-литерал или ASCII DNS-имя без DNS-запросов
+         * (agtermCore `PairingCode.isDialable`, :57-66).
+         */
+        fun isDialable(address: String): Boolean {
+            if (address.isEmpty()) return false
+            if (isIpv4(address) || isIpv6(address)) return true
+            if (':' in address || address.length > 253) return false
+            // в отличие от PairingCode.swift (где inet_pton падает и строка уходит в DNS), чисто числовые
+            // dotted-строки вроде 256.0.0.1, 01.2.3.4 и 1.2.3 отсекаем как битые IPv4-литералы
+            if (address.all { it in '0'..'9' || it == '.' }) return false
+            return address.split('.').all { label ->
+                label.length in 1..63 && label.first() != '-' && label.last() != '-' &&
+                    label.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' }
+            }
+        }
+
+        private fun isIpv4(s: String): Boolean {
+            val parts = s.split('.')
+            if (parts.size != 4) return false
+            return parts.all { p ->
+                p.length in 1..3 && p.all { it in '0'..'9' } && (p.length == 1 || p[0] != '0') && p.toInt() in 0..255
+            }
+        }
+
+        private fun isIpv6(s: String): Boolean {
+            if (':' !in s || s.length > 45) return false
+            // не принимаем скобки, zone id (%eth0) и тройные двоеточия
+            if (s.contains(":::")) return false
+            val halves = s.split("::")
+            if (halves.size > 2) return false
+            val compressed = halves.size == 2
+            val left = if (halves[0].isEmpty()) emptyList() else halves[0].split(':')
+            val rightRaw = if (compressed && halves[1].isNotEmpty()) halves[1].split(':') else emptyList()
+            // одиночное ':' в начале или конце без '::' недопустимо
+            if (!compressed && (left.first().isEmpty() || left.last().isEmpty())) return false
+            if (compressed && ((halves[0].isNotEmpty() && left.any { it.isEmpty() }) || (halves[1].isNotEmpty() && rightRaw.any { it.isEmpty() }))) return false
+
+            fun validHex(g: String) = g.length in 1..4 && g.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+
+            var groups = 0
+            // встроенный IPv4 допустим только в последних 32 битах (никогда до '::')
+            if (compressed) {
+                for (part in left) {
+                    if (!validHex(part)) return false
+                    groups += 1
+                }
+                for (i in rightRaw.indices) {
+                    val part = rightRaw[i]
+                    if ('.' in part) {
+                        if (i != rightRaw.lastIndex || !isIpv4(part)) return false
+                        groups += 2
+                    } else {
+                        if (!validHex(part)) return false
+                        groups += 1
+                    }
+                }
+                return groups < 8
+            } else {
+                for (i in left.indices) {
+                    val part = left[i]
+                    if ('.' in part) {
+                        if (i != left.lastIndex || !isIpv4(part)) return false
+                        groups += 2
+                    } else {
+                        if (!validHex(part)) return false
+                        groups += 1
+                    }
+                }
+                return groups == 8
             }
         }
     }

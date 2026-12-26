@@ -40,16 +40,24 @@ object DeviceKey {
 
     private fun keyStore(): KeyStore = KeyStore.getInstance(PROVIDER).apply { load(null) }
 
-    fun exists(): Boolean = keyStore().containsAlias(ALIAS)
+    fun exists(): Boolean = exists(ALIAS)
+
+    internal fun exists(alias: String): Boolean = keyStore().containsAlias(alias)
 
     /** Новый ключ вместо прежнего: сопряжение, когда этим ключом не сопряжён ни один хост. */
-    fun renew(): String {
-        runCatching { keyStore().deleteEntry(ALIAS) }
-        return ensure()
+    fun renew(): String = renew(ALIAS)
+
+    internal fun renew(alias: String): String {
+        runCatching { keyStore().deleteEntry(alias) }
+        return ensure(alias)
     }
 
     /** Создаёт ключ, если его ещё нет. Без блокировки экрана Android такой ключ не создаёт: [NoScreenLock]. */
-    fun ensure(): String = if (exists()) "есть" else generate(ALIAS)
+    fun ensure(): String = ensure(ALIAS)
+
+    internal fun ensure(alias: String): String = if (exists(alias)) "есть" else generate(alias)
+
+    internal fun delete(alias: String) { runCatching { keyStore().deleteEntry(alias) } }
 
     /** Создаёт ключ под [alias]; отдельное имя нужно тестам на устройстве, чтобы не тронуть ключ сопряжения. */
     internal fun generate(alias: String): String {
@@ -80,9 +88,22 @@ object DeviceKey {
     private fun privateKey(alias: String): PrivateKey = keyStore().getKey(alias, null) as PrivateKey
 
     /** Строка для authorized_keys: `ecdsa-sha2-nistp256 <base64> <comment>`. */
-    fun openSshLine(comment: String): String {
-        val blob = ECDSASHA2NISTP256Verify.get().encodePublicKey(publicKey(ALIAS))
+    fun openSshLine(comment: String): String = openSshLine(comment, ALIAS)
+
+    internal fun openSshLine(comment: String, alias: String): String {
+        val blob = ECDSASHA2NISTP256Verify.get().encodePublicKey(publicKey(alias))
         return "ecdsa-sha2-nistp256 " + Base64.encodeToString(blob, Base64.NO_WRAP) + " " + comment
+    }
+
+    /**
+     * Пробная подпись ключом до траты одноразового кода сопряжения (iOS `Pairing.start` -> `keys.signingKey()`):
+     * требует активного переднего плана (установленного `gate.hasAsker()`), подтверждает биометрией и проверяет,
+     * что Keystore действительно подписывает этим ключом.
+     */
+    fun verifySigning(abort: AbortHandle? = null) = verifySigning(ALIAS, gate, abort)
+
+    internal fun verifySigning(alias: String, gate: PresenceGate = this.gate, abort: AbortHandle? = null) {
+        signWithPresence(alias, gate, "agdroid-pairing-probe".toByteArray(), requireForeground = true, interactive = true, abort = abort)
     }
 
     /** Вход ключом, которым сопряжён [host]. */
@@ -91,35 +112,93 @@ object DeviceKey {
     /** Подпись для SSH: sshlib упакует подпись Keystore в формат `ecdsa-sha2-nistp256`. */
     fun auth(presence: Boolean = true) = HostConnection.Auth.Signer(signatureProxy(presence))
 
-    private fun signatureProxy(presence: Boolean): SignatureProxy {
-        val alias = if (presence) ALIAS else LEGACY
+    internal fun auth(alias: String, gate: PresenceGate = this.gate) =
+        HostConnection.Auth.Signer(signatureProxy(presence = true, alias = alias, gate = gate, interactive = true))
+
+    /**
+     * Неинтерактивная подпись для ограниченного по времени 10-секундного входа своим ключом при сопряжении:
+     * никогда не открывает системный PIN-диалог внутри сетевого бюджета — при истёкшем окне или отказе Keystore
+     * бросает [PresenceNeeded], чтобы сопряжение вернулось к preflight вне сетевого дедлайна.
+     */
+    fun authNonInteractive() = authNonInteractive(ALIAS, gate)
+
+    internal fun authNonInteractive(alias: String, gate: PresenceGate = this.gate) =
+        HostConnection.Auth.Signer(signatureProxy(presence = true, alias = alias, gate = gate, interactive = false))
+
+    private fun signatureProxy(
+        presence: Boolean,
+        alias: String = if (presence) ALIAS else LEGACY,
+        gate: PresenceGate = this.gate,
+        interactive: Boolean = true,
+    ): SignatureProxy {
         return object : SignatureProxy(publicKey(alias)) {
             override fun sign(message: ByteArray, hashAlgorithm: String): ByteArray {
-                fun once() = ECDSASHA2NISTP256Verify.get().generateSignature(message, privateKey(alias), null)
-                if (!presence) return once()
-                // подключение из приложения (окно спросить есть) — как на iPhone, своё подтверждение раз в 5 минут,
-                // разблокировка экрана не в счёт; фоновое наблюдение за уведомлениями спросить не может и идёт по Keystore
-                if (gate.asker != null && !gate.fresh()) {
-                    if (Looper.myLooper() == Looper.getMainLooper() || !gate.await()) throw PresenceNeeded()
-                }
-                return try { once() } catch (e: Exception) {
-                    when {
-                        e.caused<KeyPermanentlyInvalidatedException>() -> throw PresenceNeeded(invalidated = true)
-                        // экран заблокирован: Keystore отвечает «device locked», спросить сейчас всё равно негде
-                        e.caused<UserNotAuthenticatedException>() || e.caused<android.security.KeyStoreException>() -> {
-                            // главный поток ответа не дождётся: окно показывает он же
-                            if (Looper.myLooper() == Looper.getMainLooper() || !gate.await()) throw PresenceNeeded()
-                            try { once() } catch (e: Exception) {
-                                // подтвердили, а Keystore всё равно не подписывает: новое окно не поможет, не спрашивать по кругу
-                                if (e.caused<UserNotAuthenticatedException>() || e.caused<android.security.KeyStoreException>()) {
-                                    gate.quiet()
-                                    throw PresenceNeeded(refused = true)
-                                } else throw e
-                            }
-                        }
-                        else -> throw e
+                if (!presence) return ECDSASHA2NISTP256Verify.get().generateSignature(message, privateKey(alias), null)
+                return signWithPresence(alias, gate, message, requireForeground = !interactive, interactive = interactive, abort = null)
+            }
+        }
+    }
+
+    private fun signWithPresence(
+        alias: String,
+        gate: PresenceGate,
+        message: ByteArray,
+        requireForeground: Boolean,
+        interactive: Boolean,
+        abort: AbortHandle?,
+    ): ByteArray = signWithPresence(
+        gate = gate,
+        requireForeground = requireForeground,
+        interactive = interactive,
+        abort = abort,
+        isMainThread = { Looper.myLooper() == Looper.getMainLooper() },
+        once = { ECDSASHA2NISTP256Verify.get().generateSignature(message, privateKey(alias), null) },
+    )
+
+    @androidx.annotation.VisibleForTesting
+    internal fun signWithPresence(
+        gate: PresenceGate,
+        requireForeground: Boolean,
+        interactive: Boolean,
+        abort: AbortHandle?,
+        isMainThread: () -> Boolean,
+        once: () -> ByteArray,
+    ): ByteArray {
+        // подключение из приложения (окно спросить есть) — как на iPhone, своё подтверждение раз в 5 минут,
+        // разблокировка экрана не в счёт; фоновое наблюдение за уведомлениями спросить не может и идёт по Keystore.
+        // При сопряжении (requireForeground = true) передний план обязателен всегда, даже при свежем окне.
+        if (requireForeground && !gate.hasAsker()) throw PresenceNeeded()
+        if (!gate.fresh()) {
+            if (!interactive) throw PresenceNeeded()
+            if (requireForeground) {
+                if (isMainThread() || !gate.await(abort)) throw PresenceNeeded()
+            } else if (gate.hasAsker()) {
+                if (isMainThread() || !gate.await(abort)) throw PresenceNeeded()
+            }
+        }
+        val observedGen = gate.grantGeneration()
+        return try { once() } catch (e: Exception) {
+            when {
+                e.caused<KeyPermanentlyInvalidatedException>() -> throw PresenceNeeded(invalidated = true)
+                // экран заблокирован: Keystore отвечает «device locked», спросить сейчас всё равно негде
+                e.caused<UserNotAuthenticatedException>() || e.caused<android.security.KeyStoreException>() -> {
+                    if (!interactive) {
+                        // сбрасываем только тот грант, с которым шла эта подпись: более свежий грант B не трогаем
+                        gate.expireGrant(observedGen)
+                        throw PresenceNeeded()
+                    }
+                    // главный поток ответа не дождётся: окно показывает он же
+                    if (isMainThread() || !gate.await(abort)) throw PresenceNeeded()
+                    val retryGen = gate.grantGeneration()
+                    try { once() } catch (e: Exception) {
+                        // подтвердили, а Keystore всё равно не подписывает: приглушаем только своё поколение гранта
+                        if (e.caused<UserNotAuthenticatedException>() || e.caused<android.security.KeyStoreException>()) {
+                            gate.quiet(retryGen)
+                            throw PresenceNeeded(refused = true)
+                        } else throw e
                     }
                 }
+                else -> throw e
             }
         }
     }

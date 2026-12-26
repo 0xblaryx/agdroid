@@ -32,8 +32,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
@@ -42,7 +40,6 @@ import androidx.compose.material.icons.outlined.BatteryAlert
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.LaptopMac
 import androidx.compose.material.icons.outlined.Notifications
-import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
@@ -50,7 +47,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.TopAppBar
@@ -100,7 +96,6 @@ import dev.agdroid.core.CatalogSession
 import dev.agdroid.core.SessionRow
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -116,17 +111,244 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.agdroid.core.PairingCode
 import dev.agdroid.core.Remote
 import dev.agdroid.hosts.Host
 import dev.agdroid.hosts.HostStore
-import dev.agdroid.hosts.Pairer
 import dev.agdroid.ssh.DeviceKey
 import kotlin.concurrent.thread
 
 class MainActivity : androidx.fragment.app.FragmentActivity() {
 
-    private lateinit var store: HostStore
+    @androidx.annotation.VisibleForTesting
+    internal data class PairingTestConfig(
+        val store: dev.agdroid.hosts.HostRegistry,
+        val key: dev.agdroid.hosts.PhoneKey,
+        val transport: dev.agdroid.hosts.PairingTransport,
+        val startOnAddHost: Boolean = true,
+    )
+
+    companion object {
+        @androidx.annotation.VisibleForTesting
+        internal var pairingTestConfig: PairingTestConfig? = null
+
+        @androidx.annotation.VisibleForTesting
+        internal var presencePrompt: ((
+            androidx.fragment.app.FragmentActivity,
+            androidx.biometric.BiometricPrompt.PromptInfo,
+            (Boolean) -> Unit,
+        ) -> Unit)? = null
+
+        /** Переопределение общего нативного слота BiometricPrompt для тестов AndroidX callback/cancel-сериализации. */
+        @androidx.annotation.VisibleForTesting
+        internal var nativePromptHostFactory: ((
+            androidx.fragment.app.FragmentActivity,
+            onResult: (Boolean) -> Unit,
+        ) -> NativePromptHost)? = null
+
+        /** Переопределение SDK-версии в тестах для проверки API 29 full-screen credential handoff. */
+        @androidx.annotation.VisibleForTesting
+        internal var apiLevel: Int = android.os.Build.VERSION.SDK_INT
+
+        private const val CREDENTIAL_REQUEST_BASE = 0x2900
+    }
+
+    /** Один на Activity слот системного окна (как один `BiometricViewModel` / `BiometricFragment` в AndroidX Biometric). */
+    internal interface NativePromptHost {
+        fun authenticate(info: androidx.biometric.BiometricPrompt.PromptInfo)
+        fun cancel()
+        /** Запуск системного API 29 ConfirmDeviceCredential с уникальным [requestCode]; false — запуск не удался. */
+        fun launchApi29Credential(title: CharSequence, subtitle: CharSequence, requestCode: Int): Boolean = false
+        /** Возвращает true, если на API 29 нужно сразу идти в системный экран PIN (нет биометрии). */
+        fun preferDirectApi29Credential(): Boolean = false
+    }
+
+    /**
+     * Единственный Main-thread владелец нативного окна подтверждения на [MainActivity]:
+     * - на API 30+ (и для биометрического окна на API 29) сериализует запросы через один `BiometricPrompt`
+     *   до терминального ответа предыдущего владельца;
+     * - для полноэкранного API 29 ConfirmDeviceCredential выдаёт уникальный `requestCode` на каждый запуск,
+     *   так что запоздавший `onActivityResult` от осиротевшей попытки A никогда не закроет новую попытку B.
+     */
+    internal class NativePromptController(
+        private val isResumed: () -> Boolean,
+        private val isApi29: () -> Boolean,
+        private val buildInfo: (api29BiometricOnly: Boolean) -> androidx.biometric.BiometricPrompt.PromptInfo,
+        private val promptTitleAndSub: () -> Pair<CharSequence, CharSequence>,
+        private val host: NativePromptHost,
+        private val onHandoffChange: (Long) -> Unit,
+    ) {
+        private data class Request(
+            val attemptId: Long,
+            val isActive: () -> Boolean,
+            val done: (Boolean) -> Unit,
+        )
+        private data class ActiveOwner(
+            val attemptId: Long,
+            val isActive: () -> Boolean,
+            val done: (Boolean) -> Unit,
+            var isApi29Handoff: Boolean,
+            var credentialRequestCode: Int = 0,
+            var cancelling: Boolean = false,
+        )
+
+        private var active: ActiveOwner? = null
+        private var queued: Request? = null
+        private var stoppedHandoffId: Long = 0L
+        private var nextCredentialRequestCode: Int = CREDENTIAL_REQUEST_BASE
+
+        private fun allocateCredentialRequestCode(): Int {
+            val code = nextCredentialRequestCode++
+            if (nextCredentialRequestCode > 0x7FFF) nextCredentialRequestCode = CREDENTIAL_REQUEST_BASE
+            return code
+        }
+
+        fun enqueue(attemptId: Long, isActive: () -> Boolean, done: (Boolean) -> Unit) {
+            if (!isActive() || !isResumed()) {
+                done(false)
+                return
+            }
+            val cur = active
+            if (cur == null) {
+                launch(Request(attemptId, isActive, done))
+                return
+            }
+            if (cur.attemptId == attemptId) return
+            // старый владелец A ещё завершается в AndroidX BiometricFragment: ставим B в очередь и НЕ трогаем его callback
+            queued = Request(attemptId, isActive, done)
+            if (!cur.cancelling) {
+                cur.cancelling = true
+                runCatching { host.cancel() }
+            }
+        }
+
+        fun cancel(attemptId: Long) {
+            if (queued?.attemptId == attemptId) {
+                queued = null
+                return
+            }
+            val cur = active ?: return
+            if (cur.attemptId != attemptId) return
+            if (cur.credentialRequestCode != 0) {
+                // API 29 credential Activity имеет свой requestCode: отвязываем его, поздний onActivityResult будет проигнорирован
+                completeActive(cur, false)
+                return
+            }
+            if (!cur.cancelling) {
+                cur.cancelling = true
+                runCatching { host.cancel() }
+            }
+        }
+
+        fun onStop() {
+            val cur = active ?: return
+            if (cur.isApi29Handoff) {
+                stoppedHandoffId = cur.attemptId
+                return
+            }
+            if (!cur.cancelling) {
+                cur.cancelling = true
+                runCatching { host.cancel() }
+            }
+        }
+
+        /** Возвращает attemptId запущенного API 29 handoff, если Activity вернулась из onStop и он ещё висит. */
+        fun takeStoppedHandoffId(): Long {
+            val id = stoppedHandoffId
+            stoppedHandoffId = 0L
+            return id
+        }
+
+        fun retireStrandedHandoff(attemptId: Long) {
+            if (attemptId == 0L) return
+            val cur = active ?: return
+            if (cur.attemptId == attemptId && cur.isApi29Handoff) {
+                // отменяем и отвязываем requestCode/overrideToken осиротевшего A: поздний результат A не сможет закрыть B
+                runCatching { host.cancel() }
+                if (active === cur) completeActive(cur, false)
+            }
+        }
+
+        fun destroyAll() {
+            queued = null
+            stoppedHandoffId = 0L
+            val cur = active ?: return
+            active = null
+            onHandoffChange(0L)
+            if (!cur.cancelling && cur.credentialRequestCode == 0) {
+                cur.cancelling = true
+                runCatching { host.cancel() }
+            }
+            cur.done(false)
+        }
+
+        /** Ответ от общего AndroidX `BiometricPrompt` (или override-хоста). */
+        fun onNativeResult(ok: Boolean, fallbackToApi29Pin: Boolean = false) {
+            val cur = active ?: return
+            if (cur.credentialRequestCode != 0) return // владелец уже переведён на per-launch requestCode
+            if (!ok && fallbackToApi29Pin && isApi29() && !cur.cancelling && cur.isActive() && isResumed()) {
+                val reqCode = allocateCredentialRequestCode()
+                cur.isApi29Handoff = true
+                cur.credentialRequestCode = reqCode
+                onHandoffChange(cur.attemptId)
+                val (title, sub) = promptTitleAndSub()
+                val launched = runCatching { host.launchApi29Credential(title, sub, reqCode) }.getOrDefault(false)
+                if (launched) return
+                cur.credentialRequestCode = 0
+            }
+            completeActive(cur, ok)
+        }
+
+        /** Ответ системного API 29 ConfirmDeviceCredential строго по его уникальному [requestCode]. */
+        fun onCredentialActivityResult(requestCode: Int, ok: Boolean) {
+            val cur = active ?: return
+            if (cur.credentialRequestCode == 0 || cur.credentialRequestCode != requestCode) return
+            cur.credentialRequestCode = 0
+            completeActive(cur, ok)
+        }
+
+        private fun completeActive(cur: ActiveOwner, ok: Boolean) {
+            if (active !== cur) return
+            active = null
+            cur.credentialRequestCode = 0
+            if (cur.isApi29Handoff) {
+                if (stoppedHandoffId == cur.attemptId) stoppedHandoffId = 0L
+                onHandoffChange(0L)
+            }
+            cur.done(ok)
+            val next = queued
+            queued = null
+            if (next != null) {
+                if (next.isActive() && isResumed()) launch(next)
+                else next.done(false)
+            }
+        }
+
+        private fun launch(req: Request) {
+            val api29 = isApi29()
+            if (api29 && host.preferDirectApi29Credential()) {
+                val reqCode = allocateCredentialRequestCode()
+                val owner = ActiveOwner(req.attemptId, req.isActive, req.done, isApi29Handoff = true, credentialRequestCode = reqCode)
+                active = owner
+                onHandoffChange(req.attemptId)
+                val (title, sub) = promptTitleAndSub()
+                val ok = runCatching { host.launchApi29Credential(title, sub, reqCode) }.getOrDefault(false)
+                if (!ok) completeActive(owner, false)
+                return
+            }
+            val owner = ActiveOwner(req.attemptId, req.isActive, req.done, isApi29Handoff = api29 && presencePrompt != null)
+            active = owner
+            if (owner.isApi29Handoff) onHandoffChange(req.attemptId)
+            val launched = runCatching {
+                val info = buildInfo(api29 && presencePrompt == null)
+                host.authenticate(info)
+            }
+            if (launched.isFailure) {
+                completeActive(owner, false)
+            }
+        }
+    }
+
+    private lateinit var store: dev.agdroid.hosts.HostRegistry
 
     private sealed interface Screen {
         data object Hosts : Screen
@@ -175,8 +397,127 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     override fun onStop() {
+        promptController.onStop()
         AppLock.stopped()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        promptController.destroyAll()
+        super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode >= CREDENTIAL_REQUEST_BASE) {
+            promptController.onCredentialActivityResult(requestCode, resultCode == RESULT_OK)
+        }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    @Suppress("DEPRECATION")
+    internal fun deliverActivityResultForTest(requestCode: Int, resultCode: Int, data: Intent? = null) {
+        onActivityResult(requestCode, resultCode, data)
+    }
+
+    private var singleBiometricPrompt: androidx.biometric.BiometricPrompt? = null
+
+    private fun sharedBiometricPrompt(): androidx.biometric.BiometricPrompt {
+        singleBiometricPrompt?.let { return it }
+        return androidx.biometric.BiometricPrompt(
+            this,
+            androidx.core.content.ContextCompat.getMainExecutor(this),
+            object : androidx.biometric.BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: androidx.biometric.BiometricPrompt.AuthenticationResult) {
+                    promptController.onNativeResult(true)
+                }
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    val usePin = errorCode == androidx.biometric.BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                        errorCode == androidx.biometric.BiometricPrompt.ERROR_LOCKOUT ||
+                        errorCode == androidx.biometric.BiometricPrompt.ERROR_LOCKOUT_PERMANENT
+                    promptController.onNativeResult(false, fallbackToApi29Pin = usePin)
+                }
+            },
+        ).also { singleBiometricPrompt = it }
+    }
+
+    private val defaultPromptHost = object : NativePromptHost {
+        private var overrideActive = false
+        private var overrideToken = 0L
+        override fun preferDirectApi29Credential(): Boolean {
+            if (presencePrompt != null) return false
+            val canBio = androidx.biometric.BiometricManager.from(this@MainActivity)
+                .canAuthenticate(androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK)
+            return canBio != androidx.biometric.BiometricManager.BIOMETRIC_SUCCESS
+        }
+        @Suppress("DEPRECATION")
+        override fun launchApi29Credential(title: CharSequence, subtitle: CharSequence, requestCode: Int): Boolean {
+            val km = getSystemService(android.app.KeyguardManager::class.java) ?: return false
+            val intent = km.createConfirmDeviceCredentialIntent(title, subtitle) ?: return false
+            startActivityForResult(intent, requestCode)
+            return true
+        }
+        override fun authenticate(info: androidx.biometric.BiometricPrompt.PromptInfo) {
+            val override = presencePrompt
+            if (override != null) {
+                val myToken = ++overrideToken
+                overrideActive = true
+                override(this@MainActivity, info) { ok ->
+                    if (overrideToken == myToken && overrideActive) {
+                        overrideActive = false
+                        promptController.onNativeResult(ok)
+                    }
+                }
+            } else {
+                overrideActive = false
+                sharedBiometricPrompt().authenticate(info)
+            }
+        }
+        override fun cancel() {
+            if (overrideActive) {
+                overrideActive = false
+                overrideToken++
+                promptController.onNativeResult(false)
+            } else {
+                singleBiometricPrompt?.cancelAuthentication()
+            }
+        }
+    }
+
+    private val promptController: NativePromptController by lazy {
+        val host = nativePromptHostFactory?.invoke(this) { ok -> promptController.onNativeResult(ok) }
+            ?: defaultPromptHost
+        NativePromptController(
+            isResumed = { lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) },
+            isApi29 = { apiLevel < 30 },
+            buildInfo = ::buildPromptInfo,
+            promptTitleAndSub = ::promptTitleAndSub,
+            host = host,
+            onHandoffChange = { id -> DeviceKey.gate.activeHandoffAttemptId = id },
+        )
+    }
+
+    private fun promptTitleAndSub(): Pair<CharSequence, CharSequence> =
+        if (AppLock.locked.value) getString(R.string.app_lock_title) to getString(R.string.app_lock_sub)
+        else getString(R.string.presence_title) to getString(R.string.presence_sub)
+
+    private fun buildPromptInfo(api29BiometricOnly: Boolean): androidx.biometric.BiometricPrompt.PromptInfo {
+        val (title, sub) = promptTitleAndSub()
+        return androidx.biometric.BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(sub)
+            // лицо узнано — сразу дальше, без кнопки «Подтвердить» (подсказка: производитель может её не учесть)
+            .setConfirmationRequired(false)
+            .apply {
+                when {
+                    apiLevel >= 30 -> setAllowedAuthenticators(
+                        androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG or androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                    api29BiometricOnly -> setNegativeButtonText(getString(R.string.presence_use_pin))
+                    else -> @Suppress("DEPRECATION") setDeviceCredentialAllowed(true)
+                }
+            }
+            .build()
     }
 
     /** Замок только что встал: спросить отпечаток при первом onResume, а не при каждом (окно само ставит экран на паузу). */
@@ -193,55 +534,41 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     override fun onResume() {
+        // устанавливаем scopedAsker до super.onResume(), чтобы ON_RESUME у AddHostScreen всегда видел готовое окно
+        DeviceKey.gate.reset()
+        DeviceKey.gate.scopedAsker = ::askPresenceScoped
         super.onResume()
         UpdateInstall.resume(this) // вернулись из настройки «Установка приложений»
-        DeviceKey.gate.reset()
-        DeviceKey.gate.asker = ::askPresence
         DeviceKey.dropLegacyUnless(store.all())
+        // если запуск WatchService был отклонён в фоне при сохранении хоста, повторяем его в foreground
+        store.flushPendingSync()
+        // На API 29 после возврата из onStop onActivityResult доставляет результат PIN до очереди Main;
+        // если после прохода очереди запущенный handoff всё ещё висит без ответа (Home), закрываем именно его
+        val stranded = promptController.takeStoppedHandoffId()
+        if (stranded != 0L) {
+            window.decorView.post { promptController.retireStrandedHandoff(stranded) }
+        }
         // после onResume: окно отпечатка показывается только экрану в состоянии RESUMED, а оно наступает после возврата отсюда
         if (lockAsk) { lockAsk = false; window.decorView.post { unlock() } }
     }
 
     override fun onPause() {
-        if (DeviceKey.gate.asker == ::askPresence) DeviceKey.gate.asker = null
+        if (DeviceKey.gate.scopedAsker == ::askPresenceScoped) DeviceKey.gate.scopedAsker = null
         super.onPause()
     }
 
-    /** Окно отпечатка или PIN (iOS PresenceGate.authorizeSigning): ключ телефона подпишет следующие 5 минут. */
-    private fun askPresence(done: (Boolean) -> Unit): Boolean {
-        if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return false
-        runOnUiThread {
-            runCatching {
-                val prompt = androidx.biometric.BiometricPrompt(this, androidx.core.content.ContextCompat.getMainExecutor(this),
-                    object : androidx.biometric.BiometricPrompt.AuthenticationCallback() {
-                        override fun onAuthenticationSucceeded(result: androidx.biometric.BiometricPrompt.AuthenticationResult) = done(true)
-                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) = done(false)
-                    })
-                val info = androidx.biometric.BiometricPrompt.PromptInfo.Builder()
-                    .apply {
-                        // одно окно на замок и ключ; под замком — подписи замка
-                        if (AppLock.locked.value) setTitle(getString(R.string.app_lock_title)).setSubtitle(getString(R.string.app_lock_sub))
-                        else setTitle(getString(R.string.presence_title)).setSubtitle(getString(R.string.presence_sub))
-                    }
-                    // лицо узнано — сразу дальше, без кнопки «Подтвердить» (подсказка: производитель может её не учесть)
-                    .setConfirmationRequired(false)
-                    .apply {
-                        // сильная биометрия вместе с PIN в одном окне есть только с Android 11
-                        if (android.os.Build.VERSION.SDK_INT >= 30) setAllowedAuthenticators(
-                            androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG or androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL)
-                        else @Suppress("DEPRECATION") setDeviceCredentialAllowed(true)
-                    }
-                    .build()
-                prompt.authenticate(info)
-            }.onFailure { done(false) }
-        }
-        return true
+    /** Окно отпечатка или PIN (iOS PresenceGate.authorizeSigning): сериализовано на Main через [promptController]. */
+    private fun askPresenceScoped(attemptId: Long, isActive: () -> Boolean, done: (Boolean) -> Unit): (() -> Unit)? {
+        if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) || !isActive()) return null
+        runOnUiThread { promptController.enqueue(attemptId, isActive, done) }
+        return { runOnUiThread { promptController.cancel(attemptId) } }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        store = HostStore(this)
+        val testCfg = pairingTestConfig
+        store = testCfg?.store ?: HostStore(this)
         Appearance.load(this)
         // E2E: `am start … --ez assumeAway true` в отладочной сборке — служба считает мак свободным
         val assumeAway = dev.agdroid.BuildConfig.DEBUG && intent.getBooleanExtra(WatchService.EXTRA_ASSUME_AWAY, false)
@@ -254,6 +581,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             AgTheme {
                 // смена языка пересоздаёт экран: настройки остаются открытыми
                 var screen by remember { mutableStateOf<Screen>(when {
+                    testCfg?.startOnAddHost == true -> Screen.AddHost
                     savedInstanceState?.getBoolean("settings") == true -> Screen.Settings
                     Welcome.due(this@MainActivity, store.all().isNotEmpty()) -> Screen.Welcome
                     // единственный хост открывается сразу, назад — к списку (iOS HostsView, a7a2b5bd)
@@ -269,9 +597,26 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 LaunchedEffect(notified) { notified?.let { screen = it; notified = null } }
                 LaunchedEffect(Unit) { UpdateCheck.run(this@MainActivity) }
                 var hosts by remember { mutableStateOf(store.all()) }
+                val hostsRefreshSeq = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+                // каждая прямая мутация списка инвалидирует более ранние фоновые снимки refreshHostsAsync
+                val setHosts: (List<Host>) -> Unit = { fresh ->
+                    hostsRefreshSeq.incrementAndGet()
+                    hosts = fresh
+                }
+                val refreshHostsAsync = {
+                    val seq = hostsRefreshSeq.incrementAndGet()
+                    thread(name = "hosts-refresh", isDaemon = true) {
+                        val fresh = store.all()
+                        runOnUiThread {
+                            if (hostsRefreshSeq.get() == seq) hosts = fresh
+                        }
+                    }
+                    Unit
+                }
                 val back = {
                     screen = when (val s = screen) { is Screen.Terminal -> Screen.HostDetail(s.host); is Screen.Page -> Screen.HostDetail(s.host); else -> Screen.Hosts }
-                    hosts = store.all()
+                    // чтение реестра вынесено с Main, чтобы Back при удержанной блокировке HostStore возвращался мгновенно
+                    refreshHostsAsync()
                 }
                 BackHandler(enabled = screen != Screen.Hosts) { back() }
                 val locked = AppLock.locked.value
@@ -282,12 +627,24 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                         Screen.Hosts -> HostsScreen(hosts, onAdd = { screen = Screen.AddHost }, onOpen = { screen = Screen.HostDetail(it) }, onSettings = { screen = Screen.Settings })
                         Screen.Settings -> SettingsScreen(onBack = back, notifications = { NotificationsRow() })
                         Screen.Welcome -> WelcomeScreen(notifications = { NotificationsRow() }, onDone = { screen = Screen.Hosts })
-                        Screen.AddHost -> AddHostScreen(onBack = back, onDone = { screen = Screen.HostDetail(it); hosts = store.all() })
+                        Screen.AddHost -> AddHostScreen(
+                            store = store,
+                            initialPhoneName = pairingName(),
+                            onSavePhoneName = { getSharedPreferences("settings", MODE_PRIVATE).edit().putString("pairingName", it).apply() },
+                            onBack = back,
+                            onDone = { screen = Screen.HostDetail(it); setHosts(store.all()) },
+                            key = testCfg?.key ?: dev.agdroid.hosts.KeystorePhoneKey,
+                            transport = testCfg?.transport ?: dev.agdroid.hosts.SshPairingTransport,
+                        )
                         // свой экран на хост: окно с ответом одного хоста не остаётся над другим, открытым из уведомления
                         is Screen.HostDetail -> key(s.host.streamKey) { HostDetailScreen(s.host, s.focus, onBack = back,
                             onOpen = { row, keeping -> screen = if (row.session.isPage) Screen.Page(s.host, row.session, row.window) else Screen.Terminal(s.host, row.session, row.window, keeping) },
-                            onRemoved = { store.remove(s.host); hosts = store.all(); screen = Screen.Hosts },
-                            onRenamed = { renamed -> store.save(renamed); hosts = store.all(); screen = s.copy(host = renamed) }) }
+                            onRemoved = { store.remove(s.host); setHosts(store.all()); screen = Screen.Hosts },
+                            onRenamed = { renamed ->
+                                val saved = store.rename(s.host, renamed.name)
+                                setHosts(store.all())
+                                screen = if (saved != null) s.copy(host = saved) else Screen.Hosts
+                            }) }
                         is Screen.Terminal -> PaneScreen(s.host, s.session, s.window, s.keeping, onBack = back)
                         is Screen.Page -> {
                             val link = remember(s.host, s.session.id) {
@@ -459,74 +816,6 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 },
             )
         }
-    }
-
-    @OptIn(ExperimentalMaterial3Api::class)
-    @Composable
-    private fun AddHostScreen(onBack: () -> Unit, onDone: (Host) -> Unit) {
-        Scaffold(modifier = Modifier.readableScreen(MaterialTheme.colorScheme.background), topBar = {
-            TopAppBar(title = { Text(stringResource(R.string.hosts_add)) },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.back)) } })
-        }) { inner ->
-            Column(Modifier.padding(inner).readable().padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                AddHostContent(onDone)
-            }
-        }
-    }
-
-    @Composable
-    private fun AddHostContent(onDone: (Host) -> Unit) {
-        var code by remember { mutableStateOf("") }
-        var status by remember { mutableStateOf("") }
-        var busy by remember { mutableStateOf(false) }
-        var name by remember { mutableStateOf(pairingName()) }
-        Text(stringResource(R.string.add_hint),
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
-        OutlinedTextField(name, { typed ->
-                name = dev.agdroid.hosts.cleanPhoneName(typed)
-                getSharedPreferences("settings", MODE_PRIVATE).edit().putString("pairingName", name).apply()
-            }, label = { Text(stringResource(R.string.add_name)) }, supportingText = { Text(stringResource(R.string.add_name_sub)) },
-            singleLine = true, enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("add-name"),
-            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false,
-                capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.None))
-
-        val focus = androidx.compose.ui.platform.LocalFocusManager.current
-        fun start(text: String) {
-            focus.clearFocus() // ответ — под полем, клавиатура закрыла бы его
-            val parsed = try { PairingCode.parse(text) } catch (e: PairingCode.Error) { status = e.text.get(this@MainActivity); return }
-            busy = true
-            thread {
-                try {
-                    val host = Pairer(store, name.ifEmpty { pairingName() }.ifEmpty { "android" }).pair(parsed) { step ->
-                        runOnUiThread {
-                            status = when (step) {
-                                Pairer.Step.Connecting -> getString(R.string.pair_connecting, parsed.host)
-                                is Pairer.Step.Confirm -> getString(R.string.pair_confirm, step.digits.chunked(3).joinToString(" "))
-                                Pairer.Step.Finishing -> getString(R.string.pair_finishing)
-                            }
-                        }
-                    }
-                    runOnUiThread { busy = false; onDone(host) }
-                } catch (e: Exception) {
-                    runOnUiThread { busy = false; status = getString(R.string.failed_with, UiText.from(e).get(this@MainActivity)) }
-                }
-            }
-        }
-
-        var scanning by remember { mutableStateOf(false) }
-        if (scanning) QrScanner(onCode = { scanning = false; code = it; start(it) }, onClose = { scanning = false })
-        else Button(enabled = !busy, modifier = Modifier.fillMaxWidth().testTag("add-scan"), onClick = { scanning = true }) {
-            Icon(Icons.Outlined.QrCodeScanner, null); Spacer(Modifier.width(8.dp)); Text(stringResource(R.string.add_scan)) }
-        OutlinedTextField(code, { code = it }, label = { Text(stringResource(R.string.add_code_field)) }, modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Go),
-            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onGo = { if (!busy && code.isNotBlank()) start(code.trim()) }))
-        // обводная кнопка в нейтральной палитре включённой и выключенной выглядит одинаково: с кодом — заливка
-        val ready = !busy && code.isNotBlank()
-        if (ready) Button(onClick = { start(code.trim()) }, Modifier.fillMaxWidth().testTag("add-by-text")) { Text(stringResource(R.string.add_by_text)) }
-        else OutlinedButton(onClick = {}, Modifier.fillMaxWidth().testTag("add-by-text"), enabled = false) { Text(stringResource(R.string.add_by_text)) }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.titleMedium)
     }
 
     @Composable

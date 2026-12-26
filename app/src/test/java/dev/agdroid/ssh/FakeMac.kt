@@ -49,17 +49,62 @@ class FakeMac : AutoCloseable {
     val hostKey: KeyPair = ecKeyPair()
     val allowed = CopyOnWriteArrayList<String>()
     val authAttempts = AtomicInteger()
+    val authKeys = CopyOnWriteArrayList<String>()
+    /** Хук в начале publickey-аутентификации (до ответа клиенту): позволяет удерживать SSH USERAUTH. */
+    @Volatile var onAuth: ((String) -> Unit)? = null
     val commands = CopyOnWriteArrayList<String>()
+    val channelOpens = AtomicInteger()
+    /** Хук на SSH_MSG_CHANNEL_OPEN (1-based номер канала): задержка здесь держит настоящий SSH OPEN. */
+    @Volatile var onChannelOpen: ((Int) -> Unit)? = null
+    /** Хук в начале `Command.start` (до ответа CHANNEL_SUCCESS): задержка здесь держит настоящий SSH EXEC. */
+    @Volatile var onExec: ((String) -> Unit)? = null
     val catalogReceived = LinkedBlockingQueue<String>()
     val subscribes = AtomicInteger()
 
     var version = """{"ok":true,"result":{"app":{"version":"0.47.2"},"macCatalog":{"server":"0.47.2","protocol":1,"catalog":1,"live":true,"statusSince":true,"windows":true}}}"""
+    @Volatile var versionHandler: ((VersionContext) -> Unit)? = null
     /** Что `zmx tree` говорит о переднем плане панели теста. */
     @Volatile var foreground = "zsh"
     val tree get() = """{"ok":true,"result":{"remote":{"sessions":[{"panes":[{"daemon":"agterm-11111111111111111111111111111111","foreground":["$foreground"]}]}]}}}"""
-    /** Ответ redeem: строки stdout. */
+    /** Ответ redeem: строки stdout и тонкое управление установкой ключа, тратой инвайта и обрывом. */
     var redeemReplies = listOf("""{"confirm":"123456","expires":1}""", """{"added":true,"phone":{"id":"abc","name":"x","paired":"2026-12-17"}}""")
     var redeemCalls = 0
+    val redeemKeys = CopyOnWriteArrayList<String>()
+    @Volatile var redeemInstallsKey = true
+    @Volatile var redeemConsumesInvite = false
+    @Volatile var redeemExitStatus: Int? = null
+    @Volatile var redeemDropWithoutExit = false
+    @Volatile var redeemHandler: ((RedeemContext) -> Unit)? = null
+
+    inner class RedeemContext(
+        val request: String,
+        val keyLine: String,
+        val normalizedKey: String,
+        private val out: OutputStream,
+        private val err: OutputStream,
+        private val exitCb: ExitCallback,
+        private val channel: ChannelSession,
+    ) {
+        fun installKey() { if (normalizedKey !in allowed) allowed += normalizedKey }
+        fun consumeInvite() { allowed.removeIf { it.startsWith("ssh-ed25519 ") } }
+        fun writeLine(line: String) { synchronized(out) { out.write((line + "\n").toByteArray()); out.flush() } }
+        fun writeRaw(bytes: ByteArray) { synchronized(out) { out.write(bytes); out.flush() } }
+        fun writeErr(text: String) { synchronized(err) { err.write(text.toByteArray()); err.flush() } }
+        fun exit(code: Int) { exitCb.onExit(code) }
+        fun drop() { channel.session.close(true) }
+    }
+
+    inner class VersionContext(
+        private val out: OutputStream,
+        private val err: OutputStream,
+        private val exitCb: ExitCallback,
+        private val channel: ChannelSession,
+    ) {
+        fun writeLine(line: String) { synchronized(out) { out.write((line + "\n").toByteArray()); out.flush() } }
+        fun writeErr(text: String) { synchronized(err) { err.write(text.toByteArray()); err.flush() } }
+        fun exit(code: Int) { exitCb.onExit(code) }
+        fun drop() { channel.session.close(true) }
+    }
     /** Подписка: что делать после ответа снапшотом (пусто — держать поток). */
     @Volatile var catalogOut: ((String) -> Unit)? = null
     @Volatile var closeCatalog: (() -> Unit)? = null
@@ -120,10 +165,32 @@ class FakeMac : AutoCloseable {
         passwordAuthenticator = null
         keyboardInteractiveAuthenticator = null
         setPublickeyAuthenticator { _, key, _ ->
+            val line = PublicKeyEntry.toString(key)
             authAttempts.incrementAndGet()
-            PublicKeyEntry.toString(key) in allowed
+            authKeys += line
+            onAuth?.invoke(line)
+            line in allowed
         }
         setCommandFactory { _, command -> commands += command; FakeCommand(command) }
+        channelFactories = listOf(
+            object : org.apache.sshd.server.channel.ChannelSessionFactory() {
+                override fun createChannel(session: org.apache.sshd.common.session.Session): org.apache.sshd.common.channel.Channel {
+                    return object : ChannelSession() {
+                        override fun open(
+                            recipient: Long,
+                            rwSize: Long,
+                            packetSize: Long,
+                            buffer: org.apache.sshd.common.util.buffer.Buffer?,
+                        ): org.apache.sshd.client.future.OpenFuture {
+                            val n = channelOpens.incrementAndGet()
+                            onChannelOpen?.invoke(n)
+                            return super.open(recipient, rwSize, packetSize, buffer)
+                        }
+                    }
+                }
+            },
+            org.apache.sshd.server.forward.DirectTcpipFactory.INSTANCE,
+        )
         // как sshd мака с permitopen: direct-tcpip только к loopback
         forwardingFilter = object : org.apache.sshd.server.forward.ForwardingFilter by org.apache.sshd.server.forward.RejectAllForwardingFilter.INSTANCE {
             override fun canConnect(type: org.apache.sshd.server.forward.TcpForwardingFilter.Type, address: org.apache.sshd.common.util.net.SshdSocketAddress, session: org.apache.sshd.common.session.Session) =
@@ -151,10 +218,11 @@ class FakeMac : AutoCloseable {
         override fun destroy(channel: ChannelSession) {}
 
         override fun start(channel: ChannelSession, env: Environment) {
+            onExec?.invoke(command)
             thread(isDaemon = true) {
                 try {
                     when {
-                        command.contains("version --json") -> { write(version); exit.onExit(0) }
+                        command.contains("version --json") -> versionHandler?.invoke(VersionContext(output, error, exit, channel)) ?: run { write(version); exit.onExit(0) }
                         command.contains("zmx tree --json") -> { write(tree); exit.onExit(0) }
                         command.contains("agdroid-away") -> { awayProbes.incrementAndGet(); write(awayReply); exit.onExit(0) }
                         command.contains("question presence") -> { presences += command; write(presenceReply); exit.onExit(if (presenceReply.contains("\"ok\":true")) 0 else 1) }
@@ -165,7 +233,7 @@ class FakeMac : AutoCloseable {
                         command.contains("page-attach") || command.contains("sidebar panel attach") -> { pageAttaches += command; write(pageAttachReply); exit.onExit(if (pageAttachReply.contains("\"ok\":true")) 0 else 1) }
                         command.contains("page-serve") -> pageServe()
                         command.contains("zmx present") -> present()
-                        command.contains("phone redeem") -> redeem()
+                        command.contains("phone redeem") -> redeem(channel)
                         command.contains("catalog subscribe") -> catalog()
                         command.contains("' 'attach' '") -> attach(channel, env)
                         command.contains("' 'screen' '") -> screenReply?.let { write(it); exit.onExit(0) } ?: exit.onExit(1)
@@ -186,14 +254,28 @@ class FakeMac : AutoCloseable {
 
         private fun write(line: String) { synchronized(output) { output.write((line + "\n").toByteArray()); output.flush() } }
 
-        private fun redeem() {
+        private fun redeem(channel: ChannelSession) {
             redeemCalls++
             val req = input.readBytes().toString(Charsets.UTF_8)
             val key = Regex("\"key\":\"([^\"]+)\"").find(req)!!.groupValues[1]
+            redeemKeys += key
             val entry = AuthorizedKeyEntry.parseAuthorizedKeyEntry(key)
-            allowed += entry.keyType + " " + Base64.getEncoder().encodeToString(entry.keyData)
-            redeemReplies.forEach { write(it) }
-            exit.onExit(if (redeemReplies.any { it.contains("\"confirmed\":false") }) 1 else 0)
+            val normalized = entry.keyType + " " + Base64.getEncoder().encodeToString(entry.keyData)
+            val ctx = RedeemContext(req, key, normalized, output, error, exit, channel)
+            val custom = redeemHandler
+            if (custom != null) {
+                custom(ctx)
+                return
+            }
+            if (redeemConsumesInvite) ctx.consumeInvite()
+            if (redeemInstallsKey) ctx.installKey()
+            redeemReplies.forEach { ctx.writeLine(it) }
+            if (redeemDropWithoutExit) {
+                ctx.drop()
+            } else {
+                val code = redeemExitStatus ?: if (redeemReplies.any { it.contains("\"confirmed\":false") }) 1 else 0
+                ctx.exit(code)
+            }
         }
 
         private fun attach(channel: ChannelSession, env: Environment) {

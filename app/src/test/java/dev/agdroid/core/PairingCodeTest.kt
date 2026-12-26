@@ -62,4 +62,69 @@ class PairingCodeTest {
             Remote.agtermctl("version --json"))
         assertEquals("'it'\\''s'", Remote.shQuote("it's"))
     }
+
+    @Test fun isDialableAcceptsValidLiteralIpsAndAsciiDnsLabels() {
+        // IPv4
+        assertTrue(PairingCode.isDialable("127.0.0.1"))
+        assertTrue(PairingCode.isDialable("0.0.0.0"))
+        assertTrue(PairingCode.isDialable("255.255.255.255"))
+        assertTrue(PairingCode.isDialable("100.64.0.1"))
+        // IPv6 (включая сжатые и IPv4-mapped)
+        assertTrue(PairingCode.isDialable("::1"))
+        assertTrue(PairingCode.isDialable("::"))
+        assertTrue(PairingCode.isDialable("fd7a::1"))
+        assertTrue(PairingCode.isDialable("2001:db8:85a3::8a2e:370:7334"))
+        assertTrue(PairingCode.isDialable("2001:0db8:0000:0000:0000:ff00:0042:8329"))
+        assertTrue(PairingCode.isDialable("::ffff:192.0.2.128"))
+        assertTrue(PairingCode.isDialable("::192.0.2.1"))
+        assertTrue(PairingCode.isDialable("2001:db8:0:0:0:ffff:192.0.2.1"))
+        // ASCII DNS
+        assertTrue(PairingCode.isDialable("a"))
+        assertTrue(PairingCode.isDialable("mac-studio"))
+        assertTrue(PairingCode.isDialable("mac.example.ts.net"))
+        assertTrue(PairingCode.isDialable("a1-b2.c3.local"))
+        assertTrue(PairingCode.isDialable("host.10"))
+        assertTrue(PairingCode.isDialable("a".repeat(63) + ".example"))
+    }
+
+    @Test fun isDialableRejectsInvalidIpsAndDnsLabelsWithoutResolving() {
+        // пусто и пробелы
+        assertFalse(PairingCode.isDialable(""))
+        assertFalse(PairingCode.isDialable(" "))
+        assertFalse(PairingCode.isDialable("mac studio"))
+        // битые IPv4
+        assertFalse(PairingCode.isDialable("256.0.0.1"))
+        assertFalse(PairingCode.isDialable("999.1.1.1"))
+        assertFalse(PairingCode.isDialable("1.2.3"))
+        assertFalse(PairingCode.isDialable("1.2.3.4.5"))
+        assertFalse(PairingCode.isDialable("01.2.3.4"))
+        // битые IPv6
+        assertFalse(PairingCode.isDialable(":::"))
+        assertFalse(PairingCode.isDialable("1::2::3"))
+        assertFalse(PairingCode.isDialable(":1::2"))
+        assertFalse(PairingCode.isDialable("1::2:"))
+        assertFalse(PairingCode.isDialable("g::1"))
+        assertFalse(PairingCode.isDialable("1:2:3:4:5:6:7"))
+        assertFalse(PairingCode.isDialable("1:2:3:4:5:6:7:8:9"))
+        assertFalse(PairingCode.isDialable("12345::1"))
+        assertFalse(PairingCode.isDialable("[::1]"))
+        assertFalse(PairingCode.isDialable("fe80::1%en0"))
+        assertFalse(PairingCode.isDialable("::ffff:999.0.2.1"))
+        assertFalse(PairingCode.isDialable("192.0.2.1::"))
+        assertFalse(PairingCode.isDialable("2001:db8:192.0.2.1::1"))
+        assertFalse(PairingCode.isDialable("::192.0.2.1:1"))
+        assertFalse(PairingCode.isDialable("2001:db8:0:0:0:0:ffff:192.0.2.1"))
+        assertFalse(PairingCode.isDialable("not:an:ip"))
+        // битые DNS-метки
+        assertFalse(PairingCode.isDialable("-bad.example.com"))
+        assertFalse(PairingCode.isDialable("bad-.example.com"))
+        assertFalse(PairingCode.isDialable("-oProxyCommand=x"))
+        assertFalse(PairingCode.isDialable("mac.example."))
+        assertFalse(PairingCode.isDialable(".mac.example"))
+        assertFalse(PairingCode.isDialable("mac..example"))
+        assertFalse(PairingCode.isDialable("bad_host.local"))
+        assertFalse(PairingCode.isDialable("a".repeat(64) + ".example"))
+        assertFalse(PairingCode.isDialable(("a".repeat(60) + ".").repeat(5) + "com")) // > 253
+        assertFalse(PairingCode.isDialable("мак.local")) // не ASCII
+    }
 }

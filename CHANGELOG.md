@@ -6,6 +6,14 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Changed
+
+- Adding a host now shows the 6-digit confirmation code in large monospaced digits, offers Retry or Scan again depending on what went wrong, and lets you name the host right after pairing (as on the iPhone).
+
+### Fixed
+
+- Pairing now unlocks this phone's key before spending the invite code, keeps the same key and verified host pin across retries and backgrounding, recovers cleanly when an already-installed key follows a dropped confirmation, stops cleanly on Back, and bounds confirmation and probe timeouts.
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

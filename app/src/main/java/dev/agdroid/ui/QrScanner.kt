@@ -35,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -73,7 +74,7 @@ private tailrec fun Context.activity(): Activity? = this as? Activity ?: (this a
  * Отдаёт только код agterm (`agterm://…`); чужой QR — подсказка, сканирование идёт дальше.
  */
 @Composable
-fun QrScanner(onCode: (String) -> Unit, onClose: () -> Unit) {
+fun QrScanner(onCode: (String) -> Unit, onClose: () -> Unit, sessionKey: Int = 0) {
     val ctx = LocalContext.current
     val hasCamera = remember { ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) }
     var askedBefore by rememberSaveable { mutableStateOf(false) }
@@ -91,11 +92,20 @@ fun QrScanner(onCode: (String) -> Unit, onClose: () -> Unit) {
     // первое открытие сразу спрашивает систему; объяснение остаётся под диалогом
     LaunchedEffect(Unit) { if (access == CameraAccess.ASK && !askedBefore) ask.launch(Manifest.permission.CAMERA) }
 
+    // синхронный флаг на текущее открытие камеры (sessionKey); история запроса разрешения не сбрасывается
+    val open = remember(sessionKey) { java.util.concurrent.atomic.AtomicBoolean(true) }
+    DisposableEffect(sessionKey) { onDispose { open.set(false) } }
+
     Surface(Modifier.fillMaxWidth().widthIn(max = 480.dp).testTag("qr-scanner"), shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh) {
         Box {
             when (access) {
-                CameraAccess.GRANTED -> CameraPreview(onCode)
+                CameraAccess.GRANTED -> key(sessionKey) {
+                    CameraPreview(
+                        isOpen = { open.get() },
+                        onCode = { scanned -> if (open.compareAndSet(true, false)) onCode(scanned) },
+                    )
+                }
                 else -> Column(Modifier.padding(20.dp).padding(end = 32.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(stringResource(when (access) {
                         CameraAccess.NO_CAMERA -> R.string.camera_none
@@ -112,36 +122,51 @@ fun QrScanner(onCode: (String) -> Unit, onClose: () -> Unit) {
                     }
                 }
             }
-            IconButton(onClose, Modifier.align(Alignment.TopEnd).testTag("qr-close")) { Icon(Icons.Filled.Close, stringResource(R.string.cancel)) }
+            IconButton(
+                onClick = { open.set(false); onClose() },
+                modifier = Modifier.align(Alignment.TopEnd).testTag("qr-close"),
+            ) { Icon(Icons.Filled.Close, stringResource(R.string.cancel)) }
         }
     }
 }
 
 @Composable
-private fun CameraPreview(onCode: (String) -> Unit) {
+private fun CameraPreview(isOpen: () -> Boolean, onCode: (String) -> Unit) {
     val ctx = LocalContext.current
     val owner = LocalLifecycleOwner.current
     var foreign by remember { mutableStateOf(false) }
     val done = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val active = remember { java.util.concurrent.atomic.AtomicBoolean(true) }
     val worker = remember { Executors.newSingleThreadExecutor() }
     val provider = remember { ProcessCameraProvider.getInstance(ctx) }
-    DisposableEffect(Unit) { onDispose { runCatching { provider.get().unbindAll() }; worker.shutdown() } }
+    DisposableEffect(Unit) {
+        onDispose {
+            active.set(false)
+            done.set(true)
+            runCatching { provider.get().unbindAll() }
+            worker.shutdown()
+        }
+    }
     Column {
         AndroidView({ c ->
             PreviewView(c).also { view ->
                 provider.addListener({
+                    if (!active.get() || !isOpen()) return@addListener
                     val cameras = provider.get()
                     val preview = Preview.Builder().build().also { it.surfaceProvider = view.surfaceProvider }
                     val decoder = QrDecode()
                     val analysis = ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
                     analysis.setAnalyzer(worker) { image ->
                         image.use {
-                            if (done.get()) return@use
+                            if (!active.get() || !isOpen() || done.get()) return@use
                             val plane = it.planes[0]
                             val bytes = ByteArray(plane.buffer.remaining()).also { b -> plane.buffer.get(b) }
                             val text = decoder.decode(bytes, it.width, it.height, plane.rowStride) ?: return@use
-                            if (text.startsWith("agterm://") && done.compareAndSet(false, true)) view.post { onCode(text) }
-                            else if (!text.startsWith("agterm://")) view.post { foreign = true }
+                            if (text.startsWith("agterm://") && done.compareAndSet(false, true)) {
+                                view.post { if (active.get() && isOpen()) onCode(text) }
+                            } else if (!text.startsWith("agterm://")) {
+                                view.post { if (active.get() && isOpen()) foreign = true }
+                            }
                         }
                     }
                     val camera = if (cameras.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) CameraSelector.DEFAULT_BACK_CAMERA
