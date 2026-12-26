@@ -56,6 +56,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -173,13 +174,20 @@ fun PageScreen(title: String, subtitle: String?, link: PageLink, onBack: () -> U
     }
     // прокрутили страницу вниз — панели уходят, вверх — возвращаются
     var barsHidden by remember(page?.page) { mutableStateOf(false) }
+    // страница-ссылка уходит с сайта, по которому названа сессия: в шапке — её заголовок и чей сайт сейчас (iOS PageView)
+    val web = page?.source is PageSource.Url
+    var heading by remember(page?.page) { mutableStateOf<String?>(null) }
+    var site by remember(page?.page) { mutableStateOf<String?>(null) }
+    // пока связи не было, странице не достались файлы: загружаем её снова (iOS `PanePages.rejoin`)
+    var again by remember(link) { mutableStateOf(0) }
+    LaunchedEffect(phase) { if (phase is PageLink.Phase.Live && link.takeMissed()) again++ }
     Scaffold(
         topBar = { if (!barsHidden || page == null) {
             TopAppBar(
                 title = {
                     Column {
-                        Text(dev.agdroid.core.TextSymbols.plain(title), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(listOfNotNull(subtitle, page?.identity).joinToString(" · "), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        Text(dev.agdroid.core.TextSymbols.plain(heading?.takeIf { web } ?: title), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(listOfNotNull(subtitle, site?.takeIf { web } ?: page?.identity).joinToString(" · "), maxLines = 1, overflow = TextOverflow.Ellipsis,
                             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
@@ -208,7 +216,12 @@ fun PageScreen(title: String, subtitle: String?, link: PageLink, onBack: () -> U
                 Message(stringResource(R.string.page_unsupported, page.source.kind), action = stringResource(R.string.back), onAction = onBack)
                 return@Column
             }
-            PageWeb(page, link::fetch, bridge = link::bridge, ownSession = link.session, onBars = { barsHidden = it }, barsHidden = barsHidden)
+            PageWeb(page, link::fetch, bridge = link::bridge, ownSession = link.session, onBars = { barsHidden = it }, barsHidden = barsHidden,
+                again = again, online = phase is PageLink.Phase.Live, onLoad = { load, address ->
+                    if (load.load == "loading") heading = null
+                    load.title?.let { heading = it }
+                    dev.agdroid.core.PageRules.site(address)?.let { site = it }
+                })
         }
     }
 }
@@ -296,11 +309,15 @@ fun PageWeb(
     barsHidden: Boolean = false,
     /** Системное «назад» сначала листает историю страницы (iOS #1399); у страницы панели и скрытой — нет: список и терминал над ней. */
     takesBack: Boolean = true,
+    /** Выросло — загрузить показанное заново: пока связи не было, до страницы дошло не всё. */
+    again: Int = 0,
+    /** Канал страницы жив. Без него «назад» и «обновить» заменили бы страницу ошибкой. */
+    online: Boolean = true,
 ) {
-    if (page.source is PageSource.Pdf) return PdfPages(page.source.path, fetch, modifier, control, onLoad)
+    if (page.source is PageSource.Pdf) return key(again) { PdfPages(page.source.path, fetch, modifier, control, onLoad) }
     if (page.source is PageSource.Text) {
         val t = remember(page.page) { TextController(log = false, follow = false, path = page.source.path) }
-        return TextPageView(page, fetch, null, t, modifier, onLoad = onLoad)
+        return key(again) { TextPageView(page, fetch, null, t, modifier, onLoad = onLoad) }
     }
     val ctx = LocalContext.current
     val colors = pageColors(page.backgroundColor)
@@ -533,9 +550,9 @@ fun PageWeb(
         }
         if (showNavigation && (page.source !is PageSource.Markdown || links != null) && !barsHidden) {
             BottomAppBar(Modifier.testTag("page-nav")) {
-                IconButton(onClick = { web?.goBack() }, enabled = canBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.page_back)) }
-                IconButton(onClick = { web?.goForward() }, enabled = canForward) { Icon(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.page_forward)) }
-                IconButton(onClick = { web?.reload() }) { Icon(Icons.Filled.Refresh, stringResource(R.string.page_reload)) }
+                IconButton(onClick = { web?.goBack() }, enabled = online && canBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.page_back)) }
+                IconButton(onClick = { web?.goForward() }, enabled = online && canForward) { Icon(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.page_forward)) }
+                IconButton(onClick = { web?.reload() }, enabled = online) { Icon(Icons.Filled.Refresh, stringResource(R.string.page_reload)) }
             }
         }
     }
@@ -544,6 +561,11 @@ fun PageWeb(
     // после IO корутина не обязана на него вернуться (E2E это поймал).
     var generation by remember { mutableStateOf(0) }
     control.reloadOriginal = { error = null; gone = false; generation++ }
+    LaunchedEffect(again) {
+        if (again == 0) return@LaunchedEffect
+        // у файла и связанных .md — то, что открыто сейчас, а не первая страница
+        if (web != null && (page.source is PageSource.File || links != null)) { error = null; web?.reload() } else control.reloadOriginal()
+    }
     // тема сменилась при открытой странице; скрипт темы страницы-ссылки действует со следующего перехода
     DisposableEffect(web, colors) {
         val w = web

@@ -86,4 +86,13 @@ class PagesTest {
         assertEquals("aaaa-1.agterm-page.invalid", PageOrigin.host("AAAA-1"))
         assertEquals("https://aaaa-1.agterm-page.invalid/Users/u/my%20dir/i.html", PageOrigin.url("AAAA-1", "/Users/u/my dir/i.html"))
     }
+
+    // шапка отвечает, чья это страница: логин в адресе и числа вместо имени не должны выдать чужой сайт за свой
+    @Test fun theHeaderNamesTheRealSite() {
+        assertEquals("evil.example", PageRules.site("https://bank.example@evil.example/login?x=1"))
+        assertEquals("http://evil.example:8080", PageRules.site("http://user:pw@evil.example:8080/a"))
+        assertEquals(null, PageRules.site("about:blank"))
+        for (local in listOf("http://localhost:5173", "http://mac.local", "http://192.168.1.5", "http://[::1]:80", "http://10.0.0.1")) assertTrue(local, PageRules.isLocal(local))
+        for (web in listOf("example.com", "http://134744072", "http://010.0.0.1", "http://172.32.0.1", "10.0.0.1.evil.example", "http://0x8.8.8.8")) assertTrue(web, !PageRules.isLocal(web))
+    }
 }

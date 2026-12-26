@@ -168,8 +168,14 @@ private fun PageBar(s: PanePages.Shown, ctl: PageControl, onClose: () -> Unit, o
         verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = onClose, Modifier.testTag("page-close")) { Icon(Icons.Filled.Close, stringResource(R.string.page_close)) }
         IconButton(onClick = onHide) { Icon(Icons.Outlined.Terminal, stringResource(R.string.page_hide)) }
-        Text(s.state.title?.takeIf { it.isNotBlank() } ?: s.page.identity, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.titleSmall)
+        // заголовок пишет сама страница: под ним — чей это сайт на самом деле (iOS #1443)
+        val site = if (s.page.source is PageSource.Url) dev.agdroid.core.PageRules.site(s.state.address) ?: s.page.identity else null
+        val heading = s.state.title?.takeIf { it.isNotBlank() }
+        Column(Modifier.weight(1f)) {
+            Text(heading ?: site ?: s.page.identity, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+            if (heading != null && site != null && !dev.agdroid.core.PageRules.isLocal(site)) Text(site, Modifier.testTag("page-site"), maxLines = 1,
+                overflow = TextOverflow.MiddleEllipsis, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         val web = s.page.source is PageSource.Url || s.page.source is PageSource.File || s.page.source is PageSource.Forwarded || s.page.markdownLinks != null
         if (web && s.page.navigation) {
             IconButton(onClick = { ctl.back() }, enabled = s.state.canGoBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.page_back)) }

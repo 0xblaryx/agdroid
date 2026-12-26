@@ -136,9 +136,11 @@ class PaneController(
     fun onRoleReport(text: String) {
         val report = ZmxLead.parse(text) ?: return
         val t = tracker ?: return
-        val role = t.accept(report) ?: return
+        val change = t.accept(report) ?: return
         if (paused) return
-        when (role) {
+        // размер прежний, перерисовывать нечего: Ctrl+L заново напечатал бы агенту весь разговор
+        if (change == LeadTracker.Change.REGAINED) { onRegained?.invoke(); return }
+        when (report.role) {
             ZmxLead.Role.LEADER -> {
                 _state.value = Phase.Live
                 thread(isDaemon = true) {
@@ -163,6 +165,9 @@ class PaneController(
 
     /** Ввод, ушедший маку: поток презентации говорит маку, что метку, может быть, пора снять. */
     @Volatile var onTyped: ((ByteArray) -> Unit)? = null
+
+    /** Панель побывала у мака и вернулась, а роль не менялась ([LeadTracker.Change.REGAINED]). */
+    @Volatile var onRegained: (() -> Unit)? = null
 
     /** Перед Ctrl+L агенту: он может напечатать весь разговор заново. Не из главного потока. */
     @Volatile var onRedraw: (() -> Unit)? = null

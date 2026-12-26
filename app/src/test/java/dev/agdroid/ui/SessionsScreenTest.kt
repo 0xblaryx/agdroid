@@ -135,6 +135,26 @@ class SessionsScreenTest {
         assertEquals(listOf("close" to "WIN-2/P-2"), commands)
     }
 
+    // на каждом обрыве связи док пропадал, и страница панели начинала всё с начала
+    @Test fun aDroppedConnectionKeepsThePanelAndItsPage() {
+        val snap = dev.agdroid.core.CatalogSnapshot("e", 1, panel = dev.agdroid.core.CatalogPanel("P-1", "Деплои", 200))
+        val live = CatalogStream.State(CatalogStream.Status.Live, listOf(SessionRow.Header("Релизы"), SessionRow.Item(done, "Релизы", "WIN-1", 0)),
+            fresh = true, windows = listOf(dev.agdroid.core.MacFeed.Window("WIN-1", "Работа") to snap))
+        var state by androidx.compose.runtime.mutableStateOf(live)
+        val claimed = mutableListOf<String>()
+        SessionsShown.setSidebarPanels(androidx.test.core.app.ApplicationProvider.getApplicationContext(), true)
+        rule.setContent { MaterialTheme(colorScheme = darkColorScheme()) {
+            SessionsScreen("mac", state, onOpen = {}, onRetry = {}, onForget = {}, initialPanelFolded = false,
+                panelLink = { tab -> claimed += tab.panel.page; dev.agdroid.ssh.PageLink({ error("offline") }, tab.window) })
+        } }
+        rule.waitForIdle()
+        state = live.copy(status = CatalogStream.Status.Retrying(dev.agdroid.core.UiText.raw("x")), fresh = false)
+        rule.onNodeWithTag("panel-page").assertExists()
+        state = live
+        rule.waitForIdle()
+        assertEquals(listOf("P-1"), claimed)
+    }
+
     // пока панели не включены в Настройках, под списком их нет и страницу с мака никто не просит (iOS 78c157cf)
     @Test fun panelsStayAwayUntilTurnedOnInSettings() {
         val snap = dev.agdroid.core.CatalogSnapshot("e", 1, panel = dev.agdroid.core.CatalogPanel("P-1", "Деплои", 200))

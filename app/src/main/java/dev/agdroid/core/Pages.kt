@@ -188,6 +188,28 @@ object PageOrigin {
  * Один хост с другим портом — уже другой сервер. Переход http → https того же сайта пускаем: так отвечает обычный сервер.
  */
 object PageRules {
+    /**
+     * Чей сайт на экране, для шапки (iOS `PageBar.title`): https — одним хостом, http — со схемой как предупреждением;
+     * логин и путь не показываем. null — не веб-адрес.
+     */
+    fun site(url: String?): String? {
+        val (scheme, host, port) = parts(url ?: return null) ?: return null
+        val named = if (port == (if (scheme == "https") 443 else 80)) host else "$host:$port"
+        return if (scheme == "https") named else "http://$named"
+    }
+
+    /** Сайт [site] на самом маке или в его сети: его адрес под заголовком лишний (iOS `HtmlSource.isLocalNetwork`). */
+    fun isLocal(site: String): Boolean {
+        val host = parts(if ("://" in site) site else "https://$site")?.second?.removeSurrounding("[", "]") ?: return false
+        if (':' in host) return host == "::1" || Regex("f[cd][0-9a-f]{2}:.*|fe[89ab][0-9a-f]:.*").matches(host)
+        val labels = host.split('.')
+        // 134744072, 0x8080808 и 010.0.0.1 браузер читает как другой, внешний адрес
+        if (host.all(Char::isDigit) || labels.any { it.length > 1 && it[0] == '0' }) return false
+        if (labels.size == 1 || host.endsWith(".local") || host.endsWith(".localhost")) return true
+        val b = labels.map { it.toIntOrNull()?.takeIf { n -> n in 0..255 } ?: return false }
+        return b.size == 4 && (b[0] == 127 || b[0] == 10 || (b[0] == 172 && b[1] in 16..31) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254))
+    }
+
     fun staysHome(url: String, first: String): Boolean {
         val to = parts(url) ?: return false
         val home = parts(first) ?: return false

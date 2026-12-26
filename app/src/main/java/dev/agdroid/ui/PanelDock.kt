@@ -45,6 +45,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -68,7 +69,6 @@ fun PanelDock(
     shown: Panels.Tab,
     named: Boolean,
     folded: Boolean,
-    live: Boolean,
     hidden: Boolean,
     onToggle: () -> Unit,
     onChoose: (String) -> Unit,
@@ -94,7 +94,6 @@ fun PanelDock(
             val error = shown.panel.error
             when {
                 error != null -> Failure(error)
-                !live -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                 else -> PanelPage(shown, link, onCommand, onTitle = { title = it })
             }
         }
@@ -152,6 +151,10 @@ private fun PanelPage(tab: Panels.Tab, makeLink: (Panels.Tab) -> PageLink, onCom
             PageWeb(page, link::fetch, showNavigation = false, bridge = link::bridge, onRefused = { if (it in Panels.phoneRefusals) refusal = it },
                 refusesText = true, takesBack = false, onClose = { onCommand?.invoke("close") }, onLoad = { load, _ -> if (load.title != null) onTitle(load.title) })
         }
+        // без связи страница видна, но нажатий не берёт: на мак они не ушли бы
+        if (page != null && phase is PageLink.Phase.Reconnecting) Box(Modifier.fillMaxSize().testTag("panel-waiting")
+            .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } } },
+            contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         refusal?.let { why ->
             Surface(color = MaterialTheme.colorScheme.surfaceContainerHighest, modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                 .clickable { refusal = null }.testTag("panel-refusal")) {

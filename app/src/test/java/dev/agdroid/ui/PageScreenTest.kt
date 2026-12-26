@@ -105,6 +105,36 @@ class PageScreenTest {
         rule.onNodeWithText("https://other.example/").assertExists()
     }
 
+    // целую страницу возврат связи не трогает (в ней может быть набранная форма), а ту, до которой дошло не всё, грузит снова
+    @Test fun aReturnedLinkReloadsOnlyAPageThatMissedAFile() {
+        fun offer(token: String) { mac.pageTokens += token; mac.pageAttachReply = page("""{"file":{"path":"/p/i.html"}}""").replace("\"T\"", "\"$token\"") }
+        mac.pageFiles["/p/i.html"] = "text/html" to "ok".toByteArray()
+        offer("T1")
+        val link = PageLink({ HostConnection.open("127.0.0.1", mac.port, "me", HostCheck.Pinned(mac.hostKeyLine), HostConnection.Auth.Key(phone)) }, "S", retryBaseMs = 50)
+        lateinit var root: android.view.View
+        rule.setContent { root = androidx.compose.ui.platform.LocalView.current; MaterialTheme(colorScheme = darkColorScheme()) { PageScreen("Отчёт", "mac", link, onBack = {}) } }
+        fun web(v: android.view.View = root): android.webkit.WebView? = v as? android.webkit.WebView
+            ?: (v as? android.view.ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { web(g.getChildAt(it)) } }
+        waitTag("page-web")
+        val shadow = org.robolectric.Shadows.shadowOf(web()!!)
+        fun drop(next: String, meanwhile: () -> Unit) {
+            rule.waitUntil(5000) { rule.waitForIdle(); mac.pageServeDrop != null }
+            val drop = mac.pageServeDrop!!
+            mac.pageServeDrop = null
+            mac.pageAttachReply = "" // мак пока не отвечает
+            drop()
+            waitTag("page-banner")
+            meanwhile()
+            offer(next)
+            rule.waitUntil(5000) { rule.waitForIdle(); link.state.value is PageLink.Phase.Live && mac.pageServeDrop != null }
+            rule.waitForIdle()
+        }
+        drop("T2") {}
+        assertEquals(0, shadow.reloadInvocations)
+        drop("T3") { runCatching { link.fetch("/p/a.css", timeoutMs = 1) } }
+        assertEquals(1, shadow.reloadInvocations)
+    }
+
     // смена темы перезагружала страницу-ссылку: набранная в ней форма пропадала
     @Test fun aNewThemeDoesNotReloadALink() {
         lateinit var root: android.view.View

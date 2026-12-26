@@ -95,6 +95,9 @@ object ZmxLead {
  * Возвращает новую роль, если она сменилась (или лидерство вернулось с большей generation).
  */
 class LeadTracker(val nonce: String) {
+    /** REGAINED — панель успели взять на маке и вернули нам: отчёта «ведёт мак» не было, роль та же, а generation выше. */
+    enum class Change { ROLE, REGAINED }
+
     var role: ZmxLead.Role? = null
         private set
     private var generation = -1L
@@ -102,14 +105,14 @@ class LeadTracker(val nonce: String) {
     var wasLeader = false
         private set
 
-    fun accept(report: ZmxLead.Report): ZmxLead.Role? {
+    fun accept(report: ZmxLead.Report): Change? {
         if (report.nonce != nonce || report.generation < generation) return null
         val regained = report.role == ZmxLead.Role.LEADER && role == ZmxLead.Role.LEADER && report.generation > generation
         val changed = report.role != role
         generation = report.generation
         role = report.role
         if (report.role == ZmxLead.Role.LEADER) wasLeader = true
-        return if (changed || regained) report.role else null
+        return if (changed) Change.ROLE else if (regained) Change.REGAINED else null
     }
 
     /** Чем делать reclaim после обрыва (docs §3.4 `reclaimAfterDrop`). */

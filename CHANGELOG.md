@@ -16,6 +16,7 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ### Changed
 
+- The bar over a web page shows the page's title and under it the site you are on now, also after a link or a redirect took you to another one. Local pages show only the title.
 - Pages over a terminal use the Mac's terminal theme when the Mac shares it, and a web page keeps what you typed when the theme changes.
 - The commands menu is hidden while a page covers the terminal, and off until the terminal takes input.
 - Text with line breaks is no longer pasted into a program that did not ask for a paste, because each line would run at once. The app says so and the text stays in the Text panel, as on the iPhone.
@@ -26,6 +27,9 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ### Fixed
 
+- A page that lost files to a dropped connection gets them after it returns, or loads again. A page that loaded whole stays as it was, with what you typed in it.
+- The panel under the session list stays in place while the phone reconnects.
+- When the Mac takes a pane and gives it back at once, an unanswered question returns to the Mac, and the agent does not print its conversation again.
 - Pages with their own light and dark styles follow a light theme; they always took the dark one.
 - A page left open while the theme changes takes the new colors.
 - With a hardware keyboard, the first space typed after returning to the app no longer leaves the terminal.

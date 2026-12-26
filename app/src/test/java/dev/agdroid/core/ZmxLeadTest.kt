@@ -48,12 +48,12 @@ class ZmxLeadTest {
     @Test fun trackerFiltersForeignAndStale() {
         val t = LeadTracker("me")
         assertNull(t.accept(ZmxLead.Report("other", ZmxLead.Role.LEADER, 5)))
-        assertEquals(ZmxLead.Role.LEADER, t.accept(ZmxLead.Report("me", ZmxLead.Role.LEADER, 2)))
+        assertEquals(LeadTracker.Change.ROLE, t.accept(ZmxLead.Report("me", ZmxLead.Role.LEADER, 2)))
         assertNull(t.accept(ZmxLead.Report("me", ZmxLead.Role.LEADER, 2))) // без изменений
         assertNull(t.accept(ZmxLead.Report("me", ZmxLead.Role.FOLLOWER, 1))) // старее
-        assertEquals(ZmxLead.Role.FOLLOWER, t.accept(ZmxLead.Report("me", ZmxLead.Role.FOLLOWER, 3)))
-        assertEquals(ZmxLead.Role.LEADER, t.accept(ZmxLead.Report("me", ZmxLead.Role.LEADER, 4)))
-        assertEquals(ZmxLead.Role.LEADER, t.accept(ZmxLead.Report("me", ZmxLead.Role.LEADER, 6))) // вернули с большей generation
+        assertEquals(LeadTracker.Change.ROLE, t.accept(ZmxLead.Report("me", ZmxLead.Role.FOLLOWER, 3)))
+        assertEquals(LeadTracker.Change.ROLE, t.accept(ZmxLead.Report("me", ZmxLead.Role.LEADER, 4)))
+        assertEquals(LeadTracker.Change.REGAINED, t.accept(ZmxLead.Report("me", ZmxLead.Role.LEADER, 6))) // вернули с большей generation
     }
 
     @Test fun reclaimAfterDrop() {

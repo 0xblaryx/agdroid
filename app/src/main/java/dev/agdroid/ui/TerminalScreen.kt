@@ -674,6 +674,10 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
             later = { ms, action -> val job = scope.launch { delay(ms); action() }; { job.cancel() } },
         )
     }
+    DisposableEffect(controller, stream, sender) {
+        controller.onRegained = { sender.drop(); stream?.regained() } // Enter писался под прежний лид
+        onDispose { controller.onRegained = null }
+    }
     // Enter после вставки уходит, только пока панель всё ещё ведёт телефон и её не закрыла страница или вопрос
     val questioned = stream?.ask?.collectAsState()?.value != null
     LaunchedEffect(phase, covered, questioned) { if (phase != PaneController.Phase.Live || covered || questioned) sender.drop() }

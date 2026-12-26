@@ -35,13 +35,16 @@ fun HostConnection.pageServe(token: String, onClosed: () -> Unit = {}): PageServ
  */
 class PageServeClient(private val session: Session, private val onClosed: () -> Unit) : AutoCloseable {
     class Response(val mimeType: String, val body: ByteArray)
-    class Failed(message: String) : IOException(message)
+    open class Failed(message: String) : IOException(message)
+    /** Ответа не было: канал оборвался или мак молчал — в отличие от отказа мака. */
+    class Lost(message: String) : Failed(message)
 
     private class Pending {
         val done = CountDownLatch(1)
         var mime = "application/octet-stream"
         val body = ByteArrayOutputStream()
         var error: String? = null
+        var lost = false
         var stamp: kotlinx.serialization.json.JsonObject? = null
         var offset = 0L
         var unchanged = false
@@ -83,7 +86,7 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
             } catch (_: Exception) {
             } finally {
                 closed = true
-                pending.keys.toList().forEach { id -> pending[id]?.error = "channel closed"; finish(id) }
+                pending.keys.toList().forEach { id -> pending[id]?.let { it.lost = true; it.error = "channel closed" }; finish(id) }
                 runCatching { session.close() }
                 onClosed()
             }
@@ -113,7 +116,7 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
         request(timeoutMs, bridges, cancel = false) { id -> PageServeFrame.bridge(id, request) }.reply ?: throw Failed("no reply")
 
     private fun request(timeoutMs: Long, slots: Semaphore = inFlight, cancel: Boolean = true, frame: (Int) -> String): Pending {
-        if (closed) throw Failed("channel closed")
+        if (closed) throw Lost("channel closed")
         if (!slots.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) throw Failed("timeout")
         try {
             val id = nextId.getAndIncrement()
@@ -123,9 +126,9 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
             if (!p.done.await(timeoutMs, TimeUnit.MILLISECONDS)) {
                 pending.remove(id)
                 if (cancel) runCatching { send(PageServeFrame.cancel(id)) }
-                throw Failed("timeout")
+                throw Lost("timeout")
             }
-            p.error?.let { throw Failed(it) }
+            p.error?.let { throw if (p.lost) Lost(it) else Failed(it) }
             return p
         } finally { slots.release() }
     }

@@ -123,6 +123,19 @@ class PaneIntegrationTest {
         waitFor(what = "Live снова") { c.state.value == PaneController.Phase.Live }
     }
 
+    // мак взял панель и вернул раньше, чем пришёл отчёт об уходе: лишний Ctrl+L печатал агенту весь разговор ещё раз
+    @Test fun aLeadRegainedUnnoticedIsToldWithoutARedraw() {
+        val (c, _) = open()
+        waitFor(what = "Live") { c.state.value == PaneController.Phase.Live }
+        assertEquals(0x0c, mac.attachInput.poll(3, TimeUnit.SECONDS))
+        var regained = 0
+        c.onRegained = { regained++ }
+        val nonce = Regex("'ZMX_MANAGED=([0-9a-f]+)'").find(mac.attaches[0])!!.groupValues[1]
+        c.onRoleReport("$nonce:leader:4000000000")
+        assertEquals(1, regained)
+        assertEquals(null, mac.attachInput.poll(500, TimeUnit.MILLISECONDS)) // перерисовка здесь через 100 мс
+    }
+
     @Test fun exitMeansGone() {
         val (c, screen) = open(agent = false)
         waitFor(what = "Live") { c.state.value == PaneController.Phase.Live }

@@ -197,6 +197,16 @@ class PresentStream(
     /** Телефон стал (или перестал быть) ведущим панели: отчёт маку; потеря лида — отказ от вопроса и снятие страниц. */
     fun setLeading(value: Boolean) { wanted = value; lead(value && !paused) }
 
+    /** Лид вернулся без смены роли (iOS `PaneSession.title`, `.regained`): прежний отзываем вместе с вопросом, страницы остаются. */
+    fun regained() {
+        if (!leading) return
+        leading = false
+        report()
+        dropAsk(refuse = true)
+        leading = true
+        report()
+    }
+
     /** Приложение ушло в фон: мак слышит, что панель не наша, и вопрос возвращается ему; поток ждёт [resume]. */
     fun pause() {
         if (paused || closing) return

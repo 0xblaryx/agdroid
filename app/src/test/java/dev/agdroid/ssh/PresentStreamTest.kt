@@ -166,6 +166,21 @@ class PresentStreamTest {
         mac.awaitPresent { it.contains("ask.rejected") && it.contains("\"id\":\"E\"") }
     }
 
+    // мак уже снял вопрос со своей стороны: ответ с оставшейся карточки ушёл бы впустую; страницы при этом остаются
+    @Test fun aRegainedLeadHandsTheQuestionBackAndKeepsPages() {
+        val s = leading()
+        mac.pageTokens += "PT"
+        pageRequest("PT", """{"markdown":{"path":"/n/r.md"}}""")
+        mac.awaitPresent { it.contains("page.state") }
+        send("ask.request", """"ask":{"id":"E","owner":7,"title":"Q?","buttons":[{"id":"y"}]}""")
+        runBlocking { withTimeout(5000) { s.ask.first { it != null } } }
+        s.regained()
+        val order = List(3) { mac.awaitPresent { l -> l.contains("lead.report") || l.contains("ask.rejected") } }
+        assertTrue("$order", order[0].contains("\"leaders\":[]") && order[1].contains("ask.rejected") && order[2].contains(pane))
+        assertEquals(null, s.ask.value)
+        assertEquals(1, s.pages.shown.value.size)
+    }
+
     @Test fun dismissRemovesAsk() {
         val s = leading()
         send("ask.request", """"ask":{"id":"F","owner":7,"offer":4,"title":"Q?","buttons":[{"id":"y"}]}""")

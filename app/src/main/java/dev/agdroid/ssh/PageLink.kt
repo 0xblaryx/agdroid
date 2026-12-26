@@ -94,13 +94,25 @@ class PageLink(
     /** Без замка: [close] зовёт главный поток, а соединение может подниматься долго. */
     private fun dropConnection() { runCatching { conn?.close() }; conn = null }
 
-    /** Файл страницы по абсолютному пути на маке; во время переподключения ждёт новый канал до [timeoutMs]. */
+    @Volatile private var missed = false
+
+    /** Остался ли на странице файл, не пришедший из-за связи: после возврата её загружают заново (iOS `PanePages.rejoin`). Отвечает один раз. */
+    fun takeMissed(): Boolean = missed.also { missed = false }
+
+    /**
+     * Файл страницы по абсолютному пути на маке. Оборванный запрос повторяем на новом канале, ждём его до [timeoutMs]:
+     * иначе WebView показал бы страницу загруженной, но без стиля или картинки.
+     */
     fun fetch(path: String, timeoutMs: Long = 30_000): PageServeClient.Response {
         val until = System.currentTimeMillis() + timeoutMs
         while (true) {
             val c = client
-            if (c != null && !c.closed) return c.fetch(path, (until - System.currentTimeMillis()).coerceAtLeast(1000))
-            if (closing || System.currentTimeMillis() > until) throw PageServeClient.Failed("no channel")
+            if (c != null && !c.closed) try {
+                return c.fetch(path, (until - System.currentTimeMillis()).coerceAtLeast(1000))
+            } catch (e: PageServeClient.Lost) {
+                if (closing || !c.closed) { missed = true; throw e }
+            }
+            if (closing || System.currentTimeMillis() > until) { missed = true; throw PageServeClient.Lost("no channel") }
             Thread.sleep(100)
         }
     }

@@ -166,6 +166,24 @@ class PageIntegrationTest {
         assertEquals(asked.toSet(), mac.pageRequests.filter { it.contains("\"cancel\"") }.map { Regex("\"id\":(\\d+)").find(it)!!.groupValues[1] }.toSet())
     }
 
+    // связь пропала посреди загрузки: WebView считал страницу загруженной, но без стиля или картинки
+    @Test fun aFileCutOffByADropArrivesOverTheNextChannel() {
+        mac.pageTokens += "T1"
+        mac.pageAttachReply = reply("T1", """{"file":{"path":"/p/i.html"}}""")
+        mac.pageFiles["/p/a.css"] = "text/css" to "ok".toByteArray()
+        mac.pageSilent += "/p/a.css"
+        val l = start(); live(l)
+        val got = java.util.concurrent.CompletableFuture.supplyAsync { l.fetch("/p/a.css").body.toString(Charsets.UTF_8) }
+        val until = System.currentTimeMillis() + 5000
+        while (mac.pageRequests.isEmpty() && System.currentTimeMillis() < until) Thread.sleep(10)
+        mac.pageSilent.clear()
+        mac.pageTokens += "T2"
+        mac.pageAttachReply = reply("T2", """{"file":{"path":"/p/i.html"}}""")
+        mac.pageServeDrop!!.invoke()
+        assertEquals("ok", got.get(5, java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals(false, l.takeMissed())
+    }
+
     // нажатие во время обрыва выполнялось на новом канале, спустя до полуминуты
     @Test fun aRequestMadeWhileTheChannelIsDownIsRefusedNotSentLater() {
         mac.pageTokens += "T1"

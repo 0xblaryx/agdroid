@@ -337,7 +337,8 @@ fun SessionsScreen(
         },
         // док панелей в нижней панели: кнопка «Новая сессия» встаёт над ним, а не на нём
         bottomBar = {
-            val tabs = if (sidebarPanels && panelLink != null && state.status is CatalogStream.Status.Live) dev.agdroid.core.Panels.tabs(state.windows) else emptyList()
+            // связь пропала — док остаётся на месте, как и список (iOS `panelTabs`)
+            val tabs = if (sidebarPanels && panelLink != null && state.status !is CatalogStream.Status.Refused) dev.agdroid.core.Panels.tabs(state.windows) else emptyList()
             var panelTab by remember { mutableStateOf(initialPanelTab) }
             var panelFolded by remember { mutableStateOf(initialPanelFolded) }
             // окна, которого мак больше не показывает, нет и среди вкладок
@@ -347,7 +348,7 @@ fun SessionsScreen(
                 }
             }
             dev.agdroid.core.Panels.shown(tabs, panelTab, emptySet())?.let { shown ->
-                PanelDock(tabs, shown, named = state.windows.size > 1, folded = panelFolded, live = true, hidden = searching,
+                PanelDock(tabs, shown, named = state.windows.size > 1, folded = panelFolded, hidden = searching,
                     onToggle = { panelFolded = !panelFolded; onPanelFolded(panelFolded) },
                     onChoose = { panelTab = it; onPanelTab(it) },
                     onCommand = onPanelCommand?.let { cmd -> { verb: String -> cmd(verb, shown) } },
