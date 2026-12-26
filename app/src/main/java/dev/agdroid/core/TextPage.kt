@@ -77,6 +77,15 @@ object TextPage {
     private fun ext(path: String) = path.substringAfterLast('/').substringAfterLast('.', "").lowercase()
 
     fun desired(toggle: String?, current: Boolean) = when (toggle) { "on" -> true; "off" -> false; else -> !current }
+
+    /** Валидный UTF-8 без байта NUL (признак бинарного файла), как `TextPage.validate` в agtermCore. */
+    fun validate(data: ByteArray): String? {
+        if (data.contains(0.toByte())) return null
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+        return runCatching { decoder.decode(java.nio.ByteBuffer.wrap(data)).toString() }.getOrNull()
+    }
 }
 
 /** Хвост лога, как iOS `LogTail.snapshot`: целые строки, не больше [maxLines]; null — бинарные данные. */

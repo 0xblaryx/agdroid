@@ -76,4 +76,20 @@ class PagesTest {
         assertEquals("aaaa-1.agterm-page.invalid", PageOrigin.host("AAAA-1"))
         assertEquals("https://aaaa-1.agterm-page.invalid/Users/u/my%20dir/i.html", PageOrigin.url("AAAA-1", "/Users/u/my dir/i.html"))
     }
+
+    @Test fun chunkSizeIsCheckedBeforeBase64Decoding() {
+        assertEquals(0, PageServeFrame.base64DecodedLength(""))
+        assertEquals(1, PageServeFrame.base64DecodedLength("AA=="))
+        assertEquals(2, PageServeFrame.base64DecodedLength("AAA="))
+        assertEquals(3, PageServeFrame.base64DecodedLength("AAAA"))
+        assertNull(PageServeFrame.base64DecodedLength("A"))
+
+        // Invalid base64 characters ("!!!!") would fail decode, proving chunkFits ran BEFORE Base64.decode!
+        val overflow = PageServeFrame.parse("""{"id":7,"kind":"chunk","data":"!!!!!!!!"}""") { id, size ->
+            assertEquals(7, id)
+            assertEquals(6, size)
+            false
+        }
+        assertEquals(PageServeFrame.ChunkOverflow(7, 6), overflow)
+    }
 }

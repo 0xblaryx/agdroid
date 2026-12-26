@@ -350,8 +350,8 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
     }
 
     /** Файл страницы с мака; ждёт канал, пока он поднимается. */
-    fun fetch(page: String, path: String, timeoutMs: Long = 30_000): PageServeClient.Response =
-        withClient(page, timeoutMs) { c, left -> c.fetch(path, left) }
+    fun fetch(page: String, path: String, timeoutMs: Long = 30_000, maxBytes: Int? = null): PageServeClient.Response =
+        withClient(page, timeoutMs) { c, left -> c.fetch(path, left, maxBytes) }
 
     /** Запрос страницы к маку ([PageServeClient.bridge]). */
     fun bridge(page: String, request: String): String =

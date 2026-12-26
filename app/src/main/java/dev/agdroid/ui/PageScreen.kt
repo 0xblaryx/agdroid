@@ -17,6 +17,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -25,7 +26,6 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -58,10 +58,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -71,20 +73,30 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import dev.agdroid.R
+import dev.agdroid.core.DocumentPage
+import dev.agdroid.core.ImagePage
+import dev.agdroid.core.MarkdownEmbedding
 import dev.agdroid.core.MarkdownPage
 import dev.agdroid.core.PageOrigin
 import dev.agdroid.core.PageSource
 import dev.agdroid.core.PageTheme
 import dev.agdroid.core.PresentationPage
+import dev.agdroid.core.TextPage
 import dev.agdroid.ssh.PageLink
 import dev.agdroid.ssh.PageServeClient
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
 import androidx.compose.foundation.layout.aspectRatio
 import java.io.ByteArrayInputStream
 import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Цвета страницы из темы приложения (04 §5.1). */
 data class PageColors(val background: String, val foreground: String, val dark: Boolean) {
@@ -95,9 +107,10 @@ private fun Color.hex() = "#%06x".format(toArgb() and 0xffffff)
 
 @Composable
 fun pageColors(): PageColors {
-    val mode by Appearance.theme
-    val dark = resolveTheme(mode, isSystemInDarkTheme()) != ThemeMode.LIGHT
-    return PageColors(MaterialTheme.colorScheme.background.hex(), MaterialTheme.colorScheme.onBackground.hex(), dark)
+    val bg = MaterialTheme.colorScheme.background
+    // определяем dark по текущей палитре, а не повторным чтением isSystemInDarkTheme():
+    // первая инициализация WebView на Activity может сбросить uiMode и перезапустить загрузку страницы
+    return PageColors(bg.hex(), MaterialTheme.colorScheme.onBackground.hex(), bg.luminance() < 0.5f)
 }
 
 /**
@@ -126,23 +139,54 @@ fun injectTheme(html: String, css: String, nonce: String? = null, script: String
     return if (head != null) html.substring(0, head.range.last + 1) + tag + html.substring(head.range.last + 1) else tag + html
 }
 
-/** Markdown-страница целиком: `.md` и картинки по каналу, HTML из ассетов (04 §5.4). */
-suspend fun buildMarkdown(fetch: (String) -> PageServeClient.Response, path: String, assets: (String) -> String, css: String, links: Boolean = false): String =
-    withContext(Dispatchers.IO) {
-        val md = fetch(path).body
-        require(md.size <= MarkdownPage.MAX_BYTES) { "markdown is over 4 MiB" }
-        val text = md.toString(Charsets.UTF_8)
-        var total = 0
-        val images = MarkdownPage.imageReferences(text, MarkdownPage.folderOf(path)).mapNotNull { img ->
-            val r = runCatching { fetch(img.path) }.getOrNull() ?: return@mapNotNull null
-            if (!r.mimeType.startsWith("image/") || total + r.body.size > MarkdownPage.MAX_IMAGE_BYTES) return@mapNotNull null
-            total += r.body.size
-            img.reference to "data:${r.mimeType};base64," + Base64.getEncoder().encodeToString(r.body)
-        }
-        MarkdownPage.html(text, images, assets("markdown/page.css"),
-            listOf(assets("markdown/markdown-it-14.1.0.min.js"), assets("markdown/highlight-11.11.1.min.js"), assets("markdown/render.js")),
-            UUID.randomUUID().toString().replace("-", ""), css, links)
+/** Проверка картинки до полного декодирования битмапа: сигнатура + заголовок контейнера + BitmapFactory.inJustDecodeBounds. */
+fun probeImageBytes(bytes: ByteArray, maxBytes: Int): ImagePage.ProbeResult {
+    val parsed = ImagePage.probe(bytes, maxBytes)
+    if (parsed !is ImagePage.ProbeResult.Ok) return parsed
+    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    if (opts.outWidth <= 0 || opts.outHeight <= 0) return ImagePage.ProbeResult.NotAnImage
+    if (opts.outMimeType != null && opts.outMimeType != parsed.mimeType) return ImagePage.ProbeResult.NotAnImage
+    val width = maxOf(parsed.width, opts.outWidth.toLong())
+    val height = maxOf(parsed.height, opts.outHeight.toLong())
+    if (!ImagePage.allowsPixels(width, height)) return ImagePage.ProbeResult.TooManyPixels
+    return ImagePage.ProbeResult.Ok(parsed.mimeType, width, height)
+}
+
+/** Markdown-страница целиком: `.md` и картинки по каналу под бюджетами 4 MiB / 32 MiB / 100M px / 256 проб (04 §5.4). */
+suspend fun buildMarkdown(
+    fetch: (String, Int?) -> PageServeClient.Response,
+    path: String,
+    assets: (String) -> String,
+    css: String,
+    links: Boolean = false,
+    probe: (ByteArray, Int) -> ImagePage.ProbeResult = ::probeImageBytes,
+): String = withContext(Dispatchers.IO) {
+    val md = try {
+        fetch(path, MarkdownPage.MAX_BYTES).body
+    } catch (e: PageServeClient.TooLarge) {
+        throw IllegalArgumentException("markdown is over 4 MiB", e)
     }
+    require(md.size <= MarkdownPage.MAX_BYTES) { "markdown is over 4 MiB" }
+    val text = MarkdownPage.validate(md) ?: throw IllegalArgumentException("not a UTF-8 markdown file")
+    val embedding = MarkdownEmbedding()
+    for (img in MarkdownPage.imageReferences(text, MarkdownPage.folderOf(path))) {
+        ensureActive()
+        val room = embedding.room(img) ?: continue
+        val body = runCatching { fetch(img.path, room).body }.getOrNull()
+        val result = body?.let { probe(it, room) }
+        embedding.add(img, result, body)
+    }
+    MarkdownPage.html(
+        text,
+        embedding.embedded(),
+        assets("markdown/page.css"),
+        listOf(assets("markdown/markdown-it-14.1.0.min.js"), assets("markdown/highlight-11.11.1.min.js"), assets("markdown/render.js")),
+        UUID.randomUUID().toString().replace("-", ""),
+        css,
+        links,
+    )
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -191,7 +235,7 @@ fun PageScreen(title: String, subtitle: String?, link: PageLink, onBack: () -> U
                 Message(stringResource(R.string.page_unsupported, page.source.kind), action = stringResource(R.string.back), onAction = onBack)
                 return@Column
             }
-            PageWeb(page, link::fetch, bridge = link::bridge, ownSession = link.session, onBars = { barsHidden = it }, barsHidden = barsHidden)
+            PageWeb(page, { path, maxBytes -> link.fetch(path, maxBytes = maxBytes) }, bridge = link::bridge, ownSession = link.session, onBars = { barsHidden = it }, barsHidden = barsHidden)
         }
     }
 }
@@ -216,9 +260,12 @@ data class WebLoad(val load: String, val title: String? = null, val error: Strin
 class PageControl {
     internal var web: WebView? = null
     internal var reloadOriginal: (() -> Unit)? = null
-    fun back() = web?.goBack()
-    fun forward() = web?.goForward()
-    fun reload() { web?.reload() ?: reloadOriginal?.invoke() }
+    internal var goBack: (() -> Unit)? = null
+    internal var goForward: (() -> Unit)? = null
+    internal var reloadCurrent: (() -> Unit)? = null
+    fun back() { goBack?.invoke() ?: web?.goBack() }
+    fun forward() { goForward?.invoke() ?: web?.goForward() }
+    fun reload() { reloadCurrent?.invoke() ?: web?.reload() ?: reloadOriginal?.invoke() }
     fun reloadOriginal() = reloadOriginal?.invoke()
 }
 
@@ -232,19 +279,15 @@ fun textHtml(text: String, line: Int?, css: String): String {
         "<body><pre>$body</pre>$jump</body></html>"
 }
 
-/** Картинка во всю ширину на фоне темы, по высоте — по центру окна; [src] — data-URI. */
-fun imageHtml(src: String, css: String) =
-    "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style id=\"agterm-theme\">$css</style>" +
-        "<style>html,body{margin:0;background-color:var(--agterm-background)}img{display:block;width:100%;height:auto}</style></head><body><img src=\"${MarkdownPage.escaped(src)}\">" +
-        "<script>function c(){var i=document.images[0];document.body.style.paddingTop=Math.max(0,(innerHeight-i.offsetHeight)/2)+'px'}" +
-        "addEventListener('resize',c);document.images[0].addEventListener('load',c);c()</script></body></html>"
+/** Картинка целиком в окне с сохранением пропорций (`contain`), на фоне темы, без JS (`ImagePage.html`). */
+fun imageHtml(src: String, css: String): String = ImagePage.html(src, css)
 
 /** Своя команда page-строки (iOS `PanePages.ownCommand`): null — выполнена, иначе отказ, как его дал бы мак. */
 private fun ownCommand(view: WebView, control: PageControl, own: PageBridge.Own): String? = when (own) {
-    is PageBridge.Own.Reload -> { if (own.current) view.reload() else control.reloadOriginal(); null }
+    is PageBridge.Own.Reload -> { if (own.current) control.reload() else control.reloadOriginal(); null }
     is PageBridge.Own.Navigate -> when (own.to) {
-        "back" -> if (view.canGoBack()) { view.goBack(); null } else PageBridge.noHistory("back")
-        "forward" -> if (view.canGoForward()) { view.goForward(); null } else PageBridge.noHistory("forward")
+        "back" -> if (view.canGoBack()) { control.back(); null } else PageBridge.noHistory("back")
+        "forward" -> if (view.canGoForward()) { control.forward(); null } else PageBridge.noHistory("forward")
         "browser", "finder" -> PageBridge.REMOTE_FILE
         else -> PageBridge.NAVIGATION
     }
@@ -254,7 +297,7 @@ private fun ownCommand(view: WebView, control: PageControl, own: PageBridge.Own)
 @Composable
 fun PageWeb(
     page: PresentationPage,
-    fetch: (String) -> PageServeClient.Response,
+    fetch: (String, Int?) -> PageServeClient.Response,
     modifier: Modifier = Modifier,
     showNavigation: Boolean = page.navigation,
     control: PageControl = remember { PageControl() },
@@ -277,10 +320,10 @@ fun PageWeb(
     /** Системное «назад» сначала листает историю страницы (iOS #1399); у страницы панели и скрытой — нет: список и терминал над ней. */
     takesBack: Boolean = true,
 ) {
-    if (page.source is PageSource.Pdf) return PdfPages(page.source.path, fetch, modifier, onLoad)
+    if (page.source is PageSource.Pdf) return PdfPages(page.source.path, { path -> fetch(path, null) }, modifier, onLoad)
     if (page.source is PageSource.Text) {
         val t = remember(page.page) { TextController(log = false, follow = false, path = page.source.path) }
-        return TextPageView(page, fetch, null, t, modifier, onLoad = onLoad)
+        return TextPageView(page, { path -> fetch(path, TextPage.MAX_BYTES) }, null, t, modifier, onLoad = onLoad)
     }
     val ctx = LocalContext.current
     val colors = pageColors()
@@ -291,27 +334,88 @@ fun PageWeb(
     var canBack by remember { mutableStateOf(false) }
     var canForward by remember { mutableStateOf(false) }
     // включён только пока есть куда листать: иначе predictive back показал бы уход со страницы, а не случилось бы ничего
-    androidx.activity.compose.BackHandler(enabled = takesBack && canBack) { web?.goBack() }
+    androidx.activity.compose.BackHandler(enabled = takesBack && canBack) { control.back() }
     val origin = PageOrigin.host(page.page)
     val firstHost = (page.source as? PageSource.Url)?.let { Uri.parse(it.url).host }
     val assets = remember { { name: String -> ctx.assets.open(name).bufferedReader().use { it.readText() } } }
     val document = page.source is PageSource.Document
-    val links = page.markdownLinks?.takeIf { page.source is PageSource.Markdown }
+    // одноразовый пропуск main-frame data:-запроса от loadDataWithBaseURL на Chromium WebView 145+
+    val allowDocumentLoad = remember(page.page) { AtomicBoolean(false) }
+    // грант ссылок проверяется и замораживается на время жизни страницы: root неизменяем
+    val links = remember(page.page) { page.markdownLinks?.takeIf { page.source is PageSource.Markdown }?.validated() }
     val styled = colors.css(styled = true)
+    val currentStyled = rememberUpdatedState(styled)
+    val currentFetch = rememberUpdatedState(fetch)
+    val scope = rememberCoroutineScope()
+    val stagedMarkdown = remember(page.page) { ConcurrentHashMap<String, String>() }
+    val currentMarkdownPath = remember(page.page) { mutableStateOf<String?>(null) }
+    val prepareSeq = remember(page.page) { AtomicInteger(0) }
+    val prepareJob = remember(page.page) { mutableStateOf<Job?>(null) }
     val bridged = bridge != null && PageBridge.bridged(page.source) && WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
     val nonce = remember(page.page) { java.util.UUID.randomUUID().toString().replace("-", "") }
     val bridgeScript = remember(page.page) { PageBridge.script(page.javascript) + if (refusesText) dev.agdroid.core.Panels.TEXT_GUARD else "" }
     val noScript = bridged && !page.javascript
-    /** Документ по ссылке markdown-страницы: только `.md` внутри `root`, собранный как первый; всё прочее — 404. */
+
+    fun cancelPendingMarkdown() {
+        prepareSeq.incrementAndGet()
+        prepareJob.value?.cancel()
+        prepareJob.value = null
+    }
+
+    /** Готовит связанный markdown до коммита навигации: при 404/ошибке DOM, прокрутка и история текущей страницы целы. */
+    fun prepareAndCommitMarkdown(view: WebView, target: String, commit: () -> Unit) {
+        val seq = prepareSeq.incrementAndGet()
+        prepareJob.value?.cancel()
+        prepareJob.value = scope.launch {
+            val html = try {
+                buildMarkdown(currentFetch.value, target, assets, currentStyled.value, links = true)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
+            }
+            if (seq != prepareSeq.get()) return@launch
+            stagedMarkdown[target] = html
+            withContext(Dispatchers.Main) {
+                if (seq == prepareSeq.get()) commit()
+            }
+        }
+    }
+
+    fun navigateLinkedHistory(view: WebView, delta: Int) {
+        val grant = links ?: return
+        val list = runCatching { view.copyBackForwardList() }.getOrNull() ?: return
+        val idx = list.currentIndex + delta
+        if (idx !in 0 until list.size) return
+        val itemUrl = list.getItemAtIndex(idx)?.url ?: return
+        val target = MarkdownPage.linkedDocument(Uri.parse(itemUrl).path.orEmpty(), grant.root) ?: return
+        val currentUrl = list.currentItem?.url ?: view.url
+        val currentPath = currentUrl?.let { MarkdownPage.linkedDocument(Uri.parse(it).path.orEmpty(), grant.root) }
+        fun step() = when (delta) {
+            -1 -> view.goBack()
+            1 -> view.goForward()
+            else -> view.goBackOrForward(delta)
+        }
+        // переход между якорями одного документа отменяет незавершённую подготовку ссылки и не ходит в канал
+        if (target == currentPath) {
+            cancelPendingMarkdown()
+            step()
+            return
+        }
+        prepareAndCommitMarkdown(view, target) { step() }
+    }
+
+    /** Документ по ссылке markdown-страницы: только `.md` внутри `root`, собранный заранее или здесь; всё прочее — 404. */
     fun linkedMarkdown(path: String, mainFrame: Boolean): WebResourceResponse {
         fun refuse(why: String) = WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(why.toByteArray()))
-        val src = (page.source as PageSource.Markdown).path
-        val file = if (MarkdownPage.normalize(path) == MarkdownPage.normalize(src)) src else MarkdownPage.linkedDocument(path, links!!.root)
+        val grant = links ?: return refuse("not a linked markdown file")
+        val file = MarkdownPage.linkedDocument(path, grant.root)
         if (!mainFrame || file == null) return refuse("not a linked markdown file")
-        return try {
-            val html = kotlinx.coroutines.runBlocking { buildMarkdown(fetch, file, assets, styled, links = true) }
-            WebResourceResponse("text/html", "utf-8", 200, "OK", mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(html.toByteArray()))
-        } catch (e: Exception) { refuse(e.message ?: e.toString()) }
+        val staged = stagedMarkdown.remove(file)
+        val html = staged ?: try {
+            kotlinx.coroutines.runBlocking { buildMarkdown(currentFetch.value, file, assets, currentStyled.value, links = true) }
+        } catch (e: Exception) { return refuse(e.message ?: e.toString()) }
+        return WebResourceResponse("text/html", "utf-8", 200, "OK", mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(html.toByteArray()))
     }
     // адрес для мака — логический (путь на маке или URL), не наш выдуманный origin
     fun address(url: String?): String? = when {
@@ -356,9 +460,9 @@ fun PageWeb(
                         }
                         taps?.onTouchEvent(e); false
                     }
-                    // свой JS у markdown и текста (рендер и прокрутка), у HTML и ссылки — по флагу страницы, у документа — никогда
+                    // свой JS у markdown и текста (рендер и прокрутка), у HTML и ссылки — по флагу страницы, у документа и картинки — никогда
                     // мосту нужен JavaScript и у страницы без --js: её собственные скрипты держит политика (PageBridge.noScriptPolicy)
-                    settings.javaScriptEnabled = !document && (page.javascript || bridged || page.source is PageSource.Markdown || page.source is PageSource.Text || page.source is PageSource.Image)
+                    settings.javaScriptEnabled = !document && (page.javascript || bridged || page.source is PageSource.Markdown || page.source is PageSource.Text)
                     settings.domStorageEnabled = page.javascript && !document
                     settings.blockNetworkLoads = document
                     settings.allowFileAccess = false
@@ -374,15 +478,24 @@ fun PageWeb(
                     }
                     webViewClient = object : WebViewClient() {
                         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                            if (document) return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                            if (document) {
+                                // loadDataWithBaseURL доставляет документ через main-frame data:-запрос в Chromium WebView:
+                                // пропускаем ровно один такой запрос (и встроенные data:-подресурсы, ограниченные CSP),
+                                // а любые сетевые, файловые и повторные data:-навигации режем 403
+                                if (request.url.scheme == "data" && (!request.isForMainFrame || allowDocumentLoad.compareAndSet(true, false))) return null
+                                return WebResourceResponse("text/plain", "utf-8", 403, "Forbidden", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                            }
                             if (request.url.host != origin) return null
                             val path = request.url.path ?: return null
                             if (links != null) return linkedMarkdown(path, request.isForMainFrame)
+                            if (page.source !is PageSource.File) {
+                                return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                            }
                             return try {
-                                val r = fetch(path)
+                                val r = currentFetch.value(path, null)
                                 val (mime, charset) = r.mimeType.split(";").let { it[0].trim() to it.getOrNull(1)?.substringAfter("charset=")?.trim() }
                                 val body = if (mime == "text/html" && request.isForMainFrame)
-                                    injectTheme(r.body.toString(Charsets.UTF_8), colors.css(styled = true), nonce.takeIf { bridged },
+                                    injectTheme(r.body.toString(Charsets.UTF_8), currentStyled.value, nonce.takeIf { bridged },
                                         if (bridged) bridgeScript else "", noScript).toByteArray() else r.body
                                 val headers = mapOf("Cache-Control" to "no-store") +
                                     if (noScript) mapOf("Content-Security-Policy" to PageBridge.noScriptPolicy(nonce)) else emptyMap()
@@ -396,10 +509,16 @@ fun PageWeb(
                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                             val u = request.url
                             if (u.host == origin && links != null) {
-                                // чужая или не-.md ссылка под своим хостом: не переходим вовсе
-                                val p = u.path.orEmpty()
-                                return MarkdownPage.normalize(p) != MarkdownPage.normalize((page.source as PageSource.Markdown).path) &&
-                                    MarkdownPage.linkedDocument(p, links.root) == null
+                                // чужая или не-.md ссылка под своим хостом: не переходим и не ходим в канал;
+                                // валидную ссылку сначала готовим заранее и коммитим только при успехе
+                                val target = MarkdownPage.linkedDocument(u.path.orEmpty(), links.root) ?: return true
+                                if (target == currentMarkdownPath.value && !u.fragment.isNullOrEmpty()) {
+                                    cancelPendingMarkdown()
+                                    return false
+                                }
+                                val commitUrl = PageOrigin.url(page.page, target) + (u.encodedFragment?.let { "#$it" }.orEmpty())
+                                prepareAndCommitMarkdown(view, target) { view.loadUrl(commitUrl) }
+                                return true
                             }
                             if (u.host == origin && !document) return false
                             val isWeb = u.scheme == "http" || u.scheme == "https"
@@ -417,7 +536,11 @@ fun PageWeb(
                             canBack = view.canGoBack(); canForward = view.canGoForward()
                         }
                         override fun onPageFinished(view: WebView, url: String?) {
+                            if (document) allowDocumentLoad.set(false)
                             loading = false; canBack = view.canGoBack(); canForward = view.canGoForward()
+                            if (links != null && url != null && Uri.parse(url).host == origin) {
+                                currentMarkdownPath.value = MarkdownPage.linkedDocument(Uri.parse(url).path.orEmpty(), links.root)
+                            }
                             // у документа из loadData WebView подставляет в заголовок адрес («about:blank»): это не заголовок
                             // без <title> WebView отдаёт адрес (у своего хоста — без схемы): это не заголовок.
                             // Markdown со ссылками называем текущим файлом, как строку в полосе.
@@ -469,8 +592,27 @@ fun PageWeb(
                     }
                     web = this
                     control.web = this
+                    if (links != null) {
+                        control.goBack = { navigateLinkedHistory(this, -1) }
+                        control.goForward = { navigateLinkedHistory(this, +1) }
+                        control.reloadCurrent = {
+                            val target = currentMarkdownPath.value ?: links.path
+                            prepareAndCommitMarkdown(this, target) { this.reload() }
+                        }
+                    } else if (document || page.source is PageSource.Image || page.source is PageSource.Markdown) {
+                        // loadDataWithBaseURL-страницы (как iOS `textLoaded`): Refresh перечитывает файл и заново взводит allowDocumentLoad
+                        control.goBack = null; control.goForward = null
+                        control.reloadCurrent = { control.reloadOriginal() }
+                    } else {
+                        control.goBack = null; control.goForward = null; control.reloadCurrent = null
+                    }
                 }
-            }, onRelease = { it.destroy(); if (!page.persistent && !stillOpen()) PageProfiles.drop(page.page) })
+            }, onRelease = {
+                prepareJob.value?.cancel()
+                stagedMarkdown.clear()
+                it.destroy()
+                if (!page.persistent && !stillOpen()) PageProfiles.drop(page.page)
+            })
             if (error != null) {
                 Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(24.dp).testTag("page-error"),
                     verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
@@ -484,27 +626,35 @@ fun PageWeb(
         }
         if (showNavigation && (page.source !is PageSource.Markdown || links != null) && !barsHidden) {
             BottomAppBar(Modifier.testTag("page-nav")) {
-                IconButton(onClick = { web?.goBack() }, enabled = canBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.page_back)) }
-                IconButton(onClick = { web?.goForward() }, enabled = canForward) { Icon(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.page_forward)) }
-                IconButton(onClick = { web?.reload() }) { Icon(Icons.Filled.Refresh, stringResource(R.string.page_reload)) }
+                IconButton(onClick = { control.back() }, enabled = canBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.page_back)) }
+                IconButton(onClick = { control.forward() }, enabled = canForward) { Icon(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.page_forward)) }
+                IconButton(onClick = { control.reload() }) { Icon(Icons.Filled.Refresh, stringResource(R.string.page_reload)) }
             }
         }
     }
 
     // Загрузка: заново только при смене страницы или темы. WebView — только из главного потока:
     // после IO корутина не обязана на него вернуться (E2E это поймал).
+    // Не входим в LaunchedEffect, пока web == null: AndroidView.factory задаёт web во время applyChanges
+    // до старта корутины, иначе первый эффект с ключом null успел бы прочитать уже не-null web и
+    // запустить лишнее чтение, которое сразу перезапустилось бы при смене ключа с null на WebView.
     var generation by remember { mutableStateOf(0) }
     control.reloadOriginal = { error = null; generation++ }
-    LaunchedEffect(web, page.source, colors, generation) {
-        val w = web ?: return@LaunchedEffect
+    val w = web
+    if (w != null) LaunchedEffect(w, page.source, colors, generation) {
         val base = "https://$origin/"
         try {
             when (val s = page.source) {
                 is PageSource.Url -> withContext(Dispatchers.Main) { w.loadUrl(s.url) }
                 is PageSource.File -> withContext(Dispatchers.Main) { w.loadUrl(PageOrigin.url(page.page, s.path)) }
                 is PageSource.Markdown -> if (links != null) {
-                    // со ссылками — настоящая навигация: каждый .md собирает перехват, история и «назад» у WebView
-                    withContext(Dispatchers.Main) { w.loadUrl(PageOrigin.url(page.page, s.path)) }
+                    // со ссылками — настоящая навигация с подготовкой до коммита: первый документ готовим здесь
+                    cancelPendingMarkdown()
+                    loading = true
+                    stagedMarkdown.clear()
+                    val html = buildMarkdown(fetch, links.path, assets, colors.css(styled = true), links = true)
+                    stagedMarkdown[links.path] = html
+                    withContext(Dispatchers.Main) { w.loadUrl(PageOrigin.url(page.page, links.path)) }
                 } else {
                     loading = true
                     val html = buildMarkdown(fetch, s.path, assets, colors.css(styled = true))
@@ -512,25 +662,43 @@ fun PageWeb(
                 }
                 is PageSource.Image -> {
                     loading = true
-                    val r = withContext(Dispatchers.IO) { fetch(s.path) }
-                    require(r.body.size <= MarkdownPage.MAX_IMAGE_BYTES) { "image is over 32 MiB" }
-                    val mime = r.mimeType.substringBefore(';').trim().takeIf { it.startsWith("image/") } ?: "image/png"
-                    val uri = "data:$mime;base64," + java.util.Base64.getEncoder().encodeToString(r.body)
-                    withContext(Dispatchers.Main) { w.loadDataWithBaseURL(base, imageHtml(uri, colors.css(styled = false)), "text/html", "utf-8", null) }
+                    val r = withContext(Dispatchers.IO) {
+                        try { fetch(s.path, ImagePage.MAX_BYTES) }
+                        catch (e: PageServeClient.TooLarge) { throw IllegalArgumentException("image is over 64 MiB", e) }
+                    }
+                    when (val probed = withContext(Dispatchers.Default) { probeImageBytes(r.body, ImagePage.MAX_BYTES) }) {
+                        ImagePage.ProbeResult.TooLarge -> throw IllegalArgumentException("image is over 64 MiB")
+                        ImagePage.ProbeResult.NotAnImage -> throw IllegalArgumentException("not an image")
+                        ImagePage.ProbeResult.TooManyPixels -> throw IllegalArgumentException("image has too many pixels")
+                        is ImagePage.ProbeResult.Ok -> {
+                            val uri = "data:${probed.mimeType};base64," + Base64.getEncoder().encodeToString(r.body)
+                            withContext(Dispatchers.Main) { w.loadDataWithBaseURL(base, imageHtml(uri, colors.css(styled = false)), "text/html", "utf-8", null) }
+                        }
+                    }
                 }
                 is PageSource.Text -> {
                     loading = true
-                    val text = withContext(Dispatchers.IO) { fetch(s.path).body }
-                    require(text.size <= MarkdownPage.MAX_BYTES) { "text is over 4 MiB" }
-                    val html = textHtml(text.toString(Charsets.UTF_8), s.line, colors.css(styled = true))
+                    val text = withContext(Dispatchers.IO) {
+                        try { fetch(s.path, TextPage.MAX_BYTES).body }
+                        catch (e: PageServeClient.TooLarge) { throw IllegalArgumentException("text is over 4 MiB", e) }
+                    }
+                    require(text.size <= TextPage.MAX_BYTES) { "text is over 4 MiB" }
+                    val valid = TextPage.validate(text) ?: throw IllegalArgumentException("not a UTF-8 text file")
+                    val html = textHtml(valid, s.line, colors.css(styled = true))
                     withContext(Dispatchers.Main) { w.loadDataWithBaseURL(base, html, "text/html", "utf-8", null) }
                 }
                 is PageSource.Document -> {
                     loading = true
-                    val html = withContext(Dispatchers.IO) { fetch(s.path).body }
-                    require(html.size <= MarkdownPage.MAX_BYTES) { "document is over 4 MiB" }
+                    val html = withContext(Dispatchers.IO) {
+                        try { fetch(s.path, DocumentPage.MAX_BYTES).body }
+                        catch (e: PageServeClient.TooLarge) { throw IllegalArgumentException("document is over 4 MiB", e) }
+                    }
+                    require(html.size <= DocumentPage.MAX_BYTES) { "document is over 4 MiB" }
+                    val rendered = DocumentPage.render(html, colors.css(styled = true))
+                        ?: throw IllegalArgumentException("not a UTF-8 html file")
                     withContext(Dispatchers.Main) {
-                        w.loadDataWithBaseURL(base, injectTheme(html.toString(Charsets.UTF_8), colors.css(styled = true)), "text/html", "utf-8", null)
+                        allowDocumentLoad.set(true)
+                        w.loadDataWithBaseURL(base, rendered, "text/html", "utf-8", null)
                     }
                 }
                 is PageSource.Pdf, is PageSource.Other, is PageSource.Forwarded -> {} // проброс приходит сюда уже ссылкой (PaneOverlay)

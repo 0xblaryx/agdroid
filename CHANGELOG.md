@@ -6,6 +6,10 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+### Fixed
+
+- Markdown, image and HTML document pages now enforce exact size, pixel and probe limits while streaming from the Mac, reject invalid UTF-8, NUL bytes, false image types and oversized dimensions before decoding, skip frontmatter and code blocks when probing Markdown images, keep standalone images fitted inside the screen, preserve the current Markdown page when a linked file fails to open, and sandbox HTML documents in standards mode (as on the iPhone).
+
 ## [0.13.0] - 2026-12-25
 
 ### Changed

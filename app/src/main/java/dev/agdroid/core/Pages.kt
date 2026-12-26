@@ -87,7 +87,7 @@ data class PresentationPage(
                 textSeed = (o["textSeed"] as? JsonObject)?.let(TextSeed::of),
                 markdownLinks = (o["markdownLinks"] as? JsonObject)?.let { m ->
                     val path = (m["path"] as? JsonPrimitive)?.contentOrNull; val root = (m["root"] as? JsonPrimitive)?.contentOrNull
-                    if (path != null && root != null && root.startsWith("/")) MarkdownLinks(path, root) else null
+                    if (path != null && root != null) MarkdownLinks(path, root).validated() else null
                 },
             )
         }
@@ -133,6 +133,8 @@ sealed interface PageServeFrame {
     val id: Int
     data class Head(override val id: Int, val mimeType: String) : PageServeFrame
     data class Chunk(override val id: Int, val data: ByteArray) : PageServeFrame
+    /** Кусок превышает допустимый лимит ответа: base64 не декодировался, перенос нужно прервать. */
+    data class ChunkOverflow(override val id: Int, val decodedSize: Int) : PageServeFrame
     data class End(override val id: Int) : PageServeFrame
     data class Failure(override val id: Int, val error: String) : PageServeFrame
     /** Начало ответа на `log.tail`: [stamp] — отпечаток файла (вернуть маку в следующем запросе), [offset] — откуда байты. */
@@ -153,14 +155,41 @@ sealed interface PageServeFrame {
         fun bridge(id: Int, request: String) = buildJsonObject { put("id", id); put("kind", "bridge"); put("request", request) }.toString()
         fun cancel(id: Int) = buildJsonObject { put("id", id); put("kind", "cancel") }.toString()
 
-        /** null — строка не кадр (битая): канал закрываем. */
-        fun parse(line: String): PageServeFrame? {
+        /**
+         * Оценка декодированного размера base64 без выделения буфера и декодирования; null — неверная длина/паддинг.
+         */
+        fun base64DecodedLength(b64: String): Int? {
+            if (b64.isEmpty()) return 0
+            val len = b64.length
+            var pad = 0
+            if (b64[len - 1] == '=') pad++
+            if (len >= 2 && b64[len - 2] == '=') pad++
+            return when (len % 4) {
+                0 -> (len / 4) * 3 - pad
+                2 -> if (pad == 0) (len / 4) * 3 + 1 else null
+                3 -> if (pad == 0) (len / 4) * 3 + 2 else null
+                else -> null
+            }
+        }
+
+        /**
+         * null — строка не кадр (битая): канал закрываем.
+         * [chunkFits] проверяется до декодирования base64, чтобы переполненный кусок сразу обрывал передачу.
+         */
+        fun parse(line: String, chunkFits: (id: Int, decodedSize: Int) -> Boolean = { _, _ -> true }): PageServeFrame? {
             val o = runCatching { Json.parseToJsonElement(line).jsonObject }.getOrNull() ?: return null
             val id = (o["id"] as? JsonPrimitive)?.intOrNull ?: return null
             fun s(k: String) = (o[k] as? JsonPrimitive)?.contentOrNull
             return when (val kind = s("kind")) {
                 "head" -> Head(id, s("mimeType") ?: "application/octet-stream")
-                "chunk" -> runCatching { Chunk(id, Base64.getDecoder().decode(s("data").orEmpty())) }.getOrNull()
+                "chunk" -> {
+                    val raw = s("data").orEmpty()
+                    val est = base64DecodedLength(raw) ?: return null
+                    if (!chunkFits(id, est)) return ChunkOverflow(id, est)
+                    val decoded = runCatching { Base64.getDecoder().decode(raw) }.getOrNull() ?: return null
+                    if (!chunkFits(id, decoded.size)) return ChunkOverflow(id, decoded.size)
+                    Chunk(id, decoded)
+                }
                 "end" -> End(id)
                 "failure" -> Failure(id, s("error").orEmpty())
                 "log.head" -> LogHead(id, o["stamp"] as? JsonObject ?: return null, (o["offset"] as? JsonPrimitive)?.longOrNull ?: 0)
@@ -174,7 +203,19 @@ sealed interface PageServeFrame {
 }
 
 /** Адреса страниц в WebView: выдуманный https-origin на страницу, путь — абсолютный путь на маке. */
-data class MarkdownLinks(val path: String, val root: String)
+data class MarkdownLinks(val path: String, val root: String) {
+    /**
+     * Нормализованный грант, только если [root] — абсолютная папка не `/` без NUL, а [path] — `.md`/`.markdown`
+     * строго внутри [root] (без выхода `..` за пределы корня).
+     */
+    fun validated(): MarkdownLinks? {
+        if (!root.startsWith("/") || root.contains('\u0000')) return null
+        val normRoot = MarkdownPage.normalize(root)
+        if (normRoot == "/") return null
+        val normPath = MarkdownPage.linkedDocument(path, normRoot) ?: return null
+        return MarkdownLinks(normPath, normRoot)
+    }
+}
 
 object PageOrigin {
     /** `.invalid` никогда не резолвится в сети: всё под этим хостом отдаёт телефон из канала. */

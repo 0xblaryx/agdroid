@@ -4,8 +4,10 @@ import com.trilead.ssh2.Session
 import dev.agdroid.core.PageAttach
 import dev.agdroid.core.PageServeFrame
 import dev.agdroid.core.Remote
+import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -30,18 +32,43 @@ fun HostConnection.pageServe(token: String, onClosed: () -> Unit = {}): PageServ
     PageServeClient(open(Remote.agtermctl("session overlay page-serve ${Remote.shQuote(token)}")), onClosed)
 
 /**
- * Клиент канала `page-serve`: [fetch] просит файл по абсолютному пути на маке и ждёт ответ целиком.
+ * Читает одну строку до `\n` не длиннее [maxBytes] байт без неограниченной буферизации.
+ * Возвращает null на EOF или при превышении [maxBytes].
+ */
+internal fun readBoundedLine(input: InputStream, maxBytes: Int): String? {
+    val buf = ByteArrayOutputStream(minOf(maxBytes, 4096))
+    var count = 0
+    while (true) {
+        val b = input.read()
+        if (b < 0) return if (count == 0) null else buf.toString(Charsets.UTF_8.name())
+        if (b == '\n'.code) {
+            val bytes = buf.toByteArray()
+            val len = if (bytes.isNotEmpty() && bytes[bytes.size - 1] == '\r'.code.toByte()) bytes.size - 1 else bytes.size
+            return String(bytes, 0, len, Charsets.UTF_8)
+        }
+        if (count >= maxBytes) return null
+        buf.write(b)
+        count++
+    }
+}
+
+/**
+ * Клиент канала `page-serve`: [fetch] просит файл по абсолютному пути на маке и ждёт ответ целиком,
+ * обрывая передачу по [maxBytes] на уровне входящих кусков до декодирования base64 и буферизации.
  * Не больше 8 запросов в полёте, как у мака: лишние ждут своей очереди, а не получают отказ.
  */
 class PageServeClient(private val session: Session, private val onClosed: () -> Unit) : AutoCloseable {
     class Response(val mimeType: String, val body: ByteArray)
-    class Failed(message: String) : IOException(message)
+    open class Failed(message: String) : IOException(message)
+    class TooLarge(val limit: Int) : Failed("response exceeds $limit bytes")
 
-    private class Pending {
+    private class Pending(val maxBytes: Int? = null) {
         val done = CountDownLatch(1)
         var mime = "application/octet-stream"
         val body = ByteArrayOutputStream()
-        var error: String? = null
+        var received: Long = 0L
+        @Volatile var aborted = false
+        var error: Failed? = null
         var stamp: kotlinx.serialization.json.JsonObject? = null
         var offset = 0L
         var unchanged = false
@@ -63,16 +90,29 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
     init {
         thread(name = "page-serve", isDaemon = true) {
             try {
-                session.stdout.bufferedReader().useLines { lines ->
-                    for (line in lines) {
-                        if (line.length > PageServeFrame.MAX_LINE) break
-                        val f = PageServeFrame.parse(line) ?: break
+                BufferedInputStream(session.stdout, 16 * 1024).use { input ->
+                    while (true) {
+                        val line = readBoundedLine(input, PageServeFrame.MAX_LINE) ?: break
+                        val f = PageServeFrame.parse(line) { id, decodedSize ->
+                            val p = pending[id] ?: return@parse false
+                            val limit = p.maxBytes ?: return@parse true
+                            !p.aborted && p.received + decodedSize.toLong() <= limit.toLong()
+                        } ?: break
                         val p = pending[f.id] ?: continue
                         when (f) {
                             is PageServeFrame.Head -> p.mime = f.mimeType
-                            is PageServeFrame.Chunk -> p.body.write(f.data)
+                            is PageServeFrame.ChunkOverflow -> abortTooLarge(f.id, p)
+                            is PageServeFrame.Chunk -> {
+                                val limit = p.maxBytes
+                                if (p.aborted || (limit != null && p.received + f.data.size.toLong() > limit.toLong())) {
+                                    abortTooLarge(f.id, p)
+                                } else {
+                                    p.received += f.data.size.toLong()
+                                    p.body.write(f.data)
+                                }
+                            }
                             is PageServeFrame.End -> finish(f.id)
-                            is PageServeFrame.Failure -> { p.error = f.error; finish(f.id) }
+                            is PageServeFrame.Failure -> { p.error = Failed(f.error); finish(f.id) }
                             is PageServeFrame.LogHead -> { p.stamp = f.stamp; p.offset = f.offset }
                             is PageServeFrame.LogUnchanged -> { p.unchanged = true; finish(f.id) }
                             is PageServeFrame.Reply -> { p.reply = f.response; finish(f.id) }
@@ -83,11 +123,19 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
             } catch (_: Exception) {
             } finally {
                 closed = true
-                pending.keys.toList().forEach { id -> pending[id]?.error = "channel closed"; finish(id) }
+                pending.keys.toList().forEach { id -> pending[id]?.let { if (it.error == null) it.error = Failed("channel closed") }; finish(id) }
                 runCatching { session.close() }
                 onClosed()
             }
         }
+    }
+
+    private fun abortTooLarge(id: Int, p: Pending) {
+        p.aborted = true
+        p.body.reset()
+        p.error = TooLarge(p.maxBytes ?: 0)
+        runCatching { send(PageServeFrame.cancel(id)) }
+        finish(id)
     }
 
     private fun finish(id: Int) { pending.remove(id)?.done?.countDown() }
@@ -99,9 +147,10 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
         return LogRead(p.stamp ?: throw Failed("no log head"), p.offset, p.body.toByteArray())
     }
 
-    /** Файл с мака; [Failed] — отказ мака (вне папки страницы, нет файла) или обрыв канала. */
-    fun fetch(path: String, timeoutMs: Long = 30_000): Response {
-        val p = request(timeoutMs) { id -> PageServeFrame.resource(id, path) }
+    /** Файл с мака; [maxBytes] ограничивает ответ на уровне кусков до декодирования base64 и буферизации. */
+    fun fetch(path: String, timeoutMs: Long = 30_000, maxBytes: Int? = null): Response {
+        if (maxBytes != null && maxBytes < 0) throw TooLarge(maxBytes)
+        val p = request(timeoutMs, maxBytes = maxBytes) { id -> PageServeFrame.resource(id, path) }
         return Response(p.mime, p.body.toByteArray())
     }
 
@@ -112,12 +161,18 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
     fun bridge(request: String, timeoutMs: Long = BRIDGE_TIMEOUT_MS): String =
         request(timeoutMs, bridges, cancel = false) { id -> PageServeFrame.bridge(id, request) }.reply ?: throw Failed("no reply")
 
-    private fun request(timeoutMs: Long, slots: Semaphore = inFlight, cancel: Boolean = true, frame: (Int) -> String): Pending {
+    private fun request(
+        timeoutMs: Long,
+        slots: Semaphore = inFlight,
+        cancel: Boolean = true,
+        maxBytes: Int? = null,
+        frame: (Int) -> String,
+    ): Pending {
         if (closed) throw Failed("channel closed")
         if (!slots.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) throw Failed("timeout")
         try {
             val id = nextId.getAndIncrement()
-            val p = Pending()
+            val p = Pending(maxBytes)
             pending[id] = p
             send(frame(id))
             if (!p.done.await(timeoutMs, TimeUnit.MILLISECONDS)) {
@@ -125,7 +180,7 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
                 if (cancel) runCatching { send(PageServeFrame.cancel(id)) }
                 throw Failed("timeout")
             }
-            p.error?.let { throw Failed(it) }
+            p.error?.let { throw it }
             return p
         } finally { slots.release() }
     }

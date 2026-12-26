@@ -149,7 +149,7 @@ private fun PanelPage(tab: Panels.Tab, makeLink: (Panels.Tab) -> PageLink, onCom
         }
         // новый захват (обрыв канала) грузит страницу заново: мак мог перезагрузить панель, пока канала не было
         if (page != null) key(tab.panel.reload, page.token) {
-            PageWeb(page, link::fetch, showNavigation = false, bridge = link::bridge, onRefused = { if (it in Panels.phoneRefusals) refusal = it },
+            PageWeb(page, { path, maxBytes -> link.fetch(path, maxBytes = maxBytes) }, showNavigation = false, bridge = link::bridge, onRefused = { if (it in Panels.phoneRefusals) refusal = it },
                 refusesText = true, takesBack = false, onClose = { onCommand?.invoke("close") }, onLoad = { load, _ -> if (load.title != null) onTitle(load.title) })
         }
         refusal?.let { why ->

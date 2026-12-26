@@ -47,11 +47,11 @@ class PageBarsDemo {
                     covered = shown, expandOverlay = shown && hidden, overlay = {
                         if (shown && args.getString("inside") != "1") Column(Modifier.fillMaxSize()) {
                             if (!hidden) Box(Modifier.fillMaxWidth().height(48.dp).background(Color(0xFF2B2930))) { Text("page bar") }
-                            PageWeb(page, { p -> if (p.endsWith(".png")) PageServeClient.Response("image/png", png!!) else PageServeClient.Response("text/html", html.toByteArray()) },
+                            PageWeb(page, { p, _ -> if (p.endsWith(".png")) PageServeClient.Response("image/png", png!!) else PageServeClient.Response("text/html", html.toByteArray()) },
                                 Modifier.weight(1f), showNavigation = false, onBars = { hidden = it })
                         }
                     }) { Box(it.background(Color(0xFF103010))) { Text("TERMINAL TERMINAL TERMINAL", color = Color.Green)
-                        if (args.getString("inside") == "1" && shown) PageWeb(page, { p -> PageServeClient.Response("image/png", png!!) }, Modifier.fillMaxSize(), showNavigation = false) } }
+                        if (args.getString("inside") == "1" && shown) PageWeb(page, { _, _ -> PageServeClient.Response("image/png", png!!) }, Modifier.fillMaxSize(), showNavigation = false) } }
             }
         } }
         if (!shown) { Thread.sleep(5000); scenario.onActivity { shown = true } }

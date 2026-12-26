@@ -165,4 +165,39 @@ class PageIntegrationTest {
         while (mac.pageRequests.count { it.contains("\"cancel\"") } < asked.size && System.currentTimeMillis() < until) Thread.sleep(20)
         assertEquals(asked.toSet(), mac.pageRequests.filter { it.contains("\"cancel\"") }.map { Regex("\"id\":(\\d+)").find(it)!!.groupValues[1] }.toSet())
     }
+
+    // поток чанков обрывается сразу при переполнении maxBytes до декодирования/буферизации, шлёт cancel, а канал остаётся жив
+    @Test fun chunkOverflowAbortsImmediatelyCancelsAndKeepsChannelAlive() {
+        mac.pageTokens += "T1"
+        mac.pageAttachReply = reply("T1", """{"file":{"path":"/p/i.html","grantRoot":"/p"}}""")
+        val big = ByteArray(200_000) { (it % 251).toByte() }
+        mac.pageFiles["/p/big.bin"] = "application/octet-stream" to big
+        mac.pageFiles["/p/ok.txt"] = "text/plain" to "alive".toByteArray()
+        val l = start()
+        live(l)
+
+        // Exact limit succeeds
+        assertArrayEquals(big, l.fetch("/p/big.bin", maxBytes = big.size).body)
+
+        // Limit below total aborts on chunk overflow with TooLarge and sends cancel
+        try {
+            l.fetch("/p/big.bin", maxBytes = 100_000)
+            fail("expected TooLarge")
+        } catch (e: PageServeClient.TooLarge) {
+            assertEquals(100_000, e.limit)
+        }
+        val until = System.currentTimeMillis() + 3000
+        while (mac.pageRequests.none { it.contains("\"cancel\"") } && System.currentTimeMillis() < until) Thread.sleep(20)
+        assertTrue("cancel frame must be sent on overflow", mac.pageRequests.any { it.contains("\"cancel\"") })
+
+        // Channel stays healthy for subsequent fetches
+        assertEquals("alive", l.fetch("/p/ok.txt", maxBytes = 1024).body.toString(Charsets.UTF_8))
+    }
+
+    @Test fun boundedLineReaderRejectsOversizedSingleLine() {
+        val ok = readBoundedLine("hello\nworld\n".byteInputStream(), 16)
+        assertEquals("hello", ok)
+        val tooLong = readBoundedLine(("a".repeat(32) + "\n").byteInputStream(), 16)
+        assertEquals(null, tooLong)
+    }
 }
