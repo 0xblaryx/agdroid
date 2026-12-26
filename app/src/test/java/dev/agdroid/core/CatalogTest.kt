@@ -280,4 +280,15 @@ class CatalogTest {
         assertEquals(listOf("session", "close", "--target", "S1", "--window", "CAT-1", "--expect-companions=C1"),
             SessionAction.closeArguments("S1", "CAT-1", listOf("C1")))
     }
+
+    // мак красит то, что выбрано в tintOn, и только значок, если части не названы (agtermCore SidebarTint)
+    @Test fun aTintColorsThePartsTheMacNames() {
+        val (feed, _) = feedFixture()
+        val snap = feed.snapshot(win)!!
+        val folder = snap.workspaces.first { it.name == "Releases" }
+        feed.onLine(frame("""{"epoch":"${snap.epoch}","kind":"workspace.changed","rev":3,"id":"${folder.id}","name":"Releases","tint":"red","tintOn":["name"]}"""))
+        val header = SessionList.build(feed.windows.map { it to feed.snapshot(it.id)!! }).filterIsInstance<SessionRow.Header>().first { it.title == "Releases" }
+        assertEquals(listOf(false, true), listOf(tintShows(header.tintOn, "icon"), tintShows(header.tintOn, "name")))
+        assertEquals(listOf(true, false), listOf(tintShows(null, "icon"), tintShows(null, "name")))
+    }
 }

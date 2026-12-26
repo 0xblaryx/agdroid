@@ -71,6 +71,7 @@ class ZmxLeadTest {
         val other = pane.copy(identity = "22222222-2222-2222-2222-222222222222")
         val s = CatalogSession("S", "s", panes = listOf(pane, other), status = CatalogStatus("blocked", pane = other.identity.lowercase()))
         assertEquals(other, s.attachPane())
+        assertEquals(pane, s.attachPane(pane.identity.lowercase())) // вопрос задала эта половина
         assertEquals(pane, s.copy(status = null).attachPane())
         assertNull(s.copy(panes = listOf(pane.copy(held = true))).attachPane())
         assertFalse(CatalogSession("S", "s").hasAgent)

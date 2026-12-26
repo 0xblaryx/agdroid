@@ -137,4 +137,26 @@ class HostsJourneyTest {
             rule.onNodeWithTag("outcome-ok").assertDoesNotExist()
         }
     }
+
+    // второе нажатие на то же уведомление ничего не делало, а пересозданный экран повторял старое
+    @Test fun everyTapOnANotificationWorksOnceAndIsNotReplayed() = withMac { mac, host ->
+        val id = "38B510D1-2C4F-4686-8AA0-72052852E8B9"
+        val window = "7AD05211-9E89-434B-BA33-41F431BE096D"
+        val tap = Intent(ctx, MainActivity::class.java)
+            .putExtra(WatchService.EXTRA_HOST, "${host.user}@${host.address}:${host.port}").putExtra(WatchService.EXTRA_SESSION, id)
+        mac.catalogOut!!("""{"frame":{"epoch":"D4A423C1-6A8D-4BE6-A6C1-D7B0ED2698C8.activity","kind":"session.changed","rev":3,"session":{"id":"$id","lifecycle":"ended","name":"build","primary":"","shown":false}},"kind":"catalog.window","window":"$window"}""")
+        val said = ctx.getString(R.string.session_ended_on, "build", host.name)
+        ActivityScenario.launch<MainActivity>(tap).use { scenario ->
+            waitFor(said)
+            rule.onNodeWithTag("outcome-ok").performClick()
+            rule.waitForIdle()
+            scenario.onActivity { InstrumentationRegistry.getInstrumentation().callActivityOnNewIntent(it, tap) }
+            waitFor(said)
+            rule.onNodeWithTag("outcome-ok").performClick()
+            scenario.recreate()
+            waitFor(ctx.getString(R.string.status_ended))
+            rule.waitForIdle()
+            rule.onNodeWithTag("outcome-ok").assertDoesNotExist()
+        }
+    }
 }

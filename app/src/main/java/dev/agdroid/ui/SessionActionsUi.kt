@@ -83,8 +83,10 @@ fun closing(windows: List<Pair<MacFeed.Window, CatalogSnapshot>>, id: String, wi
 fun NewSessionSheet(windows: List<Pair<MacFeed.Window, CatalogSnapshot>>, refused: List<Pair<MacFeed.Window, UiText>>, loading: Boolean,
                     onPick: (SessionAction, String) -> Unit, onDismiss: () -> Unit) {
     var name by remember { mutableStateOf("") }
-    var picked by remember { mutableStateOf(windows.firstOrNull()?.first?.id) }
-    val destination = windows.firstOrNull { it.first.id == picked }?.first?.id ?: windows.firstOrNull()?.first?.id
+    var picked by remember { mutableStateOf<String?>(null) }
+    // выбранное окно на маке закрыли: выбирают заново, папка не уходит в другое окно (iOS `NewSessionSheet.gone`)
+    val gone = picked != null && windows.none { it.first.id == picked }
+    val destination = if (gone) null else picked ?: windows.firstOrNull()?.first?.id
     val trimmed = name.trim()
     val createNamed = { if (trimmed.isNotEmpty() && destination != null) onPick(SessionAction.NewWorkspace(trimmed), destination) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
@@ -109,17 +111,16 @@ fun NewSessionSheet(windows: List<Pair<MacFeed.Window, CatalogSnapshot>>, refuse
                 if (windows.size > 1) item { SheetTitle(window.name) }
                 val ordered = snapshot.workspaces.sortedBy { if (it.root == true) 0 else 1 }
                 items(ordered, key = { "${window.id}:${it.id}" }) { w ->
-                    val tint = tintColor(w.tint)
                     ListItem(
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        leadingContent = { Icon(if (w.root == true) Icons.Outlined.Terminal else Icons.Outlined.GridView, null, tint = tint ?: MaterialTheme.colorScheme.onSurfaceVariant) },
-                        headlineContent = { Text(if (w.root == true) stringResource(R.string.workspace_root) else w.name, color = tint ?: MaterialTheme.colorScheme.onSurface) },
+                        leadingContent = { Icon(if (w.root == true) Icons.Outlined.Terminal else Icons.Outlined.GridView, null, tint = tintColor(w.tint, w.tintOn, "icon") ?: MaterialTheme.colorScheme.onSurfaceVariant) },
+                        headlineContent = { Text(if (w.root == true) stringResource(R.string.workspace_root) else w.name, color = tintColor(w.tint, w.tintOn, "name") ?: MaterialTheme.colorScheme.onSurface) },
                         modifier = Modifier.clickable { onPick(SessionAction.New(w.id), window.id) }.testTag("new-session-workspace:${w.name}"),
                     )
                 }
             }
             item { SheetTitle(stringResource(R.string.new_session_workspace)) }
-            if (windows.size > 1) item {
+            if (windows.size > 1 || gone) item {
                 Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     windows.forEach { (w, _) -> FilterChip(selected = destination == w.id, onClick = { picked = w.id }, label = { Text(w.name) }) }
                 }

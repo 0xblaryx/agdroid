@@ -149,6 +149,8 @@ class WatchService : Service() {
             val i = Intent(c, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             if (h != null) i.putExtra(EXTRA_HOST, "${h.user}@${h.address}:${h.port}")
             if (session != null) i.putExtra(EXTRA_SESSION, session)
+            // без него PendingIntent одной сессии с двух адресов мака был бы общим, и нажатие открывало бы последний
+            if (h != null) i.identifier = "${h.user}@${h.address}:${h.port}/$session"
             return PendingIntent.getActivity(c, req, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         }
     }

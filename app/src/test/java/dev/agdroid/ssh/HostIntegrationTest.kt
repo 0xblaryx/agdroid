@@ -361,4 +361,18 @@ class HostIntegrationTest {
             assertTrue("ждущие: $next", next != null && target.id !in next)
         } finally { w.stop() }
     }
+
+    // после обрыва список окон приходит раньше каталогов: список мигал пустым, и карточка вопроса закрывалась с начатым ответом
+    @Test fun sessionsStayListedWhileAReconnectLoadsThem() {
+        val s = stream()
+        s.await { it.fresh && items(it).size == 2 }
+        mac.windowHeld = true
+        mac.closeCatalog!!()
+        val st = s.await { it.status == CatalogStream.Status.Live && it.loading }
+        assertEquals(2, items(st).size)
+        assertTrue("старый каталог не выдаём за свежий", !st.fresh)
+        mac.windowHeld = false
+        mac.closeCatalog!!()
+        assertEquals(2, items(s.await { it.fresh }).size)
+    }
 }

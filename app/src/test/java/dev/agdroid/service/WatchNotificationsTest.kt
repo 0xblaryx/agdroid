@@ -45,4 +45,14 @@ class WatchNotificationsTest {
         val airKey = "me@air.example.ts.net:22"
         assertEquals(setOf(studioKey to "B", airKey to "A"), shown())
     }
+
+    // один мак добавлен по двум адресам: id сессии общий, и уведомление первого открывало второй
+    @Test fun eachNotificationOpensItsOwnHost() {
+        service.notify(studio, alert("A"))
+        service.notify(air, alert("A"))
+        val opens = nm.activeNotifications.filter { it.notification.channelId == WatchService.CH_WAITING }
+            .associate { it.tag to org.robolectric.Shadows.shadowOf(it.notification.contentIntent).savedIntent.getStringExtra(WatchService.EXTRA_HOST) }
+        assertEquals(opens.keys.toList(), opens.values.toList())
+        assertEquals(2, opens.size)
+    }
 }

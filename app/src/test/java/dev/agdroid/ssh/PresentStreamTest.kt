@@ -388,4 +388,37 @@ class PresentStreamTest {
         s.typed("c".toByteArray())
         assertEquals(listOf("key"), reasons())
     }
+
+    // страница соединяется с маком, сеть молчит: «Показать терминал» и «×» из главного потока ждали её
+    @Test(timeout = 20_000) fun aPageWaitingForTheNetworkDoesNotHoldTheScreen() {
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val waiting = java.util.concurrent.CountDownLatch(1)
+        val network = java.util.concurrent.CountDownLatch(1)
+        val s = PresentStream({ if (calls.incrementAndGet() > 1) { waiting.countDown(); network.await() }; connect() }, "SESSION-1", pane, backoffMs = { 50 })
+            .also { stream = it; it.start() }
+        live(s)
+        assertTrue(s.pages.openLink("http://localhost:3000/"))
+        val page = s.pages.shown.value.single()
+        try {
+            java.net.Socket("127.0.0.1", page.forward!!.port).use {
+                assertTrue(waiting.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                val ui = kotlin.concurrent.thread(isDaemon = true) { s.pages.hideAll(); s.pages.closeByUser(page.page.page) }
+                ui.join(3_000)
+                assertTrue("экран ждал сеть", !ui.isAlive)
+            }
+        } finally { network.countDown() }
+    }
+
+    // каждый терминал со страницей оставлял на маке открытое соединение
+    @Test fun leavingTheTerminalClosesThePagesConnectionToo() {
+        val s = leading()
+        mac.pageTokens += "T1"
+        pageRequest("T1", """{"markdown":{"path":"/n/r.md"}}""")
+        runBlocking { withTimeout(5000) { s.pages.shown.first { l -> l.any { it.client != null } } } }
+        assertEquals(2, mac.connections)
+        s.close()
+        val end = System.currentTimeMillis() + 5_000
+        while (mac.connections > 0 && System.currentTimeMillis() < end) Thread.sleep(30)
+        assertEquals(0, mac.connections)
+    }
 }

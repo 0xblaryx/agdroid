@@ -5,7 +5,7 @@ sealed interface SessionRow {
     enum class Kind { NEEDS_YOU, WINDOW, WORKSPACE, SNOOZED }
     /** У заголовка окна [key] — id окна, [worst] — худший статус его сессий (iOS SessionsView `WindowHeader`). */
     data class Header(val title: String, val kind: Kind = Kind.WORKSPACE, val tint: String? = null,
-                      val key: String? = null, val worst: CatalogStatus? = null) : SessionRow
+                      val key: String? = null, val worst: CatalogStatus? = null, val tintOn: List<String>? = null) : SessionRow
     /**
      * [parentName] показывается перед именем у строки, стоящей отдельно от родителя («Ждут вас», фильтр Flagged);
      * [companionOf] — имя родителя компаньона, где бы родитель ни стоял (iOS `SessionList.Row.companionOf`).
@@ -51,7 +51,7 @@ object SessionList {
             for (w0 in ordered) {
                 val w = w0.copy(sessions = w0.sessions.filter { !snooze.isHidden(it.id) })
                 if (w.sessions.isEmpty()) continue
-                if (w.root != true) rows += SessionRow.Header(w.name, SessionRow.Kind.WORKSPACE, w.tint?.takeIf { it.isNotBlank() })
+                if (w.root != true) rows += SessionRow.Header(w.name, SessionRow.Kind.WORKSPACE, w.tint?.takeIf { it.isNotBlank() }, tintOn = w.tintOn)
                 val ids = w.sessions.map { it.id.uppercase() }.toSet()
                 val children = w.sessions.filter { it.parent != null && it.parent.uppercase() in ids }.groupBy { it.parent!!.uppercase() }
                 for (s in w.sessions) {

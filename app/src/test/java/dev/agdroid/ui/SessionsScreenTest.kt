@@ -289,10 +289,33 @@ class SessionsScreenTest {
         assertEquals(1, hiddenFromNeedsYou(rows))
         // поиск по обычной корневой сессии не приклеивает к ней заголовок «Ждут вас»
         val filtered = visibleRows(rows, "Релизы", emptySet())
-        assertEquals(listOf(rows[3]), filtered)
+        assertEquals(listOf(rows[0], rows[1], rows[3]), filtered)
         show(CatalogStream.State(CatalogStream.Status.Live, rows, fresh = true,
             windows = listOf(dev.agdroid.core.MacFeed.Window("", "") to snap), hostKind = "server"))
         assertEquals(2, rule.onAllNodes(androidx.compose.ui.test.hasTestTag("session:A")).fetchSemanticsNodes().size)
         rule.onNodeWithTag("session:B").assertExists()
+    }
+
+    // поиск и «за последние N минут» прятали сессию, которая ждёт ответа; а найденный компаньон стоял с отступом без родителя
+    @Test fun searchAndTimeFilterKeepWaitingSessionsAndTheParentOfACompanion() {
+        val parent = SessionRow.Item(CatalogSession("P1", "Сервер", panes = pane), "QA", "W", 0, section = SessionRow.Kind.WORKSPACE)
+        val companion = SessionRow.Item(CatalogSession("C1", "логи", parent = "P1", panes = pane), "QA", "W", 1, companionOf = "Сервер", section = SessionRow.Kind.WORKSPACE)
+        val rows = listOf(SessionRow.Header("", SessionRow.Kind.NEEDS_YOU), SessionRow.Item(blocked, "QA", "W", 0, section = SessionRow.Kind.NEEDS_YOU),
+            SessionRow.Header("QA"), SessionRow.Item(done, "QA", "W", 0, section = SessionRow.Kind.WORKSPACE), parent, companion)
+        assertEquals(listOf(rows[0], rows[1], rows[2], parent, companion), visibleRows(rows, "логи", emptySet()))
+        assertEquals(listOf(rows[0], rows[1]), visibleRows(rows, "нет такой", emptySet()))
+        val old = SessionRow.Item(blocked.copy(status = CatalogStatus("idle"), question = dev.agdroid.core.CatalogQuestion(kotlinx.serialization.json.JsonObject(emptyMap()), "P")), "QA", "W", 0, section = SessionRow.Kind.NEEDS_YOU)
+        assertEquals(listOf(rows[0], old), visibleRows(listOf(rows[0], old), "", emptySet(), cutoff = 1.0))
+    }
+
+    // срок snooze прошёл, а каталог молчит (связи нет): сессия возвращается сама, как в iOS
+    @Test fun aSnoozeEndsOnTimeWithoutWordFromTheMac() {
+        val until = System.currentTimeMillis() / 1000.0 - 1
+        val snap = CatalogSnapshot("e", 1, "CAT", workspaces = listOf(CatalogWorkspace("F", "Релизы",
+            sessions = listOf(done.copy(snooze = dev.agdroid.core.CatalogSnooze(until, "never", false))))))
+        val windows = listOf(dev.agdroid.core.MacFeed.Window("W", "") to snap)
+        show(CatalogStream.State(CatalogStream.Status.Retrying(dev.agdroid.core.UiText.raw("нет сети")), dev.agdroid.core.SessionList.build(windows, until - 60), windows = windows))
+        rule.onNodeWithTag("session:B").assertExists()
+        rule.onNodeWithTag("sessions-snoozed").assertDoesNotExist()
     }
 }

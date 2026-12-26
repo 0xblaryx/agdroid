@@ -133,16 +133,21 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         data object AddHost : Screen
         data object Settings : Screen
         data object Welcome : Screen
-        /** [focus] — сессия из уведомления: открыть её вопрос или терминал, когда придёт список. */
-        data class HostDetail(val host: Host, val focus: String? = null) : Screen
+        /**
+         * [focus] — сессия из уведомления: открыть её вопрос или терминал, когда придёт список; [tap] — номер нажатия:
+         * второе по той же сессии иначе равно первому и ничего не делает.
+         */
+        data class HostDetail(val host: Host, val focus: String? = null, val tap: Int = 0) : Screen
         /** [window] — окно каталога сессии: его ждут команды мака (`keymap run --window`). */
         /** [keeping] — размер на это открытие из меню строки (iOS `open(keeping:)`); null — настройка «Сохранять текущий размер». */
-        data class Terminal(val host: Host, val session: CatalogSession, val window: String? = null, val keeping: Boolean? = null) : Screen
+        /** [pane] — половина, с которой открыть: та, что задала вопрос; null — обычный выбор. */
+        data class Terminal(val host: Host, val session: CatalogSession, val window: String? = null, val keeping: Boolean? = null, val pane: String? = null) : Screen
         data class Page(val host: Host, val session: CatalogSession, val window: String? = null) : Screen
     }
 
     /** Переход из уведомления; читает экран при каждом новом интенте. */
     private var notified by mutableStateOf<Screen?>(null)
+    private var taps = 0
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -155,7 +160,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     private fun fromNotification(i: Intent?): Screen? {
         val key = i?.getStringExtra(WatchService.EXTRA_HOST) ?: return null
         val host = store.all().firstOrNull { "${it.user}@${it.address}:${it.port}" == key } ?: return null
-        return Screen.HostDetail(host, i.getStringExtra(WatchService.EXTRA_SESSION))
+        return Screen.HostDetail(host, i.getStringExtra(WatchService.EXTRA_SESSION), ++taps)
     }
 
     private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -248,7 +253,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         // E2E: `am start … --ez assumeAway true` в отладочной сборке — служба считает мак свободным
         val assumeAway = dev.agdroid.BuildConfig.DEBUG && intent.getBooleanExtra(WatchService.EXTRA_ASSUME_AWAY, false)
         if (WatchService.enabled(this)) WatchService.start(this, assumeAway)
-        notified = fromNotification(intent)
+        // пересозданный экран и запуск из недавних получают старый интент: то нажатие уже отработало
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) notified = fromNotification(intent)
         AppLock.hideRecents(this)
         // без сохранённого состояния экран открыт заново, а не пересоздан сменой языка или поворотом
         if (savedInstanceState == null) AppLock.launched()
@@ -286,11 +292,11 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                         Screen.Welcome -> WelcomeScreen(notifications = { NotificationsRow() }, onDone = { screen = Screen.Hosts })
                         Screen.AddHost -> AddHostScreen(onBack = back, onDone = { screen = Screen.HostDetail(it); hosts = store.all() })
                         // свой экран на хост: окно с ответом одного хоста не остаётся над другим, открытым из уведомления
-                        is Screen.HostDetail -> key(s.host.streamKey) { HostDetailScreen(s.host, s.focus, onBack = back,
-                            onOpen = { row, keeping -> screen = if (row.session.isPage) Screen.Page(s.host, row.session, row.window) else Screen.Terminal(s.host, row.session, row.window, keeping) },
+                        is Screen.HostDetail -> key(s.host.streamKey) { HostDetailScreen(s.host, s.focus, s.tap, onBack = back,
+                            onOpen = { row, keeping, pane -> screen = if (row.session.isPage) Screen.Page(s.host, row.session, row.window) else Screen.Terminal(s.host, row.session, row.window, keeping, pane) },
                             onRemoved = { store.remove(s.host); hosts = store.all(); screen = Screen.Hosts },
                             onRenamed = { renamed -> store.save(renamed); hosts = store.all(); screen = s.copy(host = renamed) }) }
-                        is Screen.Terminal -> PaneScreen(s.host, s.session, s.window, s.keeping, onBack = back)
+                        is Screen.Terminal -> PaneScreen(s.host, s.session, s.window, s.keeping, s.pane, onBack = back)
                         is Screen.Page -> {
                             val link = remember(s.host, s.session.id) {
                                 PageLink({ HostLogin.open(s.host) }, s.session.id)
@@ -533,8 +539,8 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     @Composable
-    private fun PaneScreen(host: Host, session: CatalogSession, window: String?, keeping: Boolean?, onBack: () -> Unit) {
-        val first = session.attachPane()
+    private fun PaneScreen(host: Host, session: CatalogSession, window: String?, keeping: Boolean?, wanted: String?, onBack: () -> Unit) {
+        val first = session.attachPane(wanted)
         if (first == null) { LaunchedEffect(Unit) { onBack() }; return } // список такую не открывает
         // разделённая сессия: какая половина на экране; смена отпускает одну панель и берёт другую (как iOS switchPane)
         var shown by remember(host, session.id) { mutableStateOf(first.identity) }
@@ -641,7 +647,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     @Composable
-    private fun HostDetailScreen(host: Host, focus: String?, onBack: () -> Unit, onOpen: (SessionRow.Item, Boolean?) -> Unit, onRemoved: () -> Unit,
+    private fun HostDetailScreen(host: Host, focus: String?, tap: Int, onBack: () -> Unit, onOpen: (SessionRow.Item, Boolean?, String?) -> Unit, onRemoved: () -> Unit,
                                  onRenamed: (Host) -> Unit = {}) {
         // тот же поток, что у фоновой службы: второй catalog subscribe на тот же мак не открываем
         val stream = remember(host) {
@@ -704,7 +710,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             getString(R.string.action_unanswered_unsnooze, host.name, row.session.name),
             dev.agdroid.core.Snooze.unsnoozeArguments(row.session.id, row.window), onOk = { then() })
         // не открылась — говорим почему, окном поверх списка, где бы он ни был прокручен (iOS #1423)
-        fun open(row: SessionRow.Item, keeping: Boolean?) {
+        fun open(row: SessionRow.Item, keeping: Boolean?, pane: String? = null) {
             val why = row.session.notOpening(host.name)
             when {
                 why != null -> outcome = why.get(this@MainActivity)
@@ -713,9 +719,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     // пока будили, сессия могла закончиться
                     val now = stream.state.value.rows.firstOrNull { it is SessionRow.Item && it.session.id == row.session.id } as? SessionRow.Item
                     val gone = if (now == null) getString(R.string.session_not_listed) else now.session.notOpening(host.name)?.get(this@MainActivity)
-                    if (gone != null) outcome = gone else onOpen(now!!, keeping)
+                    if (gone != null) outcome = gone else onOpen(now!!, keeping, pane)
                 }
-                else -> onOpen(row, keeping)
+                else -> onOpen(row, keeping, pane)
             }
         }
         val keyChanged = (state.status as? CatalogStream.Status.Refused)?.keyChanged
@@ -791,19 +797,19 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         created?.let { id ->
             WorkingDialog(stringResource(R.string.working_creating))
             val item = state.rows.firstOrNull { it is SessionRow.Item && it.session.id.equals(id, ignoreCase = true) && it.session.openable } as? SessionRow.Item
-            LaunchedEffect(item != null) { if (item != null) { created = null; onOpen(item, null) } }
+            LaunchedEffect(item != null) { if (item != null) { created = null; onOpen(item, null, null) } }
             LaunchedEffect(id) { kotlinx.coroutines.delay(10_000); if (created == id) { created = null; outcome = getString(R.string.action_not_yet) } }
         }
         working?.let { WorkingDialog(it) }
         outcome?.let { OutcomeDialog(host.name, it) { outcome = null } }
         // из уведомления: как только сессия появится в списке — её вопрос или терминал
-        var focusDone by remember(focus) { mutableStateOf(focus == null) }
+        var focusDone by remember(focus, tap) { mutableStateOf(focus == null) }
         if (!focusDone) {
             val target = state.rows.firstOrNull { it is SessionRow.Item && it.session.id == focus } as? SessionRow.Item
             if (target != null) LaunchedEffect(target.session.id) {
                 focusDone = true
                 if (target.session.question != null) asking = target.session.id
-                else target.session.notOpening(host.name)?.let { outcome = it.get(this@MainActivity) } ?: onOpen(target, null)
+                else target.session.notOpening(host.name)?.let { outcome = it.get(this@MainActivity) } ?: onOpen(target, null, null)
             } else if (state.fresh) LaunchedEffect(Unit) {
                 // окна мака приходят по одному: сессия может быть в том, что ещё не дошло
                 kotlinx.coroutines.delay(3_000)
@@ -842,7 +848,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                     }
                 }
             },
-            onOpenSession = { asking = null; open(row, null) },
+            onOpenSession = { asking = null; open(row, null, question.pane) },
             onDismiss = { asking = null },
         )
         // имя хоста живёт только на телефоне (на iPhone оно задаётся при добавлении): мак об этом не знает

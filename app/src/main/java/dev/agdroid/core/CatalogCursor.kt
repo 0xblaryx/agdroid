@@ -106,7 +106,8 @@ object CatalogDiff {
                 val w = catalogJson.decodeFromJsonElement<CatalogWorkspace>(f["workspace"]!!).copy(sessions = emptyList())
                 ws.filterNot { it.id.eq(w.id) }.insertAt(index(), w)
             }
-            "workspace.changed" -> ws.map { if (it.id.eq(f.str("id"))) it.copy(name = f.str("name") ?: it.name, tint = f.str("tint")) else it }
+            "workspace.changed" -> ws.map { if (it.id.eq(f.str("id"))) it.copy(name = f.str("name") ?: it.name, tint = f.str("tint"),
+                tintOn = (f["tintOn"] as? kotlinx.serialization.json.JsonArray)?.map { p -> p.jsonPrimitive.content }) else it }
             "workspace.removed" -> ws.filterNot { it.id.eq(f.str("id")) }
             "workspace.order" -> ws.reorder(ids()) { it.id }
             "session.added" -> {

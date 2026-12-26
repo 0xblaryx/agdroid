@@ -18,9 +18,12 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 - Text with line breaks is no longer pasted into a program that did not ask for a paste, because each line would run at once. The app says so and the text stays in the Text panel, as on the iPhone.
 - The terminal cursor takes the shape set on the Mac.
 - With two pages over a terminal, one tap on the terminal button shows the terminal.
+- Search and the time filter no longer hide sessions that wait for you, and a found companion is listed under its parent, as on the iPhone.
+- A session's or workspace's color is shown on the icon, the name or both, as chosen on the Mac.
 
 ### Fixed
 
+- An HTML file opened from the terminal is no longer blank.
 - A new theme on the Mac or the phone no longer erases colors and the cursor shape that a program set itself, and a background set by a program fills the whole terminal.
 - A touch that stops scrolling no longer opens the keyboard or a link.
 - A page opened from a localhost link comes back after a lost connection.
@@ -30,6 +33,13 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 - A page's own background covers the whole screen, not only its text.
 - A page at `http://[::1]` opens. If another app on the phone holds the port a localhost page needs, the page takes a different port.
 - A PDF too big for the phone's memory shows an error instead of closing the app.
+- A slow answer from the Mac no longer reconnects a terminal that is still working.
+- The terminal button and closing a page no longer freeze the app while the page waits for the network.
+- After a lost connection the session list no longer goes blank for a moment, and an open question keeps the answer you started.
+- "Open session" on a question opens the half of a split session that asked it.
+- A second tap on a notification of the same session works, and returning to the app no longer opens the session from an old notification.
+- If the window chosen for a new session is closed on the Mac, the app asks you to choose again and does not use another window.
+- A snoozed session returns to the list on time, and the time left counts down, even without a connection.
 
 ## [0.13.1] - 2026-12-26
 

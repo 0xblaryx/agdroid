@@ -161,6 +161,7 @@ fun SessionRow.Item.busyOrChanged(cutoff: Double): Boolean =
 /**
  * Что показать после поиска, фильтров и свёрнутых папок. Заголовок без видимых сессий убираем; свёрнутая папка
  * остаётся заголовком (без поиска), чтобы её можно было развернуть. При поиске и фильтре папки не сворачиваются, как в iOS.
+ * «Ждут вас» поиск и фильтр по времени не сужают, а у найденного компаньона остаётся и родитель (iOS `SessionList.narrowed`).
  * С [flagged] в папках остаются только отмеченные сессии, компаньон стоит отдельно как «родитель › компаньон»,
  * а «Ждут вас» сужается, только если включено [flaggedNeedsYou] (iOS `SessionList.narrowed`, `FlaggedNeedsYou`).
  */
@@ -188,6 +189,7 @@ fun visibleRows(rows: List<SessionRow>, query: String, folded: Set<String>, cuto
     var hidden = false
     var windowFolded = false
     var section: SessionRow.Kind? = null
+    var parent: SessionRow.Item? = null
     for (r in rows) when (r) {
         is SessionRow.Header -> { section = r.kind; when {
             // свёрнутое окно — один заголовок, его папки и сессии скрыты; поиск и фильтр окна не сворачивают, как в iOS
@@ -211,9 +213,12 @@ fun visibleRows(rows: List<SessionRow>, query: String, folded: Set<String>, cuto
             if (r.section != null && header != null && header.kind != r.section) header = null
             val item = if (flagged && !needs) r.copy(indent = 0, parentName = r.companionOf) else r
             if (flagged && (!needs || flaggedNeedsYou) && item.session.flagged != true) continue
-            if (hidden || (windowFolded && !needs) || !item.matches(query) || (cutoff != null && !item.busyOrChanged(cutoff))) continue
+            if (item.indent == 0) parent = item.takeIf { !needs }
+            if (hidden || (windowFolded && !needs)) continue
+            if (!needs && (!item.matches(query) || (cutoff != null && !item.busyOrChanged(cutoff)))) continue
             window?.let { out += it }; window = null
             header?.let { out += it }; header = null
+            if (item.indent == 0) parent = null else { parent?.let { out += it }; parent = null }
             out += item
         }
     }
@@ -264,10 +269,14 @@ fun SessionsScreen(
     // читается при каждом показе: настройку меняют на другом экране
     val flaggedNeedsYou = SessionsShown.flaggedNeedsYou(context)
     val sidebarPanels = SessionsShown.sidebarPanels(context)
+    // часы, как TimelineView в iOS: отсечка фильтра и сроки snooze идут, даже когда каталог молчит
+    val now by produceState(System.currentTimeMillis()) { while (true) { delay(30_000); value = System.currentTimeMillis() } }
+    val all = remember(state.rows, state.windows, now) {
+        if (state.windows.none { w -> w.second.workspaces.any { f -> f.sessions.any { it.snooze != null } } }) state.rows
+        else dev.agdroid.core.SessionList.build(state.windows, now / 1000.0)
+    }
     // ждущая сессия не пропадает молча: фильтр говорит, сколько их скрыто (iOS SessionsView)
-    val hiddenWaiting = if (flaggedNeedsYou) hiddenFromNeedsYou(state.rows) else 0
-    // часы для фильтра: отсечка сдвигается, даже когда каталог молчит
-    val now by produceState(System.currentTimeMillis(), within) { while (within != null) { delay(30_000); value = System.currentTimeMillis() } }
+    val hiddenWaiting = if (flaggedNeedsYou) hiddenFromNeedsYou(all) else 0
     val cutoff = within?.let { now / 1000.0 - it * 60 }
     Scaffold(
         modifier = Modifier.readableScreen(MaterialTheme.colorScheme.background),
@@ -352,7 +361,7 @@ fun SessionsScreen(
         },
     ) { inner ->
         PullToRefreshBox(isRefreshing = false, onRefresh = onRetry, modifier = Modifier.padding(inner).fillMaxSize()) {
-            val rows = visibleRows(state.rows, query, folded, cutoff, flaggedOnly, flaggedNeedsYou)
+            val rows = visibleRows(all, query, folded, cutoff, flaggedOnly, flaggedNeedsYou)
             Column(Modifier.fillMaxSize()) {
             // поле поиска над списком: иначе список, прокрученный к первому разделу, прячет его выше экрана
             if (searching) {
@@ -392,9 +401,10 @@ fun SessionsScreen(
                     }
                     else if (state.refused.isEmpty()) item { Text(stringResource(R.string.sessions_none), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 }
-                if (query.isNotBlank() && rows.none { it is SessionRow.Item }) {
+                val none = rows.none { it is SessionRow.Item && it.section != SessionRow.Kind.NEEDS_YOU }
+                if (query.isNotBlank() && none) {
                     item { Text(stringResource(R.string.search_nothing, query), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                } else if (shown != SessionsShown.ALL && state.rows.any { it is SessionRow.Item } && rows.none { it is SessionRow.Item }) {
+                } else if (shown != SessionsShown.ALL && state.rows.any { it is SessionRow.Item } && none) {
                     item {
                         val text = if (flaggedOnly) stringResource(R.string.filter_flagged_none) else stringResource(R.string.filter_nothing, spanLabel(within!!))
                         Text(text, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -509,10 +519,9 @@ private fun SectionHeader(h: SessionRow.Header, folded: Boolean, foldable: Boole
             Modifier.fillMaxWidth().clickable(onClick = onToggle).padding(start = 28.dp, end = 24.dp, top = 12.dp, bottom = 6.dp).testTag("workspace:${h.title}"),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val tint = tintColor(h.tint)
-            Icon(Icons.Outlined.GridView, null, Modifier.size(14.dp), tint = tint ?: MaterialTheme.colorScheme.onSurfaceVariant)
+            Icon(Icons.Outlined.GridView, null, Modifier.size(14.dp), tint = tintColor(h.tint, h.tintOn, "icon") ?: MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.width(8.dp))
-            Text(h.title, style = MaterialTheme.typography.labelLarge, color = tint ?: MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+            Text(h.title, style = MaterialTheme.typography.labelLarge, color = tintColor(h.tint, h.tintOn, "name") ?: MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
             Icon(Icons.Outlined.ExpandMore, stringResource(if (folded) R.string.expand else R.string.collapse), Modifier.size(20.dp).rotate(if (folded) -90f else 0f),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -653,7 +662,6 @@ private fun SessionItemRow(row: SessionRow.Item, needs: Boolean, group: Pair<Int
     val label = statusLabel(s)
     val enabled = s.openable || s.isPage || s.question != null
     val alpha = if (enabled) 1f else 0.5f
-    val tint = tintColor(s.tint)
     // плотная строка, как в iOS: значок 20, имя 16 sp, подпись 13 sp, отступы 10 — вместо высокого ListItem
     Row(
         Modifier
@@ -667,13 +675,13 @@ private fun SessionItemRow(row: SessionRow.Item, needs: Boolean, group: Pair<Int
             .testTag("session:${s.id}"),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(sessionIcon(s), null, Modifier.size(20.dp), tint = (tint ?: MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = alpha))
+        Icon(sessionIcon(s), null, Modifier.size(20.dp), tint = (tintColor(s.tint, s.tintOn, "icon") ?: MaterialTheme.colorScheme.onSurfaceVariant).copy(alpha = alpha))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             val name = dev.agdroid.core.TextSymbols.plain(listOfNotNull(row.place, row.parentName?.let { "$it › ${s.name}" } ?: s.name).joinToString(" · "))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 16.sp, modifier = Modifier.weight(1f, fill = false),
-                    color = (tint ?: MaterialTheme.colorScheme.onSurface).copy(alpha = alpha))
+                    color = (tintColor(s.tint, s.tintOn, "name") ?: MaterialTheme.colorScheme.onSurface).copy(alpha = alpha))
                 // iOS заливает значок отмеченной сессии; у значков Material заливка почти не видна, поэтому флажок
                 if (s.flagged == true && !plainIcon) {
                     Spacer(Modifier.width(6.dp))

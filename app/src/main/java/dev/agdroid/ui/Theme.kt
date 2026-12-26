@@ -143,6 +143,9 @@ fun statusColor(s: dev.agdroid.core.CatalogStatus): Color = tintColor(s.color) ?
     else -> Color.Transparent
 }
 
+/** Цвет оттенка для части строки (`icon`, `name`); null — эту часть он не красит. */
+fun tintColor(tint: String?, on: List<String>?, part: String): Color? = if (dev.agdroid.core.tintShows(on, part)) tintColor(tint) else null
+
 /** Оттенок agterm (`red`…`mint` или `#rrggbb`) в цвет; null — нет оттенка. */
 fun tintColor(tint: String?): Color? {
     // розовый не системный: системный почти не отличить от красного на строке (agterm TintColor.pinkHex, 4605ae4e)

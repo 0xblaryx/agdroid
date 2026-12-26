@@ -125,6 +125,9 @@ class CatalogStream(
         }
         val hostKind = if (feed is ServerFeed) "server" else "mac"
         if (_state.value.hostKind != hostKind) _state.value = _state.value.copy(hostKind = hostKind)
+        // после обрыва мак шлёт список окон, потом каталоги по одному: пока окна нет, показываем его прошлый каталог,
+        // иначе список мигнул бы пустым и закрыл карточку вопроса с начатым ответом (iOS HostSessions.catalogs)
+        val last = _state.value.windows.associateTo(mutableMapOf()) { it.first.id to it.second }
         val s = c.open(Remote.agtermctl("catalog subscribe"))
         val out = s.stdin
         send(out, listOf(feed.hello()))
@@ -148,11 +151,13 @@ class CatalogStream(
                 r.hostRefused?.let { return Outcome.Refused(it) }
                 if (r.restart) return Outcome.Retry(r.restartReason ?: UiText.of(R.string.mac_bad_frame))
                 if (r.changed) {
-                    val ready = feed.windows.mapNotNull { w -> feed.snapshot(w.id)?.let { w to it } }
-                    if (ready.isNotEmpty()) onSnapshot()
+                    val ready = feed.windows.mapNotNull { w -> (feed.snapshot(w.id) ?: last[w.id].takeIf { w.id !in feed.refusals })?.let { w to it } }
+                    val old = ready.count { feed.snapshot(it.first.id) == null }
+                    if (ready.size > old) onSnapshot()
+                    ready.forEach { (w, snap) -> last[w.id] = snap }
                     val checked = if (ready.any { it.second.versions != null }) ready.any { it.second.versions?.checkedClose == true }
                         else feed.versions?.checkedClose == true
-                    _state.value = State(Status.Live, SessionList.build(ready), fresh = true, windows = ready,
+                    _state.value = State(Status.Live, SessionList.build(ready), fresh = old == 0, windows = ready,
                         checkedClose = checked,
                         refused = feed.windows.mapNotNull { w -> feed.refusals[w.id]?.let { w to it } },
                         loading = feed.windows.any { feed.snapshot(it.id) == null && it.id !in feed.refusals },

@@ -65,6 +65,8 @@ data class CatalogSession(
     val page: JsonObject? = null,
     val flagged: Boolean? = null,
     val tint: String? = null,
+    /** Что красит [tint]: `icon`, `name` или оба (agtermCore SidebarTint). */
+    val tintOn: List<String>? = null,
     val context: String? = null,
     val status: CatalogStatus? = null,
     val statusSince: Double? = null,
@@ -84,10 +86,11 @@ data class CatalogSession(
     /** В сессии работает агент (есть статус или контекст): ему после смены размера нужен Ctrl+L. */
     val hasAgent get() = status != null || !context.isNullOrBlank()
 
-    /** Панель для терминала (docs/protocol/01 §3.1): панель статуса, иначе первая с запущенным демоном. */
-    fun attachPane(): CatalogPane? {
+    /** Панель для терминала (docs/protocol/01 §3.1): [wanted] (задала вопрос), панель статуса, иначе первая с запущенным демоном. */
+    fun attachPane(wanted: String? = null): CatalogPane? {
         val live = panes.filter { it.held != true && it.endpoint != null }
-        return live.firstOrNull { it.identity.equals(status?.pane, ignoreCase = true) } ?: live.firstOrNull()
+        return live.firstOrNull { it.identity.equals(wanted, ignoreCase = true) }
+            ?: live.firstOrNull { it.identity.equals(status?.pane, ignoreCase = true) } ?: live.firstOrNull()
     }
 
     /** Почему нажатие на строку не откроет сессию; null — откроет (iOS `HostSessions.openPane`, #1423). */
@@ -104,11 +107,16 @@ data class CatalogSession(
     }
 }
 
+/** Красит ли оттенок часть строки; без списка или с незнакомыми частями — только значок, как на маке. */
+fun tintShows(on: List<String>?, part: String): Boolean =
+    on.orEmpty().filter { it == "icon" || it == "name" }.ifEmpty { listOf("icon") }.contains(part)
+
 @Serializable
 data class CatalogWorkspace(
     val id: String,
     val name: String,
     val tint: String? = null,
+    val tintOn: List<String>? = null,
     val root: Boolean? = null,
     val sessions: List<CatalogSession> = emptyList(),
 )

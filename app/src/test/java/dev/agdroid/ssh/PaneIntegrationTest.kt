@@ -87,7 +87,7 @@ class PaneIntegrationTest {
         val up = java.util.concurrent.atomic.AtomicBoolean(true)
         val c = PaneController(
             { if (!up.get()) throw java.io.IOException("no route"); HostConnection.open("127.0.0.1", mac.port, "me", HostCheck.Pinned(mac.hostKeyLine), HostConnection.Auth.Key(phone)) },
-            pane, agent = false, presenceEveryMs = 200, backoffMs = { 100 },
+            pane, agent = false, presenceEveryMs = 200, backoffMs = { 100 }, probeMs = 1_000,
         ).also { controller = it }
         c.start(50, 26, Screen(c))
         waitFor(what = "Live") { c.typable }
@@ -228,5 +228,20 @@ class PaneIntegrationTest {
         assertEquals("50x26", mac.attachSizes[0])
         assertTrue(mac.attaches[0].contains("'ZMX_MANAGED_CLAIM=1'"))
         assertTrue(screen.grids.isEmpty())
+    }
+
+    // мак раз не ответил на проверку: живой терминал рвался и открывался заново
+    @Test fun oneMissedProbeKeepsTheTerminal() {
+        val c = PaneController(
+            { HostConnection.open("127.0.0.1", mac.port, "me", HostCheck.Pinned(mac.hostKeyLine), HostConnection.Auth.Key(phone)) },
+            pane, agent = false, presenceEveryMs = 200, backoffMs = { 100 }, probeMs = 500,
+        ).also { controller = it }
+        c.start(50, 26, Screen(c))
+        waitFor(what = "Live") { c.typable }
+        val missed = java.util.concurrent.atomic.AtomicBoolean()
+        mac.mute = { it.contains("version --json") && missed.compareAndSet(false, true) }
+        waitFor(what = "проверка без ответа") { missed.get() && !c.presenceOk }
+        waitFor(what = "ввод снова открыт") { c.typable }
+        assertEquals(1, mac.attaches.size)
     }
 }

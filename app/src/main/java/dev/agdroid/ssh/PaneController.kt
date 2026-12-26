@@ -30,6 +30,7 @@ class PaneController(
     private val backoffMs: (Int) -> Long = { n -> (1000L shl (n - 1).coerceIn(0, 5)).coerceAtMost(30_000) },
     /** «Сохранять размер мака» (iOS `keepsHostSize`): читается перед каждым attach. */
     private val keepHostSize: () -> Boolean = { false },
+    private val probeMs: Long = 8_000,
 ) : RemotePty {
 
     sealed interface Phase {
@@ -70,6 +71,9 @@ class PaneController(
     /** Мак отказал ключу: сами больше не стучимся, пока человек не нажмёт «Забрать». */
     @Volatile private var refusal: UiText? = null
     @Volatile private var pending: Pair<Boolean, String?>? = null
+    /** Терминал сейчас читает из [conn]. */
+    @Volatile private var attached = false
+    private var misses = 0
 
     override fun start(columns: Int, rows: Int, sink: RemotePty.Sink) {
         cols = columns; this.rows = rows; this.sink = sink
@@ -106,7 +110,7 @@ class PaneController(
     fun takeBack() {
         val old = session
         thread(name = "pane-take") {
-            synchronized(lock) { attachSerial++ }
+            synchronized(lock) { attachSerial++; attached = false }
             refusal = null
             runCatching { old?.close() }
             attach(claim = true, reclaim = null, failures = 0)
@@ -180,7 +184,12 @@ class PaneController(
 
     private fun connection(): HostConnection = synchronized(lock) {
         // мёртвое закрываем до нового: терминал читает из него и иначе показывал бы «на связи», пока сети нет
-        conn?.takeIf { it.isAlive() } ?: run { runCatching { conn?.close() }; conn = null; connect().also { conn = it } }
+        conn?.takeIf { it.isAlive(probeMs) }?.also { misses = 0 } ?: run {
+            // одна проверка без ответа — ещё не обрыв: занятый мак или заминка сети; ввод до следующей всё равно закрыт
+            if (attached && ++misses < 2) throw java.io.IOException("no answer")
+            misses = 0
+            runCatching { conn?.close() }; conn = null; connect().also { conn = it }
+        }
     }
 
     private fun attach(claim: Boolean, reclaim: String?, failures: Int) {
@@ -211,6 +220,7 @@ class PaneController(
         try {
             val buf = ByteArray(16 * 1024)
             val input = s.stdout
+            attached = true
             while (true) {
                 val n = input.read(buf)
                 if (n < 0) break
@@ -219,6 +229,7 @@ class PaneController(
                 if (tail.length > 512) tail.delete(0, tail.length - 256)
             }
         } catch (_: Exception) {}
+        if (serial == synchronized(lock) { attachSerial }) attached = false
         s.waitForCondition(ChannelCondition.EXIT_STATUS, 1000)
         val exit = s.exitStatus
         runCatching { s.close() }
@@ -283,4 +294,4 @@ class PaneController(
     }
 }
 
-fun HostConnection.isAlive(): Boolean = runCatching { run(Remote.agtermctl("version --json"), timeoutMs = 8000); true }.getOrDefault(false)
+fun HostConnection.isAlive(timeoutMs: Long = 8000): Boolean = runCatching { run(Remote.agtermctl("version --json"), timeoutMs = timeoutMs); true }.getOrDefault(false)

@@ -396,6 +396,8 @@ fun PageWeb(
                         }
 
                         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                            // так WebView сообщает и о своём loadDataWithBaseURL: ответ здесь оставил бы страницу пустой
+                            if (request.url.scheme == "data") return null
                             if (document) return forbidden()
                             // отправку формы (POST) shouldOverrideUrlLoading не видит: чужой адрес останавливаем здесь, а по 204 WebView остаётся на странице
                             if (request.url.host != origin) return if (request.isForMainFrame && !allowed(request.url.toString()))

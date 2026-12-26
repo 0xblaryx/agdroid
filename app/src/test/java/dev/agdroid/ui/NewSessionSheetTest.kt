@@ -44,4 +44,23 @@ class NewSessionSheetTest {
         rule.onNodeWithTag("new-session-create").performClick()
         assertEquals(SessionAction.NewWorkspace("docs") to "WIN-2", picked.last())
     }
+
+    // выбранное окно закрыли на маке, пока вводили имя: папка создавалась в другом окне
+    @Test fun aWindowClosedMeanwhileIsChosenAnew() {
+        val work = MacFeed.Window("WIN-1", "Работа") to CatalogSnapshot("e", 1, "C1", listOf(CatalogWorkspace("WS-1", "api")))
+        val home = MacFeed.Window("WIN-2", "Дом") to CatalogSnapshot("e", 1, "C2", listOf(CatalogWorkspace("WS-2", "notes")))
+        val windows = androidx.compose.runtime.mutableStateOf(listOf(work, home))
+        val picked = mutableListOf<Pair<SessionAction, String>>()
+        rule.setContent { MaterialTheme { NewSessionSheet(windows.value, emptyList(), loading = false, onPick = { a, w -> picked += a to w }, onDismiss = {}) } }
+        rule.onNode(hasText("Дом") and hasClickAction()).performScrollTo().performClick()
+        rule.onNodeWithTag("new-session-workspace-name").performScrollTo().performTextInput("docs")
+        windows.value = listOf(work)
+        rule.onNodeWithTag("new-session").performScrollToNode(hasTestTag("new-session-create"))
+        rule.onNodeWithTag("new-session-create").performClick()
+        assertEquals(emptyList<Any>(), picked)
+        rule.onNode(hasText("Работа") and hasClickAction()).performScrollTo().performClick()
+        rule.onNodeWithTag("new-session").performScrollToNode(hasTestTag("new-session-create"))
+        rule.onNodeWithTag("new-session-create").performClick()
+        assertEquals(SessionAction.NewWorkspace("docs") to "WIN-1", picked.single())
+    }
 }

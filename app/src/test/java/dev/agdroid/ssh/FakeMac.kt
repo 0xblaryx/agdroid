@@ -108,6 +108,8 @@ class FakeMac : AutoCloseable {
     /** Что мак отвечает вместо `catalog.windows` и каталога окна: пустой список, отказ окна. */
     @Volatile var windowsReply: String? = null
     @Volatile var windowRefusal: String? = null
+    /** Каталог окна ещё в пути: список окон мак прислал, а на запрос окна молчит. */
+    @Volatile var windowHeld = false
     /** Не отвечать вообще (для сторожа тишины). */
     @Volatile var silentCatalog = false
     /** Команды, на которые мак не отвечает вовсе: сеть пропала, а соединение не порвалось. */
@@ -139,6 +141,9 @@ class FakeMac : AutoCloseable {
     val port get() = server.port
     val hostKeyLine get() = ecOpenSsh(hostKey)
     val hostFingerprint get() = Remote.fingerprint(Base64.getDecoder().decode(hostKeyLine.substringAfter(' ')))
+
+    /** Открытые ssh-соединения телефона. */
+    val connections get() = server.activeSessions.size
 
     override fun close() = server.stop(true)
 
@@ -295,6 +300,7 @@ class FakeMac : AutoCloseable {
                 }
                 when {
                     line.startsWith("""{"hello"""") -> { write(if (checkedClose) fixture[0].replace("\"live\":true", "\"checkedClose\":true,\"live\":true") else fixture[0]); write(windowsReply ?: fixture[1]) }
+                    windowHeld && line.contains("\"catalog.window\"") -> {}
                     line.contains("\"catalog.window\"") && line.contains("\"hello\"") -> windowRefusal?.let {
                         write("""{"frame":{"kind":"refused","reason":"$it"},"kind":"catalog.window","window":"7AD05211-9E89-434B-BA33-41F431BE096D"}""")
                     } ?: fixture.drop(2).forEach { write(if (checkedClose) it.replace("\"live\":true", "\"checkedClose\":true,\"live\":true") else it) }

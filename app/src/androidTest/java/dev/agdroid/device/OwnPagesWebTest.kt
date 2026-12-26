@@ -1,0 +1,50 @@
+package dev.agdroid.device
+
+import android.graphics.Color
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import dev.agdroid.core.PageSource
+import dev.agdroid.core.PresentationPage
+import dev.agdroid.ssh.PageServeClient
+import dev.agdroid.ui.PageWeb
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Страницы, HTML которых собирает само приложение, видны в настоящем WebView: он спрашивает перехватчик и о них, и
+ * отказ оставлял белый экран, а страница считалась загруженной.
+ */
+@RunWith(AndroidJUnit4::class)
+class OwnPagesWebTest {
+    @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
+    private val red = Color.rgb(200, 30, 30)
+
+    private fun shows(source: PageSource, files: Map<String, Pair<String, ByteArray>>) {
+        rule.setContent {
+            PageWeb(PresentationPage("11111111-1111-1111-1111-111111111111", "T", "x", source),
+                { path -> files.getValue(path).let { PageServeClient.Response(it.first, it.second) } }, Modifier.fillMaxSize())
+        }
+        rule.waitUntil(15_000) {
+            val b = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot() ?: return@waitUntil false
+            (0 until b.height step 20).any { b.getPixel(b.width / 2, it) == red }
+        }
+    }
+
+    private val picture = java.io.ByteArrayOutputStream().also {
+        android.graphics.Bitmap.createBitmap(900, 900, android.graphics.Bitmap.Config.ARGB_8888).apply { eraseColor(red) }
+            .compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+    }.toByteArray()
+
+    @Test fun aPicture() = shows(PageSource.Image("/n/p.png", null, null), mapOf("/n/p.png" to ("image/png" to picture)))
+
+    @Test fun markdownWithAPicture() = shows(PageSource.Markdown("/n/r.md"),
+        mapOf("/n/r.md" to ("text/markdown" to "# Hi\n\n![](p.png)".toByteArray()), "/n/p.png" to ("image/png" to picture)))
+
+    @Test fun anHtmlDocument() = shows(PageSource.Document("/n/d.html"),
+        mapOf("/n/d.html" to ("text/html" to "<div style='background:rgb(200,30,30);height:600px'></div>".toByteArray())))
+}
