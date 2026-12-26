@@ -35,9 +35,8 @@ class PageLink(
 
     private val _state = MutableStateFlow<Phase>(Phase.Opening)
     val state: StateFlow<Phase> = _state
-    private val lock = Object()
     @Volatile private var closing = false
-    private var conn: HostConnection? = null
+    @Volatile private var conn: HostConnection? = null
     @Volatile private var client: PageServeClient? = null
     private var shown: PresentationPage? = null
 
@@ -46,7 +45,10 @@ class PageLink(
     private fun open(failures: Int) {
         if (closing) return
         val result = try {
-            val c = synchronized(lock) { conn ?: connect().also { conn = it } }
+            val c = conn ?: connect().also {
+                conn = it
+                if (closing) { it.close(); throw java.io.IOException("closed") } // ушли, пока соединялись
+            }
             PageAttach.expect(c.pageClaim(claim), expectPage)
         } catch (e: Exception) {
             dropConnection()
@@ -59,7 +61,7 @@ class PageLink(
                 shown = page
                 if (page.source.usesChannel) {
                     try {
-                        client = synchronized(lock) { conn!! }.pageServe(page.token) { onChannelLost() }
+                        client = conn!!.pageServe(page.token) { onChannelLost() }
                     } catch (e: Exception) {
                         dropConnection(); return retry(failures + 1, UiText.from(e))
                     }
@@ -89,7 +91,8 @@ class PageLink(
         }
     }
 
-    private fun dropConnection() = synchronized(lock) { runCatching { conn?.close() }; conn = null }
+    /** Без замка: [close] зовёт главный поток, а соединение может подниматься долго. */
+    private fun dropConnection() { runCatching { conn?.close() }; conn = null }
 
     /** Файл страницы по абсолютному пути на маке; во время переподключения ждёт новый канал до [timeoutMs]. */
     fun fetch(path: String, timeoutMs: Long = 30_000): PageServeClient.Response {
@@ -102,16 +105,8 @@ class PageLink(
         }
     }
 
-    /** Запрос страницы к маку ([PageServeClient.bridge]); во время переподключения ждёт новый канал. */
-    fun bridge(request: String): String {
-        val until = System.currentTimeMillis() + 30_000
-        while (true) {
-            val c = client
-            if (c != null && !c.closed) return c.bridge(request)
-            if (closing || System.currentTimeMillis() > until) throw PageServeClient.Failed("no channel")
-            Thread.sleep(100)
-        }
-    }
+    /** Запрос страницы к маку ([PageServeClient.bridge]); без канала — отказ сразу: нажатие не должно сработать позже, на новом. */
+    fun bridge(request: String): String = client?.takeIf { !it.closed }?.bridge(request) ?: throw PageServeClient.Failed("no channel")
 
     /** Уход с экрана: снимаем каналы, страница на маке остаётся. */
     override fun close() {

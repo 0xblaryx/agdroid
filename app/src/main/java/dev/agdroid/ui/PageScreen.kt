@@ -389,6 +389,9 @@ fun PageWeb(
                         } == true
                     }
                     webViewClient = object : WebViewClient() {
+                        /** Об ответе с ошибкой WebView сообщает до начала показа этой же страницы: оно не должно стереть ошибку. */
+                        private var refused: String? = null
+
                         // без ответа true система закрывает всё приложение
                         override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
                             if (web === view) { web = null; control.web = null; canBack = false; canForward = false; loading = false; error = stopped; gone = true }
@@ -437,6 +440,7 @@ fun PageWeb(
                         }
 
                         override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                            if (url != null && url == refused) return
                             loading = true; error = null
                             onLoad(WebLoad("loading", canGoBack = view.canGoBack(), canGoForward = view.canGoForward()), address(url))
                         }
@@ -445,6 +449,7 @@ fun PageWeb(
                             canBack = view.canGoBack(); canForward = view.canGoForward()
                         }
                         override fun onPageFinished(view: WebView, url: String?) {
+                            refused = null
                             loading = false; canBack = view.canGoBack(); canForward = view.canGoForward()
                             // у документа из loadData WebView подставляет в заголовок адрес («about:blank»): это не заголовок
                             // без <title> WebView отдаёт адрес (у своего хоста — без схемы): это не заголовок.
@@ -461,6 +466,7 @@ fun PageWeb(
                         }
                         override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, r: WebResourceResponse) {
                             if (request.isForMainFrame && request.url.host == origin) {
+                                refused = request.url.toString()
                                 error = "${r.statusCode} ${r.reasonPhrase}"; loading = false
                                 onLoad(WebLoad("failed", error = error), address(request.url.toString()))
                             }

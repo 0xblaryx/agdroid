@@ -74,27 +74,69 @@ class PaneController(
     /** Терминал сейчас читает из [conn]. */
     @Volatile private var attached = false
     private var misses = 0
+    /** Приложение в фоне: панель отпущена, соединений не открываем. Меняется только на [life]. */
+    @Volatile private var paused = false
+    /** Уход в фон и возврат по очереди: вернуться можно, лишь когда уход закончен. */
+    private val life = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "pane-life").apply { isDaemon = true } }
+    /** С чем шёл последний attach: claim и reclaim. */
+    @Volatile private var asked: Pair<Boolean, String?> = true to null
 
     override fun start(columns: Int, rows: Int, sink: RemotePty.Sink) {
         cols = columns; this.rows = rows; this.sink = sink
         thread(name = "pane-open") {
-            renewPresence() // сначала аренда, потом attach
-            val refused = refusal
             thread(name = "pane-presence", isDaemon = true) {
                 while (!closing) {
                     Thread.sleep(if (presenceOk) presenceEveryMs else minOf(2000, presenceEveryMs))
-                    if (!closing && refusal == null) renewPresence()
+                    if (!closing && !paused && refusal == null) renewPresence()
                 }
             }
-            if (refused != null) _state.value = Phase.Failed(refused) else attach(claim = true, reclaim = null, failures = 0)
+            begin(claim = true, reclaim = null)
         }
     }
+
+    /** Сначала аренда, потом attach. */
+    private fun begin(claim: Boolean, reclaim: String?) {
+        renewPresence()
+        val refused = refusal
+        if (refused != null) _state.value = Phase.Failed(refused) else attach(claim, reclaim, failures = 0)
+    }
+
+    /**
+     * Приложение ушло в фон (iOS `PaneSession.leaveForBackground`): отпускаем панель, иначе телефон в кармане держал бы
+     * её размер и вопросы. Маку ничего не передаём: он заберёт её сам, если ей там займутся.
+     */
+    fun pause() = later {
+        if (paused || closing) return@later
+        paused = true
+        val s = synchronized(lock) {
+            attachSerial++; attached = false
+            tracker?.takeIf { it.role != null }?.let { asked = false to it.reclaimAfterDrop(asked.first, asked.second) }
+            session.also { session = null }
+        }
+        if (_state.value == Phase.Live || _state.value == Phase.TakenBack) _state.value = Phase.Reconnecting(UiText.of(R.string.link_dropped))
+        release(s, conn)
+        synchronized(lock) { runCatching { conn?.close() }; conn = null }
+        _presence.value = false
+    }
+
+    /** Приложение снова на экране: панель возвращается, если на маке ею не занялись (`reclaim`). */
+    fun resume() = later {
+        if (!paused || closing) return@later
+        paused = false
+        if (_state.value != Phase.Opening && _state.value !is Phase.Reconnecting) return@later
+        val (claim, reclaim) = asked
+        thread(name = "pane-open") { begin(claim, reclaim) }
+    }
+
+    private fun later(what: () -> Unit) { runCatching { life.execute(what) } } // после close() очередь закрыта
 
     /** Отчёт о роли из эмулятора (OSC 2 `zmx-role;…` без префикса). */
     fun onRoleReport(text: String) {
         val report = ZmxLead.parse(text) ?: return
         val t = tracker ?: return
-        when (t.accept(report) ?: return) {
+        val role = t.accept(report) ?: return
+        if (paused) return
+        when (role) {
             ZmxLead.Role.LEADER -> {
                 _state.value = Phase.Live
                 thread(isDaemon = true) {
@@ -154,18 +196,20 @@ class PaneController(
     override fun close() {
         if (closing) return
         closing = true
+        life.shutdown() // начатый уход в фон закончится
         val s = session
-        thread(name = "pane-close") {
-            runCatching { s?.close() }
-            val c = conn
-            if (c != null && pane.endpoint != null && agentNow(c)) {
-                Thread.sleep(1500)
-                runCatching { c.run(ZmxLead.typeCommand(pane), stdin = "\u000c", timeoutMs = 5000) }
-            }
-            // снять аренду и дождаться ответа до закрытия соединения (§4 п.4)
-            runCatching { c?.questionPresence(pane.identity, viewer, close = true) }
-            runCatching { c?.close() }
+        thread(name = "pane-close") { release(s, conn) }
+    }
+
+    private fun release(s: Session?, c: HostConnection?) {
+        runCatching { s?.close() }
+        if (c != null && s != null && pane.endpoint != null && agentNow(c)) {
+            Thread.sleep(1500)
+            runCatching { c.run(ZmxLead.typeCommand(pane), stdin = "\u000c", timeoutMs = 5000) }
         }
+        // снять аренду и дождаться ответа до закрытия соединения (§4 п.4)
+        runCatching { c?.questionPresence(pane.identity, viewer, close = true) }
+        runCatching { c?.close() }
     }
 
     private fun renewPresence() {
@@ -183,18 +227,23 @@ class PaneController(
     }
 
     private fun connection(): HostConnection = synchronized(lock) {
+        if (paused || closing) throw java.io.IOException("closed")
         // мёртвое закрываем до нового: терминал читает из него и иначе показывал бы «на связи», пока сети нет
         conn?.takeIf { it.isAlive(probeMs) }?.also { misses = 0 } ?: run {
             // одна проверка без ответа — ещё не обрыв: занятый мак или заминка сети; ввод до следующей всё равно закрыт
             if (attached && ++misses < 2) throw java.io.IOException("no answer")
             misses = 0
             runCatching { conn?.close() }; conn = null; connect().also { conn = it }
-        }
+        }.also { if (closing) { it.close(); throw java.io.IOException("closed") } } // ушли, пока соединялись
     }
 
     private fun attach(claim: Boolean, reclaim: String?, failures: Int) {
         if (closing) return
-        val serial = synchronized(lock) { ++attachSerial }
+        val serial = synchronized(lock) {
+            asked = claim to reclaim
+            if (paused) return // продолжит [resume]
+            ++attachSerial
+        }
         val nonce = ZmxLead.newNonce()
         val t = LeadTracker(nonce)
         tracker = t
@@ -205,9 +254,9 @@ class PaneController(
         } catch (e: Exception) {
             if (e.waitsForUser) { refusal = UiText.from(e); _state.value = Phase.Failed(UiText.from(e)); return }
             // attach даже не открылся: повторяем с теми же параметрами
-            return retry(UiText.from(e), claim, reclaim, failures)
+            return retry(serial, UiText.from(e), claim, reclaim, failures)
         }
-        session = s
+        if (!synchronized(lock) { (serial == attachSerial).also { if (it) session = s } }) { runCatching { s.close() }; return }
         // дедлайн открытия: без отчёта о роли за 10 с считаем, что не открылось
         thread(isDaemon = true) {
             Thread.sleep(openDeadlineMs)
@@ -240,7 +289,7 @@ class PaneController(
             tail.contains("agterm: remote session is gone") -> finish(Phase.Gone(UiText.of(R.string.session_gone)))
             exit != null -> finish(Phase.Gone(if (exit == 0) UiText.of(R.string.session_ended) else UiText.of(R.string.session_ended_code, exit)))
             // переподключение не делает claim, только reclaim (docs §3.4)
-            else -> retry(UiText.of(R.string.link_dropped), claim = false, reclaim = t.reclaimAfterDrop(claim, reclaim), failures = if (t.role != null) 0 else failures)
+            else -> retry(serial, UiText.of(R.string.link_dropped), claim = false, reclaim = t.reclaimAfterDrop(claim, reclaim), failures = if (t.role != null) 0 else failures)
         }
     }
 
@@ -280,11 +329,13 @@ class PaneController(
         retrySize()
     }
 
-    private fun retry(reason: UiText, claim: Boolean, reclaim: String?, failures: Int) {
-        if (closing) return
+    private fun retry(serial: Int, reason: UiText, claim: Boolean, reclaim: String?, failures: Int) {
+        fun replaced() = closing || serial != synchronized(lock) { attachSerial }
+        if (replaced()) return
         _state.value = Phase.Reconnecting(reason)
         runCatching { conn?.close() }; conn = null
         Thread.sleep(backoffMs(failures + 1))
+        if (replaced()) return // «Забрать» или уход в фон
         attach(claim = claim, reclaim = reclaim, failures = failures + 1)
     }
 

@@ -580,6 +580,19 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
         controller.onRedraw = { holder[0]?.post { hold.reprint() } }
         onDispose { controller.onRedraw = null; hold.stop(); controller.close() }
     }
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(owner, controller, stream) {
+        val watch = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> if (!dev.agdroid.ssh.DeviceKey.gate.asking) { stream?.pause(); controller.pause() }
+                // не ON_START: отпечаток для ключа спрашивает только экран после onResume
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> { controller.resume(); stream?.resume() }
+                else -> {}
+            }
+        }
+        owner.lifecycle.addObserver(watch)
+        onDispose { owner.lifecycle.removeObserver(watch) }
+    }
     LaunchedEffect(hold, phase) {
         when (phase) {
             PaneController.Phase.Opening, is PaneController.Phase.Reconnecting -> hold.opened()

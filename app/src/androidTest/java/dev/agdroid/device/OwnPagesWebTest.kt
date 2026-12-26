@@ -4,7 +4,10 @@ import android.graphics.Color
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import dev.agdroid.core.PageSource
@@ -47,4 +50,21 @@ class OwnPagesWebTest {
 
     @Test fun anHtmlDocument() = shows(PageSource.Document("/n/d.html"),
         mapOf("/n/d.html" to ("text/html" to "<div style='background:rgb(200,30,30);height:600px'></div>".toByteArray())))
+
+    // файла нет: WebView сообщал об отказе, потом о начале показа, и ошибка сменялась белым экраном
+    @Test fun aRefusedPageKeepsItsErrorUntilReloaded() {
+        var there = false
+        rule.setContent {
+            PageWeb(PresentationPage("11111111-1111-1111-1111-111111111111", "T", "x", PageSource.File("/n/a.html", null)),
+                { if (there) PageServeClient.Response("text/html", "<div style='background:rgb(200,30,30);height:600px'></div>".toByteArray()) else throw PageServeClient.Failed("no such file") },
+                Modifier.fillMaxSize())
+        }
+        val error = hasTestTag("page-error")
+        rule.waitUntil(15_000) { rule.onAllNodes(error).fetchSemanticsNodes().isNotEmpty() }
+        Thread.sleep(1_500) // всё, что WebView ещё скажет об этой загрузке
+        rule.onNode(error).assertExists()
+        there = true
+        rule.onNodeWithText(InstrumentationRegistry.getInstrumentation().targetContext.getString(dev.agdroid.R.string.page_reload)).performClick()
+        rule.waitUntil(15_000) { rule.onAllNodes(error).fetchSemanticsNodes().isEmpty() }
+    }
 }

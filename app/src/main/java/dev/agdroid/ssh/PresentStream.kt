@@ -59,6 +59,10 @@ class PresentStream(
     @Volatile var gen: Int? = null
         private set
     @Volatile private var leading = false
+    /** Ведёт ли телефон панель по словам терминала; в фоне мак всё равно слышит «нет». */
+    private var wanted = false
+    private var paused = false
+    private val front = Object()
     private var reported: List<String>? = null
     @Volatile private var lastFrame = System.currentTimeMillis()
 
@@ -67,6 +71,8 @@ class PresentStream(
     private fun run(failures: Int) {
         var fails = failures
         while (!closing) {
+            synchronized(front) { while (paused && !closing) front.wait() }
+            if (closing) return
             val gate = Presentation.Gate()
             var watchdog: Thread? = null
             var refused = false
@@ -74,6 +80,7 @@ class PresentStream(
                 val c = synchronized(lock) { conn?.takeIf { it.isAlive() } ?: connect().also { conn = it } }
                 val s = c.open(Remote.agtermctl(Presentation.cmd(session)))
                 channel = s; out = s.stdin
+                if (synchronized(front) { paused }) s.close()
                 synchronized(lock) { reported = null; gen = null }
                 write(Presentation.hello())
                 lastFrame = System.currentTimeMillis()
@@ -108,6 +115,11 @@ class PresentStream(
             if (closing || _link.value == Link.NEEDS_UPDATE || _link.value == Link.ENDED) return
             if (_link.value == Link.LIVE) fails = 0
             _link.value = Link.CONNECTING
+            if (synchronized(front) { paused }) {
+                synchronized(lock) { runCatching { conn?.close() }; conn = null }
+                fails = 0
+                continue
+            }
             fails++
             try { Thread.sleep(if (refused) REFUSED_PAUSE_MS else backoffMs(fails)) } catch (_: InterruptedException) { return }
             synchronized(lock) { conn?.takeIf { !it.isAlive() }?.let { runCatching { it.close() }; conn = null } }
@@ -183,7 +195,24 @@ class PresentStream(
     }
 
     /** Телефон стал (или перестал быть) ведущим панели: отчёт маку; потеря лида — отказ от вопроса и снятие страниц. */
-    fun setLeading(value: Boolean) {
+    fun setLeading(value: Boolean) { wanted = value; lead(value && !paused) }
+
+    /** Приложение ушло в фон: мак слышит, что панель не наша, и вопрос возвращается ему; поток ждёт [resume]. */
+    fun pause() {
+        if (paused || closing) return
+        synchronized(front) { paused = true }
+        lead(false)
+        // после отзыва лида: он уже в очереди
+        runCatching { writer.execute { runCatching { channel?.close() }; pages.rest() } }
+    }
+
+    fun resume() {
+        if (!paused) return
+        synchronized(front) { paused = false; front.notifyAll() }
+        lead(wanted)
+    }
+
+    private fun lead(value: Boolean) {
         if (leading == value) return
         leading = value
         if (!value) {
@@ -242,7 +271,7 @@ class PresentStream(
 
     override fun close() {
         if (closing) return
-        closing = true
+        synchronized(front) { closing = true; front.notifyAll() }
         writer.shutdown() // уже поставленные кадры уйдут, новые — нет
         thread(name = "present-close", isDaemon = true) {
             leading = false
@@ -451,6 +480,9 @@ class PanePages(private val connect: () -> HostConnection, private val send: (St
         val all = synchronized(lock) { _shown.value.also { _shown.value = emptyList() } }
         all.forEach { s -> runCatching { s.client?.close() }; s.forward?.stop() }
     }
+
+    /** Приложение в фоне: соединение отпускаем, следующая страница откроет своё. */
+    fun rest() { runCatching { conn?.close() } }
 
     /** Без [connLock]: закрытый сокет и прерывает того, кто под ним ждёт. */
     fun close() { closed = true; takeDown(); runCatching { conn?.close() } }

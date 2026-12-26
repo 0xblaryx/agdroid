@@ -23,6 +23,10 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ### Fixed
 
+- With the app in the background, the phone lets go of the terminal: the Mac can take the pane back and gets its questions. Opening the app again returns the pane, unless it was used on the Mac meanwhile.
+- A button pressed on a page while the connection is down no longer acts later, after it returns.
+- Leaving a page that is still connecting no longer freezes the screen.
+- A page that failed to load shows its error instead of a blank screen.
 - An HTML file opened from the terminal is no longer blank.
 - A new theme on the Mac or the phone no longer erases colors and the cursor shape that a program set itself, and a background set by a program fills the whole terminal.
 - A touch that stops scrolling no longer opens the keyboard or a link.

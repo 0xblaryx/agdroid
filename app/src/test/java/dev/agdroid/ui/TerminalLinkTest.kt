@@ -54,4 +54,19 @@ class TerminalLinkTest {
         assertEquals(Intent.ACTION_VIEW, opened.action)
         assertEquals(url, opened.dataString)
     }
+
+    // экран, а не только контроллер: свёрнутое приложение отпускает соединение, развёрнутое поднимает новое
+    @Test fun aBackgroundedTerminalStopsReconnectingUntilTheAppReturns() {
+        val tries = java.util.concurrent.atomic.AtomicInteger()
+        val controller = PaneController({ tries.incrementAndGet(); throw java.io.IOException("no Mac") }, pane, false, presenceEveryMs = 50, backoffMs = { 50 })
+        rule.setContent { TerminalScreen("t", controller) }
+        rule.waitUntil(5_000) { tries.get() > 1 }
+        rule.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+        Thread.sleep(300) // начатая попытка закончится
+        val before = tries.get()
+        Thread.sleep(500)
+        assertEquals(before, tries.get())
+        rule.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        rule.waitUntil(5_000) { tries.get() > before }
+    }
 }

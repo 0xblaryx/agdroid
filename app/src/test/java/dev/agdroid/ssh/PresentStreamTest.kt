@@ -421,4 +421,21 @@ class PresentStreamTest {
         while (mac.connections > 0 && System.currentTimeMillis() < end) Thread.sleep(30)
         assertEquals(0, mac.connections)
     }
+
+    // приложение свернули с вопросом на экране: он возвращается маку, а не ждёт телефона в кармане
+    @Test fun theBackgroundHandsTheQuestionBackAndTheReturnLeadsAgain() {
+        val s = leading()
+        send("ask.request", """"ask":{"id":"A","owner":7,"offer":2,"title":"Q?","buttons":[{"id":"y","label":"Yes"}],"pane":"$pane"}""")
+        runBlocking { withTimeout(5000) { s.ask.first { it != null } } }
+        s.pause()
+        mac.awaitPresent { it.contains("lead.report") && it.contains("\"leaders\":[]") }
+        mac.awaitPresent { it.contains("ask.rejected") && it.contains("\"id\":\"A\"") }
+        val end = System.currentTimeMillis() + 5_000
+        while (mac.connections > 0 && System.currentTimeMillis() < end) Thread.sleep(30)
+        assertEquals(0, mac.connections)
+        Thread.sleep(300) // дольше повтора после обрыва (50 мс)
+        assertEquals(1, mac.presents.get())
+        s.resume()
+        mac.awaitPresent { it.contains("lead.report") && it.contains(pane) }
+    }
 }

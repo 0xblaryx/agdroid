@@ -165,4 +165,41 @@ class PageIntegrationTest {
         while (mac.pageRequests.count { it.contains("\"cancel\"") } < asked.size && System.currentTimeMillis() < until) Thread.sleep(20)
         assertEquals(asked.toSet(), mac.pageRequests.filter { it.contains("\"cancel\"") }.map { Regex("\"id\":(\\d+)").find(it)!!.groupValues[1] }.toSet())
     }
+
+    // нажатие во время обрыва выполнялось на новом канале, спустя до полуминуты
+    @Test fun aRequestMadeWhileTheChannelIsDownIsRefusedNotSentLater() {
+        mac.pageTokens += "T1"
+        mac.pageAttachReply = reply("T1", """{"file":{"path":"/p/i.html"}}""")
+        mac.pageBridge = { """{"ok":true}""" }
+        val l = start(); live(l)
+        val until = System.currentTimeMillis() + 5000
+        while (mac.pageServeDrop == null && System.currentTimeMillis() < until) Thread.sleep(10)
+        mac.pageAttachReply = "" // нового канала пока нет
+        mac.pageServeDrop!!.invoke()
+        runBlocking { withTimeout(5000) { l.state.first { it is PageLink.Phase.Reconnecting } } }
+        val press = java.util.concurrent.FutureTask { l.bridge("""{"cmd":"session.notify"}""") }
+        kotlin.concurrent.thread(isDaemon = true) { press.run() }
+        try { press.get(2, java.util.concurrent.TimeUnit.SECONDS); fail() }
+        catch (e: java.util.concurrent.ExecutionException) { assertTrue(e.cause is PageServeClient.Failed) }
+        assertTrue(mac.pageRequests.none { it.contains("session.notify") })
+    }
+
+    // закрытие ждало соединения, а зовёт его главный поток: экран замирал
+    @Test fun closingAPageDoesNotWaitForItsConnection() {
+        val waiting = java.util.concurrent.CountDownLatch(1)
+        val network = java.util.concurrent.CountDownLatch(1)
+        val opened = java.util.concurrent.CountDownLatch(1)
+        val l = PageLink({ waiting.countDown(); network.await(); connect().also { opened.countDown() } }, "SESSION-1").also { it.start() }
+        try {
+            assertTrue(waiting.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val ui = kotlin.concurrent.thread(isDaemon = true) { l.close() }
+            ui.join(3_000)
+            assertTrue("экран ждал сеть", !ui.isAlive)
+        } finally { network.countDown() }
+        // соединение, поднявшееся после ухода, не остаётся висеть
+        assertTrue(opened.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        val end = System.currentTimeMillis() + 5_000
+        while (mac.connections > 0 && System.currentTimeMillis() < end) Thread.sleep(30)
+        assertEquals(0, mac.connections)
+    }
 }

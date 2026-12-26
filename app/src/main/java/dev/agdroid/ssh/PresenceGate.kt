@@ -28,6 +28,9 @@ class PresenceGate(private val waitMs: Long = 180_000, private val now: () -> Lo
     private var declined = false
     @Volatile private var grantedAt: Long? = null
 
+    /** Окно подтверждения открыто: на Android 10 PIN — отдельный экран, и приложение под ним «в фоне». */
+    val asking: Boolean @Synchronized get() = pending != null
+
     /** Подтверждали в приложении меньше [LIFETIME_MS] назад (iOS PresenceGate.lifetime). */
     fun fresh(): Boolean = grantedAt?.let { now() - it < LIFETIME_MS } == true
 

@@ -244,4 +244,31 @@ class PaneIntegrationTest {
         waitFor(what = "ввод снова открыт") { c.typable }
         assertEquals(1, mac.attaches.size)
     }
+
+    // телефон в кармане держал размер панели и её вопросы, пока приложение не закроют
+    @Test fun theBackgroundLeavesThePaneAndTheReturnAsksForItBack() {
+        val (c, _) = open(agent = false)
+        waitFor(what = "Live") { c.typable }
+        val nonce = Regex("'ZMX_MANAGED=([0-9a-f]+)'").find(mac.attaches[0])!!.groupValues[1]
+        c.pause()
+        waitFor(what = "ни одного соединения") { mac.connections == 0 }
+        assertTrue(mac.presences.last().contains("--close"))
+        Thread.sleep(500) // дольше повтора после обрыва (100 мс)
+        assertEquals(1, mac.attaches.size)
+        c.resume()
+        waitFor(what = "второй attach") { mac.attaches.size == 2 }
+        assertFalse(mac.attaches[1].contains("ZMX_MANAGED_CLAIM"))
+        assertTrue(mac.attaches[1].contains("'ZMX_MANAGED_RECLAIM=$nonce'"))
+        waitFor(what = "ввод открыт") { c.typable }
+    }
+
+    // пока телефон лежал, панель взяли на маке: возврат в приложение её не отнимает
+    @Test fun theReturnDoesNotTakeAPaneTheMacWasLeading() {
+        mac.attachRole = "follower"
+        val (c, _) = open(agent = false)
+        waitFor(what = "TakenBack") { c.state.value == PaneController.Phase.TakenBack }
+        c.pause(); c.resume()
+        waitFor(what = "второй attach") { mac.attaches.size == 2 }
+        assertFalse(mac.attaches[1].contains("ZMX_MANAGED_CLAIM") || mac.attaches[1].contains("ZMX_MANAGED_RECLAIM"))
+    }
 }
