@@ -27,6 +27,7 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ### Fixed
 
+- Opening a terminal could, rarely, leave the Mac thinking the phone does not hold the pane, so its questions did not come to the phone.
 - A page that lost files to a dropped connection gets them after it returns, or loads again. A page that loaded whole stays as it was, with what you typed in it.
 - The panel under the session list stays in place while the phone reconnects.
 - When the Mac takes a pane and gives it back at once, an unanswered question returns to the Mac, and the agent does not print its conversation again.

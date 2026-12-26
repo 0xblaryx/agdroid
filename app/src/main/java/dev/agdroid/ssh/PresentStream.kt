@@ -237,14 +237,15 @@ class PresentStream(
 
     private fun report() {
         val g = gen ?: return
-        val leaders = if (leading) listOf(pane) else emptyList()
+        // всё под замком: hello и терминал отчитываются из разных потоков, и устаревшее «не ведём» уходило маку последним
         synchronized(lock) {
+            val leaders = if (leading) listOf(pane) else emptyList()
             if (reported == leaders) return
             reported = leaders
+            write(Presentation.leadReport(g, leaders))
+            // панель готова к вводу с телефона: как iPhone на becameReady; раньше отчёта мак это отбросит
+            if (leaders.isNotEmpty()) clearStatus("select")
         }
-        write(Presentation.leadReport(g, leaders))
-        // панель готова к вводу с телефона: как iPhone на becameReady
-        if (leading) clearStatus("select")
     }
 
     /** Ответ (кнопка и форма, уже проверенные по правилам хоста); после него карточка ждёт ask.dismiss. */
