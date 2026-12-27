@@ -39,12 +39,13 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
     /** Ответа не было: канал оборвался или мак молчал — в отличие от отказа мака. */
     class Lost(message: String) : Failed(message)
 
-    private class Pending {
+    private class Pending(val limit: Int) {
         val done = CountDownLatch(1)
         var mime = "application/octet-stream"
         val body = ByteArrayOutputStream()
         var error: String? = null
         var lost = false
+        var over = false
         var stamp: kotlinx.serialization.json.JsonObject? = null
         var offset = 0L
         var unchanged = false
@@ -73,7 +74,9 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
                         val p = pending[f.id] ?: continue
                         when (f) {
                             is PageServeFrame.Head -> p.mime = f.mimeType
-                            is PageServeFrame.Chunk -> p.body.write(f.data)
+                            is PageServeFrame.Chunk ->
+                                if (p.body.size() + f.data.size > p.limit) { p.over = true; p.error = "file is over ${p.limit shr 20} MB"; finish(f.id) }
+                                else p.body.write(f.data)
                             is PageServeFrame.End -> finish(f.id)
                             is PageServeFrame.Failure -> { p.error = f.error; finish(f.id) }
                             is PageServeFrame.LogHead -> { p.stamp = f.stamp; p.offset = f.offset }
@@ -103,8 +106,8 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
     }
 
     /** Файл с мака; [Failed] — отказ мака (вне папки страницы, нет файла) или обрыв канала. */
-    fun fetch(path: String, timeoutMs: Long = 30_000): Response {
-        val p = request(timeoutMs) { id -> PageServeFrame.resource(id, path) }
+    fun fetch(path: String, timeoutMs: Long = 30_000, limit: Int = MAX_FILE_BYTES): Response {
+        val p = request(timeoutMs, limit = limit) { id -> PageServeFrame.resource(id, path) }
         return Response(p.mime, p.body.toByteArray())
     }
 
@@ -115,12 +118,12 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
     fun bridge(request: String, timeoutMs: Long = BRIDGE_TIMEOUT_MS): String =
         request(timeoutMs, bridges, cancel = false) { id -> PageServeFrame.bridge(id, request) }.reply ?: throw Failed("no reply")
 
-    private fun request(timeoutMs: Long, slots: Semaphore = inFlight, cancel: Boolean = true, frame: (Int) -> String): Pending {
+    private fun request(timeoutMs: Long, slots: Semaphore = inFlight, cancel: Boolean = true, limit: Int = MAX_FILE_BYTES, frame: (Int) -> String): Pending {
         if (closed) throw Lost("channel closed")
         if (!slots.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) throw Failed("timeout")
         try {
             val id = nextId.getAndIncrement()
-            val p = Pending()
+            val p = Pending(limit)
             pending[id] = p
             send(frame(id))
             if (!p.done.await(timeoutMs, TimeUnit.MILLISECONDS)) {
@@ -128,6 +131,7 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
                 if (cancel) runCatching { send(PageServeFrame.cancel(id)) }
                 throw Lost("timeout")
             }
+            if (p.over && cancel) runCatching { send(PageServeFrame.cancel(id)) }
             p.error?.let { throw if (p.lost) Lost(it) else Failed(it) }
             return p
         } finally { slots.release() }
@@ -139,6 +143,8 @@ class PageServeClient(private val session: Session, private val onClosed: () -> 
 
     companion object {
         const val MAX_IN_FLIGHT = 8
+        /** Как предел мака для картинок и PDF; у файлов HTML-страницы его нет, а ответ собирается в памяти целиком. */
+        const val MAX_FILE_BYTES = 64 shl 20
         const val BRIDGE_TIMEOUT_MS = 15 * 60_000L
     }
 }

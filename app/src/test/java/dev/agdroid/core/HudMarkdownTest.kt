@@ -15,7 +15,8 @@ class HudMarkdownTest {
     @Test(timeout = 20_000) fun noTextWithinTheMacsLimitHangsOrCrashes() {
         val texts = listOf(">", "> ", "-", "- ", "*", "_", "**", "~~", "`", "```\n", "[", "[a](", "](", "\\", "#", " ", "\t", "\n", "- a\n", "1. ", "|", "é", "日本", "👩‍💻")
             .flatMap { listOf(it.repeat(max / it.length), "x" + it.repeat((max - 2) / it.length) + "x") } +
-            listOf("# a" + " ".repeat(max - 4) + "b", "# a" + " #".repeat(max / 2 - 3) + "b", "- - ".repeat(max / 4), "", "```", "> ```", "[a](b", "\r", "[".repeat(max - 4) + "](a)")
+            listOf("# a" + " ".repeat(max - 4) + "b", "# a" + " #".repeat(max / 2 - 3) + "b", "- - ".repeat(max / 4), "", "```", "> ```", "[a](b", "\r", "[".repeat(max - 4) + "](a)",
+                "|".repeat(600) + "\n" + "-|".repeat(600) + "\n" + "x\n".repeat(1100), "|a\n|-\n".repeat(max / 6))
         for (text in texts) for (width in listOf(7, 60)) {
             val layout = HudLayout.nativeLayout(HudSpec(text, markdown = true), 10.0, 20.0, width * 12.0, 600.0)
             assertTrue(layout.rows.all { HudMarkdown.width(it) <= layout.textColumns })
@@ -31,6 +32,25 @@ class HudMarkdownTest {
     @Test fun controlCharactersAreNeutralized() {
         assertEquals(listOf("x \uFFFD[31m y"), plain("x \u001b[31m y"))
         assertEquals(listOf("  \uFFFD]0;t\uFFFD"), plain("```\n\u001b]0;t\u0007\n```"))
+    }
+
+    // ячейка не должна уехать в чужую колонку: число прочтут не под тем заголовком
+    @Test fun aTableKeepsEveryCellUnderItsHeader() {
+        assertEquals(listOf(
+            "Results", "",
+            "┌──────┬──────┬─────┐",
+            "│ Name │ Pass │ Bad │",
+            "├──────┼──────┼─────┤",
+            "│ a|b  │      │ 2   │",
+            "│ long │ 10   │     │",
+            "└──────┴──────┴─────┘", "",
+            "after"),
+            plain("Results\n| Name | **Pass** | Bad |\n|:---|:-:|--:|\n| a\\|b | | 2 | extra |\nlong | 10\n\nafter"))
+    }
+
+    // текст с `|` без черты под ним — не таблица
+    @Test fun textWithPipesStaysText() {
+        assertEquals(listOf("a | b c | d"), plain("a | b\nc | d"))
     }
 
     // узкая панель переносит, а не теряет: пропавшее слово в сообщении агента никто не заметит

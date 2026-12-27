@@ -44,6 +44,19 @@ class PageIntegrationTest {
         try { l.fetch("/p/../etc/passwd"); fail() } catch (e: PageServeClient.Failed) { assertEquals("file is outside the page's folder", e.message) }
     }
 
+    // видео на гигабайт в странице кончало память, и приложение закрывалось
+    @Test fun aFileOverTheLimitIsRefusedAndTheNextOneLoads() {
+        mac.pageTokens += "T1"
+        mac.pageFiles["/p/big.mp4"] = "video/mp4" to ByteArray(300_000)
+        mac.pageFiles["/p/a.txt"] = "text/plain" to "ok".toByteArray()
+        connect().use { c ->
+            c.pageServe("T1").use { files ->
+                try { files.fetch("/p/big.mp4", limit = 100_000); fail() } catch (e: PageServeClient.Lost) { throw e } catch (_: PageServeClient.Failed) {}
+                assertEquals("ok", files.fetch("/p/a.txt").body.toString(Charsets.UTF_8))
+            }
+        }
+    }
+
     // кнопка страницы доходит до мака как написана (умолчания ставит мак), отказ мака — её ошибкой;
     // запросы, ждущие человека на маке, не держат загрузку файлов страницы
     @Test fun pageRequestsReachTheMacAsWrittenAndWaitingOnesDoNotHoldFiles() {

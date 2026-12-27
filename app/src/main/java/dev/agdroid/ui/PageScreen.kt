@@ -140,8 +140,10 @@ fun injectTheme(html: String, css: String, nonce: String? = null, script: String
         "<meta http-equiv=\"Content-Security-Policy\" content=\"${dev.agdroid.core.PageBridge.noScriptPolicy(nonce)}\">" else ""
     val tag = "$policy$viewport<style id=\"agterm-theme\">$css</style><script$n>$FILE_GUARD</script>" +
         if (script.isNotEmpty()) "<script$n>$script</script>" else ""
-    val head = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(html)
-    return if (head != null) html.substring(0, head.range.last + 1) + tag + html.substring(head.range.last + 1) else tag + html
+    // без <head> — после <!doctype>: тег перед ним включил бы режим совместимости, и страница разметилась бы иначе (iOS `DocumentPage.withPolicy`)
+    val at = Regex("<head(\\s[^>]*)?>", RegexOption.IGNORE_CASE).find(html) ?: Regex("^\uFEFF?[\\t\\n\\f\\r ]*<!doctype[^>]*>", RegexOption.IGNORE_CASE).find(html)
+    val cut = at?.let { it.range.last + 1 } ?: 0
+    return html.substring(0, cut) + tag + html.substring(cut)
 }
 
 /** Markdown-страница целиком: `.md` и картинки по каналу, HTML из ассетов (04 §5.4). */
@@ -452,6 +454,10 @@ fun PageWeb(
                                 WebResourceResponse(mime, charset ?: if (mime.startsWith("text/")) "utf-8" else null, 200, "OK",
                                     headers, ByteArrayInputStream(body))
                             } catch (e: Exception) {
+                                if ((page.source as? PageSource.Image)?.path == path) view.post { // не favicon.ico, его WebView просит сам
+                                    error = e.message ?: e.toString(); loading = false
+                                    onLoad(WebLoad("failed", error = error), null)
+                                }
                                 WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream((e.message ?: "").toByteArray()))
                             }
                         }
@@ -596,11 +602,8 @@ fun PageWeb(
                 }
                 is PageSource.Image -> {
                     loading = true
-                    val r = withContext(Dispatchers.IO) { fetch(s.path) }
-                    require(r.body.size <= MarkdownPage.MAX_IMAGE_BYTES) { "image is over 32 MiB" }
-                    val mime = r.mimeType.substringBefore(';').trim().takeIf { it.startsWith("image/") } ?: "image/png"
-                    val uri = "data:$mime;base64," + java.util.Base64.getEncoder().encodeToString(r.body)
-                    withContext(Dispatchers.Main) { w.loadDataWithBaseURL(base, imageHtml(uri, colors.css(styled = false)), "text/html", "utf-8", null) }
+                    // файл отдаёт перехват: в `data:` большая картинка занимала бы память трижды
+                    withContext(Dispatchers.Main) { w.loadDataWithBaseURL(base, imageHtml(PageOrigin.url(page.page, s.path), colors.css(styled = false)), "text/html", "utf-8", null) }
                 }
                 is PageSource.Text -> {
                     loading = true

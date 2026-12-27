@@ -1,5 +1,6 @@
 package dev.agdroid.core
 
+import com.termux.terminal.WcWidth
 import java.text.Normalizer
 
 /**
@@ -19,6 +20,8 @@ data class HudSpec(
     val fontSize: Double? = null,
     val sticky: Boolean = false,
     val frame: Boolean = true,
+    /** Обычный текст — от левого края, а не по центру: ход передачи файла, чья ширина меняется на каждом шаге. */
+    val alignLeading: Boolean = false,
 )
 
 /** [pane] — панель, над которой висит HUD; null — вся сессия. [remaining] — секунд до снятия на маке; null — пока не снимут. */
@@ -164,7 +167,7 @@ object HudLayout {
 /**
  * Markdown панели в строки с начертаниями, как `HudMarkdown` agtermCore. Мак разбирает его парсером Apple; здесь —
  * та часть, что встречается в панели: абзацы, заголовки, списки, цитаты, код, черта, **жирный**, *курсив*,
- * ~~зачёркнутый~~, `код`, ссылки (подчёркнуты). Таблица остаётся строками исходника.
+ * ~~зачёркнутый~~, `код`, ссылки (подчёркнуты), таблицы.
  */
 object HudMarkdown {
     const val BOLD = 1
@@ -179,10 +182,13 @@ object HudMarkdown {
     private const val QUOTE_BAR = "│ "
     private const val BULLET = "• "
     private const val MIN_RULE_WIDTH = 3
+    /** Дальше колонки таблицы не собираем: шире панели не бывает, а сотни колонок на сотни строк держали бы главный поток. */
+    private const val MAX_TABLE_WIDTH = 300
 
     data class Run(val text: String, val style: Int = 0)
 
-    enum class Kind { TEXT, CODE, RULE }
+    /** TABLE не переносится: строка шире панели обрезается. */
+    enum class Kind { TEXT, CODE, RULE, TABLE }
 
     data class Line(val lead: String, val hang: String, val runs: List<Run>, val kind: Kind = Kind.TEXT) {
         companion object { val BLANK = Line("", "", emptyList()) }
@@ -255,6 +261,19 @@ object HudMarkdown {
                     paraLead = indent + marker; paraHang = indent + " ".repeat(HudLayout.cellCount(marker)); inList = true
                     paragraph += m.groupValues[3]
                 }
+                tableColumns(src, i) > 0 -> {
+                    flush()
+                    val columns = tableColumns(src, i)
+                    val grid = mutableListOf(tableCells(raw).map { merged(inline(it, BOLD)) })
+                    i += 2
+                    while (i < src.size && !startsBlock(src[i])) {
+                        val cells = tableCells(src[i]).take(columns).map { merged(inline(it, 0)) }
+                        grid += cells + List(columns - cells.size) { emptyList() }
+                        i++
+                    }
+                    emit(table(grid), false)
+                    continue
+                }
                 quote.matches(raw) && paragraph.isEmpty() && quotes < MAX_QUOTES -> {
                     val body = mutableListOf<String>()
                     while (i < src.size && quote.matches(src[i]) && src[i].isNotBlank()) { body += quote.find(src[i])!!.groupValues[1]; i++ }
@@ -268,6 +287,61 @@ object HudMarkdown {
         flush()
         return out
     }
+
+    private fun startsBlock(raw: String) = raw.isBlank() || fence.containsMatchIn(raw) || isRule(raw) ||
+        header.matches(raw) || item.matches(raw) || quote.matches(raw)
+
+    /** Сколько колонок у таблицы GFM с шапкой в строке [i]: под ней — черта из `-` и `:` с тем же числом ячеек; 0 — не таблица. */
+    private fun tableColumns(src: List<String>, i: Int): Int {
+        val rule = src.getOrNull(i + 1) ?: return 0
+        if ('|' !in rule || rule.any { it !in "|-: \t" }) return 0
+        val marks = tableCells(rule)
+        if (marks.any { m -> m.removePrefix(":").removeSuffix(":").let { it.isEmpty() || it.any { c -> c != '-' } } }) return 0
+        return if (tableCells(src[i]).size == marks.size) marks.size else 0
+    }
+
+    /** Ячейки строки таблицы: крайние `|` не в счёт, `\|` — знак внутри ячейки. */
+    private fun tableCells(raw: String): List<String> {
+        val row = raw.trim().removePrefix("|")
+        val cells = mutableListOf<String>()
+        val cell = StringBuilder()
+        var i = 0
+        while (i < row.length) {
+            val c = row[i]
+            when {
+                c == '\\' && row.getOrNull(i + 1) == '|' -> { cell.append('|'); i++ }
+                c == '\\' && i + 1 < row.length -> { cell.append(c).append(row[i + 1]); i++ }
+                c == '|' -> { cells += cell.toString().trim(); cell.clear() }
+                else -> cell.append(c)
+            }
+            i++
+        }
+        if (cell.isNotBlank() || cells.isEmpty()) cells += cell.toString().trim()
+        return cells
+    }
+
+    /** Таблица в рамке, под шапкой черта (`flushTable`). */
+    private fun table(grid: List<List<List<Run>>>): List<Line> {
+        var total = 0
+        val widths = grid[0].indices.map { n -> grid.maxOf { drawnWidth(it[n]) } }
+            .takeWhile { w -> (total <= MAX_TABLE_WIDTH).also { total += w + 3 } }
+        fun border(left: String, join: String, right: String) =
+            listOf(Run(widths.joinToString(join, left, right) { "─".repeat(it + 2) }))
+        fun framed(row: List<List<Run>>) = buildList {
+            add(Run("│ "))
+            widths.forEachIndexed { n, w ->
+                if (n > 0) add(Run(" "))
+                addAll(row[n])
+                add(Run(" ".repeat(w - drawnWidth(row[n]) + 1) + "│"))
+            }
+        }
+        val rows = listOf(border("┌", "┬", "┐"), framed(grid[0]), border("├", "┼", "┤")) +
+            grid.drop(1).map(::framed) + listOf(border("└", "┴", "┘"))
+        return rows.map { Line("", "", merged(it), Kind.TABLE) }
+    }
+
+    /** Ширина на экране: эмодзи и иероглифы занимают две клетки, и рамка после них съехала бы. */
+    private fun drawnWidth(row: List<Run>) = row.sumOf { run -> run.text.codePoints().map { maxOf(WcWidth.width(it), 0) }.sum() }
 
     private fun textLines(rows: List<List<Run>>, lead: String, hang: String) =
         rows.mapIndexed { n, runs -> Line(if (n == 0) lead else hang, hang, runs) }
@@ -405,6 +479,7 @@ object HudMarkdown {
     private fun wrapped(line: Line, width: Int): List<List<Run>> {
         val leadWidth = HudLayout.cellCount(line.lead)
         if (line.kind == Kind.RULE) return listOf(prefixed(line.lead, listOf(Run("─".repeat(maxOf(width - leadWidth, MIN_RULE_WIDTH))))))
+        if (line.kind == Kind.TABLE) return listOf(prefixed(line.lead, line.runs))
         val first = maxOf(width - leadWidth, 1)
         val rest = maxOf(width - HudLayout.cellCount(line.hang), 1)
         val all = cells(line.runs)

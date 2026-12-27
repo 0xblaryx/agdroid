@@ -233,6 +233,12 @@ class PageScreenTest {
         listOf("type==='file'", "'drop'", "'paste'").forEach { assertTrue(it, it in FILE_GUARD) }
     }
 
+    // тег перед doctype включает режим совместимости, а тег внутри <header> — уже в теле: страница выглядит не как на маке
+    @Test fun themeNeverComesBeforeTheDoctypeNorInsideTheBody() {
+        assertTrue(injectTheme("\n<!DOCTYPE html>\n<title>x</title><p>hi", "c").startsWith("\n<!DOCTYPE html><meta name=\"viewport\""))
+        assertTrue(injectTheme("<!doctype html><body><header>x</header>", "c").startsWith("<!doctype html><meta name=\"viewport\""))
+    }
+
     // страница двигается и сама — загрузкой, якорем, сменой своего размера, когда панели уходят; панели слушают только палец,
     // иначе картинка открывалась без панелей, а длинная страница дёргала их туда-сюда
     @Test fun onlyAScrollByTheFingerHidesTheBarsAndOnlyOnceItIsLifted() {

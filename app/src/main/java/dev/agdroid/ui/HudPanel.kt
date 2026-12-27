@@ -31,6 +31,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -61,7 +62,10 @@ fun HudOverlay(stream: PresentStream, background: Color, foreground: Color) {
 @Composable
 fun HudPanel(hud: Hud, terminalBackground: Color, terminalForeground: Color, fontSp: Float) {
     val spec = hud.spec
-    val style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = (spec.fontSize?.toFloat() ?: fontSp).sp)
+    val assets = LocalContext.current.assets
+    // шрифт терминала: в системном моноширинном нет рамочных знаков, и линии таблицы шире её строк
+    val font = remember(assets) { FontFamily(Font("fonts/JetBrainsMonoNerdFontMono-Regular.ttf", assets)) }
+    val style = TextStyle(fontFamily = font, fontSize = (spec.fontSize?.toFloat() ?: fontSp).sp)
     val measurer = rememberTextMeasurer()
     val cell = remember(style) { measurer.measure("M", style).size }
     val background = hexColor(spec.backgroundColor) ?: terminalBackground
@@ -86,6 +90,7 @@ fun HudPanel(hud: Hud, terminalBackground: Color, terminalForeground: Color, fon
             maxOf(cell.width * layout.textColumns, drawn).toDouble().coerceAtMost(most - padding - gutter) + gutter
         }
         val outer = maxOf(paneW * layout.widthPercent / 100, inner + padding).coerceAtMost(maxOf(most, inner))
+        val leading = spec.markdown || spec.alignLeading
         val corner = if (spec.frame) 8.dp else 0.dp
         val shape = RoundedCornerShape(corner)
         Box(Modifier.fillMaxSize().padding(horizontal = horizontal, vertical = vertical), contentAlignment = alignment(spec.position)) {
@@ -95,19 +100,20 @@ fun HudPanel(hud: Hud, terminalBackground: Color, terminalForeground: Color, fon
                     .then(if (spec.frame) Modifier.border(1.dp, Color.White.copy(alpha = 0.30f), shape) else Modifier)
                     .padding(vertical = if (spec.frame) with(density) { cell.height.toDp() } else 0.dp)
                     .semantics { contentDescription = (listOf(spec.message) + listOfNotNull(spec.detail)).joinToString("\n") },
-                horizontalAlignment = Alignment.CenterHorizontally,
+                horizontalAlignment = if (spec.alignLeading) Alignment.Start else Alignment.CenterHorizontally,
             ) {
-                // как hud.sh: простой текст — каждая строка по центру; markdown — блоком по самой широкой строке
+                // как hud.sh: простой текст — каждая строка по центру; markdown и alignLeading — блоком по самой широкой строке
                 Column(
-                    Modifier.width(with(density) { inner.toFloat().toDp() }),
-                    horizontalAlignment = if (spec.markdown) Alignment.Start else Alignment.CenterHorizontally,
+                    Modifier.padding(start = if (spec.alignLeading) with(density) { (padding / 2).toDp() } else 0.dp)
+                        .width(with(density) { inner.toFloat().toDp() }),
+                    horizontalAlignment = if (leading) Alignment.Start else Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Top,
                 ) {
                     layout.rows.forEachIndexed { index, row ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             val spinner = spec.spinner
                             if (index == 0 && spinner != null) Spinner(spinner, style, foreground, with(density) { gutter.toDp() })
-                            else if (spec.markdown && gutter > 0) Box(Modifier.width(with(density) { gutter.toDp() }))
+                            else if (leading && gutter > 0) Box(Modifier.width(with(density) { gutter.toDp() }))
                             Text(text(row, foreground), style = style, color = foreground, maxLines = 1, softWrap = false)
                         }
                     }
