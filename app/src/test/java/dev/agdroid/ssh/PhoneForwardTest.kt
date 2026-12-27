@@ -47,6 +47,16 @@ class PhoneForwardTest {
         assertTrue(runCatching { Socket("127.0.0.1", f.port).close() }.isFailure)
     }
 
+    // порт на ::1 держит другое приложение телефона: WebView мог бы открыть localhost у него
+    @Test fun aPortAnotherAppHoldsIsNotUsed() {
+        val other = runCatching { ServerSocket(0, 50, InetAddress.getByName("::1")) }.getOrNull()
+        org.junit.Assume.assumeTrue("нет IPv6", other != null)
+        other!!.use {
+            val f = PhoneForward.start("http://localhost:${dev.localPort}/", port = it.localPort) { h, p -> conn.tunnel(h, p) }!!
+            try { assertTrue(f.port != it.localPort) } finally { f.stop() }
+        }
+    }
+
     @Test fun nonLoopbackIsNotForwarded() {
         assertNull(PhoneForward.start("http://example.com:${dev.localPort}/") { h, p -> conn.tunnel(h, p) })
     }

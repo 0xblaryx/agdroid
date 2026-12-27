@@ -60,6 +60,14 @@ class PageScreenTest {
     }
 
     // система убивает процесс страницы, когда не хватает памяти; без ответа приложения она закрыла бы и его
+    // память кончалась на большом PDF, и закрывалось всё приложение
+    @Test fun aPdfThatDoesNotFitInMemoryIsAnErrorOfThePage() {
+        rule.setContent {
+            MaterialTheme { PageWeb(dev.agdroid.core.PresentationPage("P", "T", "x", dev.agdroid.core.PageSource.Pdf("/n/d.pdf")), { throw OutOfMemoryError("big") }) }
+        }
+        waitTag("page-error")
+    }
+
     @Test fun aKilledPageProcessOffersReloadInsteadOfClosingTheApp() {
         mac.pageAttachReply = page("""{"url":{"_0":"https://example.com/"}}""")
         val link = PageLink({ HostConnection.open("127.0.0.1", mac.port, "me", HostCheck.Pinned(mac.hostKeyLine), HostConnection.Auth.Key(phone)) }, "S", retryBaseMs = 50)

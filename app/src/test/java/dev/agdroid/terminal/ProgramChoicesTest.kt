@@ -41,6 +41,15 @@ class ProgramChoicesTest {
         assertEquals(listOf("ls", "\u001b[200~rm a\rrm b\u001b[201~"), writes)
     }
 
+    // фон программы закрашивал только строки с текстом, остальной экран оставался цвета темы
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    @Test fun aBackgroundTheProgramSetFillsTheEmptyScreen() {
+        feed("\u001b]11;#c81e1e\u0007")
+        val b = android.graphics.Bitmap.createBitmap(200, 100, android.graphics.Bitmap.Config.ARGB_8888)
+        com.termux.view.TerminalRenderer(20, android.graphics.Typeface.MONOSPACE).render(e, android.graphics.Canvas(b), 0, -1, -1, -1, -1)
+        assertEquals(0xFFC81E1E.toInt(), b.getPixel(195, 95))
+    }
+
     // смена темы на маке стирала цвета и курсор, заданные программой
     @Test fun aNewThemeKeepsWhatTheProgramSet() {
         val colors = e.mColors.mCurrentColors

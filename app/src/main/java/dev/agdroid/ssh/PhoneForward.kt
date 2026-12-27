@@ -61,15 +61,15 @@ class PhoneForward private constructor(val page: ForwardedPage, private val list
     }
 
     companion object {
-        /** null — не loopback-адрес или порт телефона не открылся. Слушатель только на loopback телефона. */
-        fun start(url: String, tunnel: (String, Int) -> Tunnel): PhoneForward? {
+        /** null — не loopback-адрес или порт телефона не открылся. Слушатель только на loopback телефона; [port] пробуем первым. */
+        fun start(url: String, port: Int = 0, tunnel: (String, Int) -> Tunnel): PhoneForward? {
             val page = ForwardedPage.of(url) ?: return null
             // слушаем там, где WebView будет искать хост страницы (iOS `PhoneForward.binds`)
             val hosts = when (page.host) { "::1" -> listOf("::1"); "127.0.0.1" -> listOf("127.0.0.1"); else -> listOf("127.0.0.1", "::1") }
-            repeat(5) {
+            repeat(5) { attempt ->
                 val open = mutableListOf<ServerSocket>()
                 try {
-                    for (host in hosts) open += bind(host, open.firstOrNull()?.localPort ?: 0) ?: continue
+                    for (host in hosts) open += bind(host, open.firstOrNull()?.localPort ?: if (attempt == 0) port else 0) ?: continue
                     return PhoneForward(page, open, tunnel).also { f -> f.listeners.forEach { f.acceptors += f.accept(it) } }
                 } catch (_: java.io.IOException) {
                     // порт на ::1 занят другим приложением: страница попала бы к нему — берём другой порт

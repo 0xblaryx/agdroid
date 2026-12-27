@@ -49,6 +49,21 @@ class OwnPagesWebTest {
 
     @Test fun aPicture() = shows(PageSource.Image("/n/p.png", null, null), mapOf("/n/p.png" to ("image/png" to picture)))
 
+    // 33 МБ: телефон отказывал в картинке, которую мак отдаёт (до 64 МБ)
+    @Test fun aPictureOver32Megabytes() = shows(PageSource.Image("/n/p.png", null, null),
+        mapOf("/n/p.png" to ("image/png" to picture + ByteArray(33 shl 20))))
+
+    // фон самой страницы закрашивал только её текст, ниже оставался цвет темы
+    @Test fun aPagesOwnBackgroundFillsTheScreen() {
+        rule.setContent {
+            PageWeb(PresentationPage("11111111-1111-1111-1111-111111111111", "T", "x", PageSource.File("/n/a.html", null)),
+                { PageServeClient.Response("text/html", "<body style='background:rgb(200,30,30)'>x".toByteArray()) }, Modifier.fillMaxSize())
+        }
+        rule.waitUntil(15_000) {
+            InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()?.let { it.getPixel(it.width / 2, it.height * 3 / 4) == red } == true
+        }
+    }
+
     @Test fun markdownWithAPicture() = shows(PageSource.Markdown("/n/r.md"),
         mapOf("/n/r.md" to ("text/markdown" to "# Hi\n\n![](p.png)".toByteArray()), "/n/p.png" to ("image/png" to picture)))
 
