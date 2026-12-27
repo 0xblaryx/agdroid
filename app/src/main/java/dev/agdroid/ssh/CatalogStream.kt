@@ -148,6 +148,7 @@ class CatalogStream(
                 while (true) {
                     Thread.sleep(minOf(1000, silenceMs))
                     if (System.currentTimeMillis() - lastLine.get() > silenceMs) { silent.set(true); s.close(); break }
+                    synchronized(feed) { runCatching { send(out, feed.due(System.currentTimeMillis())) } }
                 }
             } catch (_: InterruptedException) {}
         }
@@ -156,6 +157,7 @@ class CatalogStream(
             while (running) {
                 val line = reader.readLine() ?: break
                 lastLine.set(System.currentTimeMillis())
+                synchronized(feed) {
                 val r = feed.onLine(line)
                 send(out, r.send)
                 r.hostRefused?.let { return Outcome.Refused(it) }
@@ -172,6 +174,7 @@ class CatalogStream(
                         refused = feed.windows.mapNotNull { w -> feed.refusals[w.id]?.let { w to it } },
                         loading = feed.windows.any { feed.snapshot(it.id) == null && it.id !in feed.refusals },
                         hostKind = hostKind)
+                }
                 }
             }
         } finally {

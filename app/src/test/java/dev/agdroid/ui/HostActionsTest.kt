@@ -263,6 +263,27 @@ class HostActionsTest {
         } } finally { DeviceKey.gate.asker = null; DeviceKey.gate.reset() }
     }
 
+    private fun half(n: Int) = """{"identity":"P$n","daemon":"agterm-${"$n".repeat(32)}","endpoint":{"executable":"/zmx","socketDirectory":"/tmp"}}"""
+
+    // терминал показывал сессию такой, какой она была при нажатии: старое имя и половины, которых уже нет
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun anOpenTerminalFollowsTheSessionAndNeverTakesTheOtherHalfItself() = onMac { mac, _ ->
+        mac.delta("session.added", """"workspace":"$workspace","index":9,"session":{"id":"D","name":"before","lifecycle":"live","primary":"P1","axis":"vertical","panes":[${half(1)}]}""")
+        waitForTag("session:D")
+        rule.onNodeWithTag("session:D").performClick()
+        waitForFrame(mac, "lead.report", "P1")
+        mac.delta("session.changed", """"session":{"id":"D","name":"after","lifecycle":"live","primary":"P1","axis":"vertical","panes":[]}""")
+        waitFor("after")
+        mac.delta("pane.added", """"session":"D","pane":${half(2)}""")
+        waitForTag("pane-switch:1")
+        mac.delta("pane.removed", """"session":"D","identity":"P1"""")
+        waitForGone("pane-switch:1")
+        rule.waitForIdle()
+        assertEquals(1, mac.attaches.size)
+        rule.onNodeWithTag("pane-switch:0").performClick()
+        rule.waitUntil(10_000) { rule.waitForIdle(); mac.attaches.any { it.contains("2".repeat(32)) } }
+    }
+
     // чужая команда или чужая сессия здесь — действие на маке, которого не просили
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test fun aCustomCommandRunsOnceInTheOpenSessionAndItsRefusalIsShown() = onMac { mac, _ ->

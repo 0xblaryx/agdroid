@@ -444,9 +444,9 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             trailingContent = {
                 if (state.status == CatalogStream.Status.Live) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.testTag("host-summary")) {
                     // число окон знает только мак; пока каталог не свежий, худший статус может быть неполным
-                    val windows = state.windows.size.takeIf { kind != "server" && it > 0 }
+                    val windows = (state.windows.size + state.refused.size).takeIf { kind != "server" && it > 0 }
                         ?.let { pluralStringResource(R.plurals.host_windows, it, it) }
-                    val text = listOfNotNull(windows, stringResource(R.string.host_incomplete).takeIf { !state.fresh }).joinToString(" · ")
+                    val text = listOfNotNull(windows, stringResource(R.string.host_incomplete).takeIf { !state.fresh || state.loading || state.refused.isNotEmpty() }).joinToString(" · ")
                     if (text.isNotEmpty()) Text(text, style = MaterialTheme.typography.labelMedium, color = muted)
                     SessionList.worst(state.windows.map { it.second })?.let { w ->
                         Spacer(Modifier.width(6.dp))
@@ -582,12 +582,23 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     @Composable
-    private fun PaneScreen(host: Host, session: CatalogSession, window: String?, keeping: Boolean?, wanted: String?, onBack: () -> Unit) {
-        val first = session.attachPane(wanted)
+    private fun PaneScreen(host: Host, opened: CatalogSession, window: String?, keeping: Boolean?, wanted: String?, onBack: () -> Unit) {
+        // имя и половины меняются, пока терминал открыт (iOS PaneSession.catalog); без связи и у закрытой сессии — последние
+        val catalog = remember(host) { CatalogHub.shared.acquire(host.streamKey) { HostLogin.open(host) } }
+        DisposableEffect(catalog) { onDispose { CatalogHub.shared.release(host.streamKey, catalog) } }
+        val state by catalog.state.collectAsState()
+        val known = remember(host, opened.id) { arrayOf(opened) }
+        val session = remember(known, state.rows) {
+            state.rows.firstNotNullOfOrNull { r -> (r as? SessionRow.Item)?.session?.takeIf { it.id.equals(opened.id, ignoreCase = true) } }?.also { known[0] = it } ?: known[0]
+        }
+        val first = remember(host, opened.id) { opened.attachPane(wanted) }
         if (first == null) { LaunchedEffect(Unit) { onBack() }; return } // список такую не открывает
         // разделённая сессия: какая половина на экране; смена отпускает одну панель и берёт другую (как iOS switchPane)
         var shown by remember(host, session.id) { mutableStateOf(first.identity) }
-        val pane = session.panes.firstOrNull { it.identity == shown && it.held != true && it.endpoint != null } ?: first
+        val held = remember(host, session.id) { arrayOf(first) }
+        // показанная половина закончилась — остаёмся на ней: другую мог занять мак, её открывает только нажатие
+        val pane = session.panes.firstOrNull { it.identity == shown && it.held != true && it.endpoint != null }?.also { held[0] = it } ?: held[0]
+        val left = session.panes.none { it.identity == pane.identity } && session.attachPane() != null
         // свайп вбок по терминалу тоже переключает половину (iOS #1324)
         val swipe: ((Int) -> Unit)? = if (session.panes.size > 1) { step -> dev.agdroid.core.PaneSides.beside(session, pane.identity, step)?.let { shown = it } } else null
         val drafts = dev.agdroid.core.ComposeDrafts.of(host.hostKey)
@@ -605,10 +616,10 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         // спрятанная строка половин (iOS «Hide split switch»): сторона уходит в подзаголовок, переключает свайп
         val hide = remember { ComposePrefs.hideSplitSwitch(this@MainActivity) }
         val shownSide = if (hide && session.panes.size > 1) shownSideLabel(session, pane.identity) else null
-        val switcher: (@Composable () -> Unit)? = if (session.panes.size < 2) null else {
+        val switcher: (@Composable () -> Unit)? = if (session.panes.size < 2 && !left) null else {
             { PaneSwitcher(session, pane.identity, drafted = kept.keys, drafts = drafts) { shown = it } }
         }
-        key(pane.identity) { PaneTerminal(host, session, window, pane, keeping, onBack, swipe, drafts, shownSide, switcher) { if (!hide) switcher?.invoke() } }
+        key(pane.identity) { PaneTerminal(host, session, window, pane, keeping, onBack, swipe, drafts, shownSide, switcher) { if (!hide || left) switcher?.invoke() } }
     }
 
     @Composable

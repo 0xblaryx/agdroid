@@ -103,6 +103,26 @@ class CatalogTest {
         assertEquals(UiText.of(R.string.window_unreadable), feed.refusals[win])
     }
 
+    // мак отказал окну, которое только что закрыли и открыли: без повтора его сессий не было бы до обрыва связи
+    @Test fun aWindowRefusedForAMomentIsAskedAgain() {
+        var now = 0L
+        val feed = MacFeed { now }
+        fixture.take(2).forEach { feed.onLine(it) }
+        feed.onLine(frame("""{"kind":"refused","final":false,"reason":"window closed"}"""))
+        assertEquals(UiText.raw("window closed"), feed.refusals[win])
+        assertEquals(emptyList<String>(), feed.due(now))
+        now += 1_000
+        assertTrue(feed.due(now).single().contains(win))
+        assertEquals(emptyList<String>(), feed.due(now))
+        fixture.drop(2).forEach { feed.onLine(it) }
+        assertEquals(null, feed.refusals[win])
+        assertEquals(13, feed.snapshot(win)!!.workspaces.size)
+        // отказ насовсем не переспрашиваем
+        feed.onLine(frame("""{"kind":"refused","final":true,"reason":"no"}"""))
+        now += 600_000
+        assertEquals(emptyList<String>(), feed.due(now))
+    }
+
     @Test fun chunkedSnapshotIsAssembled() {
         val snapJson = catalogJson.parseToJsonElement(fixture[3]).let {
             (it as kotlinx.serialization.json.JsonObject)["frame"]!!.let { f -> (f as kotlinx.serialization.json.JsonObject)["snapshot"]!!.toString() }

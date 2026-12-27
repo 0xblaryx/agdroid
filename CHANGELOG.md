@@ -28,6 +28,8 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ### Fixed
 
+- An open terminal follows its session: a new name and a split opened or closed on the Mac show right away. When the half you are in ends, the phone stays on it and does not take the other half by itself.
+- When the Mac briefly cannot give the phone one of its windows, the phone asks again; its sessions used to stay missing until the next reconnect. The host list counts such a window and says the list is incomplete.
 - After you decline the fingerprint or PIN, Retry and a tap on the host ask again; before, only leaving the app and returning did. A terminal waiting for it has Retry too.
 - A fingerprint window lost when the screen was recreated, for example by a new language, no longer blocks connecting for 3 minutes.
 - On Android 10, declining the PIN no longer opens its screen again and again.
