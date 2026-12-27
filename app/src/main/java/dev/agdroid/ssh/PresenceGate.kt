@@ -66,6 +66,13 @@ class PresenceGate(private val waitMs: Long = 180_000, private val now: () -> Lo
         return a.ok
     }
 
+    /** Экран с окном закрыт, ответа не будет: кто ждал, дальше не ждёт. Это не отказ, следующее подключение спросит снова. */
+    @Synchronized
+    fun abandon() {
+        pending?.latch?.countDown()
+        pending = null
+    }
+
     /** Не спрашивать, пока пользователь не вернётся в приложение: ответ уже был, а ключ не подписал. */
     @Synchronized
     fun quiet() { declined = true }

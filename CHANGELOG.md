@@ -28,6 +28,10 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ### Fixed
 
+- After you decline the fingerprint or PIN, Retry and a tap on the host ask again; before, only leaving the app and returning did. A terminal waiting for it has Retry too.
+- A fingerprint window lost when the screen was recreated, for example by a new language, no longer blocks connecting for 3 minutes.
+- On Android 10, declining the PIN no longer opens its screen again and again.
+- A search on a text page no longer hangs when Android stops the page, and a text that keeps stopping it shows an error instead of opening again without end.
 - Folders with the same name in different windows fold separately, and a folder renamed on the Mac stays folded.
 - Forgetting a host also removes its notifications and what the phone remembered about it.
 - Pairing asks for your fingerprint or PIN before it uses the code, so declining no longer spends it: tap again with the same code.

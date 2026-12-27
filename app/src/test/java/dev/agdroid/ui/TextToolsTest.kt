@@ -108,4 +108,14 @@ class TextToolsTest {
         val log = TextController(log = true, follow = true, path = "/tmp/r.jsonl")
         assertEquals(Triple(false, null, "log page: expand works on a static page"), log.run(cmd("expand"), true))
     }
+
+    // движок страницы упал посреди поиска: ответа от него не будет, а мак ждал бы итог команды вечно
+    @Test fun aCommandEndsWhenThePageProcessDies() = kotlinx.coroutines.runBlocking {
+        val web = android.webkit.WebView(androidx.test.core.app.ApplicationProvider.getApplicationContext())
+        val c = TextController(log = false, follow = false, path = "/tmp/a.txt").also { it.web = web; it.ready.complete(Unit) }
+        val search = launch { c.search("x") }
+        kotlinx.coroutines.yield()
+        c.lost(web)
+        kotlinx.coroutines.withTimeout(5_000) { search.join() }
+    }
 }

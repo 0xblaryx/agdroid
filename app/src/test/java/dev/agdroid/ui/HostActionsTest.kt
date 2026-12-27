@@ -9,18 +9,23 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.agdroid.R
 import dev.agdroid.hosts.Host
 import dev.agdroid.hosts.HostStore
+import dev.agdroid.ssh.DeviceKey
 import dev.agdroid.ssh.FakeMac
+import dev.agdroid.ssh.HostLogin
+import dev.agdroid.ssh.PresenceNeeded
 import dev.agdroid.ssh.ecKeyPair
 import dev.agdroid.ssh.ecOpenSsh
 import org.junit.Assert.assertEquals
@@ -30,6 +35,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Действия над сессиями мака от нажатия до команды: касаются той сессии, на которую нажали, уходят один раз,
@@ -190,6 +197,70 @@ class HostActionsTest {
                 assertTrue(store.all().isEmpty())
             }
         } }
+    }
+
+    /** Приложение открыто на списке хоста, отпечаток уже отклонили; дальше на вопрос отвечают «да». */
+    private fun declined(block: (AtomicInteger) -> Unit) {
+        Welcome.done(ctx)
+        FakeMac().use { mac -> loggedInTo(mac) {
+            val login = HostLogin.auth
+            val ready = AtomicBoolean(false)
+            HostLogin.auth = { if (!ready.get() || !DeviceKey.gate.await()) throw PresenceNeeded(); login(it) }
+            HostStore(ctx).save(Host("Mac Studio", "127.0.0.1", mac.port, "me", mac.hostKeyLine, "mac", presence = true))
+            ActivityScenario.launch(MainActivity::class.java).use {
+                waitForText(R.string.retry)
+                val asked = AtomicInteger()
+                DeviceKey.gate.quiet()
+                DeviceKey.gate.asker = { done -> asked.incrementAndGet(); done(true); true }
+                ready.set(true)
+                try { block(asked) } finally { DeviceKey.gate.asker = null; DeviceKey.gate.reset() }
+            }
+        } }
+    }
+    private fun waitForText(text: Int) = rule.waitUntil(10_000) { rule.onAllNodes(hasText(ctx.getString(text))).fetchSemanticsNodes().isNotEmpty() }
+
+    // отклонили отпечаток — и до ухода из приложения подключиться было нельзя: кнопка есть, а ничего не делает
+    @Test fun retryAfterADeclinedFingerprintAsksAgain() = declined { asked ->
+        rule.onNodeWithText(ctx.getString(R.string.retry)).performClick()
+        waitForTag("session:$id")
+        assertEquals(1, asked.get())
+    }
+
+    @Test fun aTapOnAHostAfterADeclinedFingerprintAsksAgain() = declined { asked ->
+        rule.onNodeWithContentDescription(ctx.getString(R.string.back)).performClick()
+        waitForTag("host:Mac Studio")
+        rule.onNodeWithTag("host:Mac Studio").performClick()
+        waitForTag("session:$id")
+        assertEquals(1, asked.get())
+    }
+
+    // экран пересоздан при открытом окне: ответа не будет, а подключения ждали бы его три минуты и новое окно не открывали
+    @Test fun aScreenRecreatedUnderThePromptLetsTheNextOneAsk() {
+        Welcome.done(ctx)
+        try { ActivityScenario.launch(MainActivity::class.java).use { app ->
+            DeviceKey.gate.reset()
+            val dial = kotlin.concurrent.thread { DeviceKey.gate.await() }
+            rule.waitUntil(5_000) { rule.waitForIdle(); DeviceKey.gate.asking }
+            rule.waitForIdle()
+            app.recreate()
+            dial.join(5_000)
+            assertEquals(false, dial.isAlive)
+            DeviceKey.gate.asker = { done -> done(true); true }
+            assertTrue(DeviceKey.gate.await())
+        } } finally { DeviceKey.gate.asker = null; DeviceKey.gate.reset() }
+    }
+
+    // PIN на Android 10 — отдельный экран: возврат с него после отказа не должен снова открывать его, и так по кругу
+    @Test fun onlyAReturnToTheAppForgetsADeclinedFingerprint() {
+        Welcome.done(ctx)
+        fun asks(): Boolean { DeviceKey.gate.asker = { done -> done(true); true }; return DeviceKey.gate.await() }
+        try { ActivityScenario.launch(MainActivity::class.java).use { app ->
+            DeviceKey.gate.quiet()
+            app.moveToState(Lifecycle.State.STARTED); app.moveToState(Lifecycle.State.RESUMED)
+            assertEquals(false, asks())
+            app.moveToState(Lifecycle.State.CREATED); app.moveToState(Lifecycle.State.RESUMED)
+            assertTrue(asks())
+        } } finally { DeviceKey.gate.asker = null; DeviceKey.gate.reset() }
     }
 
     // чужая команда или чужая сессия здесь — действие на маке, которого не просили

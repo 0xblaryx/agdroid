@@ -151,6 +151,7 @@ fun TerminalChrome(
     phase: PaneController.Phase,
     ctrl: Boolean,
     onTakeBack: () -> Unit,
+    onUnlock: () -> Unit = {},
     onKey: (TerminalKey) -> Unit,
     onRetrySize: () -> Unit = {},
     onPhoneSize: () -> Unit = {},
@@ -236,6 +237,10 @@ fun TerminalChrome(
                         Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f).testTag("phase"))
                         if (phase == PaneController.Phase.TakenBack || phase is PaneController.Phase.Failed) {
                             Button(onClick = onTakeBack) { Text(stringResource(R.string.take_back)) }
+                        }
+                        // отпечаток не подтвердили: сами больше не спросим
+                        if (phase is PaneController.Phase.Reconnecting && phase.reason.id == R.string.presence_needed) {
+                            Button(onClick = onUnlock, Modifier.testTag("unlock-retry")) { Text(stringResource(R.string.retry)) }
                         }
                         // закончившаяся панель не вернётся, и «Текст» к ней уже не отправить: черновик — только скопировать (iOS PaneView `draftCopy`)
                         if (phase is PaneController.Phase.Gone && compose.text.isNotEmpty()) {
@@ -703,7 +708,8 @@ fun TerminalScreen(title: String, controller: PaneController, subtitle: String? 
         },
         header = header,
         actions = { actions(covered, phase == PaneController.Phase.Live && accepts && !covered && !questioned && !compose.open) },
-        onTakeBack = { controller.takeBack() },
+        onTakeBack = { dev.agdroid.ssh.DeviceKey.gate.reset(); controller.takeBack() },
+        onUnlock = { dev.agdroid.ssh.DeviceKey.gate.reset(); controller.retryNow() },
         onRetrySize = { controller.retrySize() },
         onPhoneSize = { controller.openAtPhoneSize() },
         onPaste = { hold.release(); session.onPasteTextFromClipboard() },

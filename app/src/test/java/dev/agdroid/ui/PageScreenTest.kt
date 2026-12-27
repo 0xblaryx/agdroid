@@ -76,6 +76,26 @@ class PageScreenTest {
         assertTrue(web() !== first)
     }
 
+    // текст, который сам роняет движок, открывался бы заново без конца
+    @Test fun aTextPageThatKeepsKillingItsProcessStopsReopening() {
+        var root: android.view.View? = null
+        fun web(v: android.view.View? = root): android.webkit.WebView? = v as? android.webkit.WebView
+            ?: (v as? android.view.ViewGroup)?.let { g -> (0 until g.childCount).firstNotNullOfOrNull { web(g.getChildAt(it)) } }
+        val source = dev.agdroid.core.PageSource.of(kotlinx.serialization.json.Json.parseToJsonElement("""{"text":{"path":"/tmp/a.txt"}}""") as kotlinx.serialization.json.JsonObject)
+        val shown = dev.agdroid.core.PresentationPage(page = "P", token = "T", identity = "a.txt", source = source!!)
+        val loads = mutableListOf<String>()
+        rule.setContent { root = androidx.compose.ui.platform.LocalView.current; MaterialTheme {
+            TextPageView(shown, { throw java.io.IOException("off") }, null, androidx.compose.runtime.remember { TextController(log = false, follow = false, path = "/tmp/a.txt") }, onLoad = { l, _ -> loads += l.load })
+        } }
+        fun kill() { val w = web()!!; rule.runOnUiThread { assertTrue(org.robolectric.Shadows.shadowOf(w).webViewClient.onRenderProcessGone(w, null)) }; rule.waitForIdle() }
+        val first = web()
+        kill()
+        assertTrue(web() != null && web() !== first)
+        kill()
+        assertEquals(null, web())
+        assertEquals("failed", loads.last())
+    }
+
     // форма со страницы уходила на чужой сервер мимо проверки ссылок, а скрипт мог без конца спрашивать «открыть в браузере?»
     @Test fun aPageCannotPostElsewhereAndAsksToLeaveOnlyAfterATap() {
         mac.pageAttachReply = page("""{"url":{"_0":"https://example.com/"}}""")

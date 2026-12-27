@@ -163,6 +163,14 @@ class PaneController(
         }
     }
 
+    /** «Повторить»: не ждать паузы, с тем же захватом, что шёл. */
+    fun retryNow() {
+        thread(name = "pane-open") {
+            val (claim, reclaim) = synchronized(lock) { attachSerial++; attached = false; asked }
+            begin(claim, reclaim)
+        }
+    }
+
     /** Ввод, ушедший маку: поток презентации говорит маку, что метку, может быть, пора снять. */
     @Volatile var onTyped: ((ByteArray) -> Unit)? = null
 

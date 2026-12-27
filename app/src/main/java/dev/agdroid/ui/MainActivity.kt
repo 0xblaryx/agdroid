@@ -183,7 +183,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         if (AppLock.started(this)) lockAsk = true
     }
 
-    private var away = false
+    private var away = true
     private var returned = false
 
     override fun onStop() {
@@ -209,12 +209,20 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     override fun onResume() {
         super.onResume()
         UpdateInstall.resume(this) // вернулись из настройки «Установка приложений»
-        DeviceKey.gate.reset()
         DeviceKey.gate.asker = ::askPresence
-        if (returned) { returned = false; CatalogHub.shared.wakeAll() } // после asker: ключу может понадобиться отпечаток
+        // только возврат в приложение: после отказа на экране PIN (Android 10) onResume приходит тоже, и окно открывалось бы по кругу
+        if (returned) { returned = false; DeviceKey.gate.reset(); CatalogHub.shared.wakeAll() } // после asker: ключу может понадобиться отпечаток
         DeviceKey.dropLegacyUnless(store.all())
         // после onResume: окно отпечатка показывается только экрану в состоянии RESUMED, а оно наступает после возврата отсюда
         if (lockAsk) { lockAsk = false; window.decorView.post { unlock() } }
+    }
+
+    /** Окно отпечатка открыто с этого экрана. */
+    private var prompting = false
+
+    override fun onDestroy() {
+        if (prompting) DeviceKey.gate.abandon()
+        super.onDestroy()
     }
 
     override fun onPause() {
@@ -223,14 +231,21 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     /** Окно отпечатка или PIN (iOS PresenceGate.authorizeSigning): ключ телефона подпишет следующие 5 минут. */
-    private fun askPresence(done: (Boolean) -> Unit): Boolean {
+    private fun askPresence(answer: (Boolean) -> Unit): Boolean {
         if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return false
+        val done = { ok: Boolean -> prompting = false; answer(ok) }
         runOnUiThread {
+            if (isDestroyed) return@runOnUiThread DeviceKey.gate.abandon()
+            prompting = true
             runCatching {
                 val prompt = androidx.biometric.BiometricPrompt(this, androidx.core.content.ContextCompat.getMainExecutor(this),
                     object : androidx.biometric.BiometricPrompt.AuthenticationCallback() {
                         override fun onAuthenticationSucceeded(result: androidx.biometric.BiometricPrompt.AuthenticationResult) = done(true)
-                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) = done(false)
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                            // ушли из приложения при открытом окне: это не отказ, после возврата спросим снова
+                            if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) away = true
+                            done(false)
+                        }
                     })
                 val info = androidx.biometric.BiometricPrompt.PromptInfo.Builder()
                     .apply {
@@ -388,7 +403,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
         val kind = state.hostKind ?: h.kind
         val muted = MaterialTheme.colorScheme.onSurfaceVariant
         ListItem(
-            modifier = modifier.clickable(onClick = onOpen).alpha(if (unreachable) 0.5f else 1f).testTag("host:${h.name}"),
+            modifier = modifier.clickable { askAgain(stream); onOpen() }.alpha(if (unreachable) 0.5f else 1f).testTag("host:${h.name}"),
             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
             leadingContent = { Icon(if (kind == "server") Icons.Outlined.Dns else Icons.Outlined.LaptopMac, null, Modifier.size(28.dp)) },
             headlineContent = {
@@ -440,6 +455,18 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
                 }
             },
         )
+    }
+
+    /**
+     * Человек сам нажал на хост или «Повторить»: пробуем сразу и после отказа снова спрашиваем отпечаток. iOS на строке
+     * недоступного хоста только повторяет; здесь она ещё и открывается: переименовать и забыть хост можно лишь внутри.
+     */
+    private fun askAgain(stream: CatalogStream) {
+        val s = stream.state.value.status
+        // хосту с другим ключом повтор не поможет: его можно только удалить
+        if (s !is CatalogStream.Status.Retrying && !(s is CatalogStream.Status.Refused && s.keyChanged == null)) return
+        DeviceKey.gate.reset()
+        stream.retryNow()
     }
 
     /** Отметка «был на связи», пока поток живой: и при входе, и раз в минуту, чтобы после обрыва время было верным. */
@@ -753,7 +780,7 @@ class MainActivity : androidx.fragment.app.FragmentActivity() {
             // другой размер на одно открытие (iOS SessionsView `otherSize`): те же правила snooze, что у нажатия
             otherSize = if (ComposePrefs.keepHostSize(this@MainActivity)) R.string.open_phone_size_once else R.string.open_host_size_once,
             onOpenOtherSize = { row -> open(row, !ComposePrefs.keepHostSize(this@MainActivity)) },
-            onRetry = { stream.retryNow() },
+            onRetry = { askAgain(stream) },
             onForget = { confirmForget = true },
             onRenameHost = { renamingHost = true },
             onQuestion = { asking = it.session.id; note = null },

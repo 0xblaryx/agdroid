@@ -72,14 +72,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
-import kotlin.coroutines.resume
 
 /**
  * Текстовая и лог-страница (04 §5.7): поиск, перенос строк, у лога — слежение за концом файла.
@@ -115,7 +113,19 @@ class TextController(log: Boolean, follow: Boolean, seed: dev.agdroid.core.TextS
     internal suspend fun js(expr: String): String? {
         ready.await()
         val w = web ?: return null
-        return suspendCancellableCoroutine { c -> w.evaluateJavascript(expr) { c.resume(it) } }
+        val answer = CompletableDeferred<String?>()
+        waiting += answer
+        try { w.evaluateJavascript(expr) { answer.complete(it) }; return answer.await() } finally { waiting -= answer }
+    }
+
+    private val waiting = mutableSetOf<CompletableDeferred<String?>>()
+
+    /** WebView больше нет: ответов от него не будет, а команда мака ждала бы вечно. Кто ждал загрузки, дождётся новой страницы. */
+    internal fun lost(view: WebView) {
+        if (web !== view) return
+        web = null
+        if (ready.isCompleted) ready = CompletableDeferred()
+        waiting.toList().forEach { it.complete(null) }
     }
 
     private fun pair(r: String?): Pair<Int, Int> {
@@ -250,12 +260,15 @@ fun TextPageView(
     var error by remember { mutableStateOf<String?>(null) }
     // система убила процесс страницы (память): создаём WebView заново и показываем текст ещё раз
     var generation by remember { mutableStateOf(0) }
+    var goneAt by remember { mutableStateOf(-10_000L) }
+    var dead by remember { mutableStateOf(false) }
+    val stopped = stringResource(R.string.page_stopped)
 
     Column(modifier.fillMaxSize()) {
         TextTools(controller, state, searchOpen, onSearch = { scope.launch { controller.search(it) } },
             onOpenSearch = { controller.searchOpen.value = true })
         Box(Modifier.weight(1f).fillMaxWidth().background(Color(android.graphics.Color.parseColor(colors.background)))) {
-            androidx.compose.runtime.key(generation) { AndroidView(modifier = Modifier.fillMaxSize().testTag("page-text"), factory = { c ->
+            if (!dead) androidx.compose.runtime.key(generation) { AndroidView(modifier = Modifier.fillMaxSize().testTag("page-text"), factory = { c ->
                 WebView(c).apply {
                     settings.javaScriptEnabled = true
                     settings.blockNetworkLoads = true
@@ -271,15 +284,21 @@ fun TextPageView(
                         override fun onPageFinished(view: WebView, url: String?) { controller.ready.complete(Unit) }
                         // без ответа true система закрывает всё приложение
                         override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
-                            if (controller.web === view) { controller.web = null; controller.ready = CompletableDeferred(); loadedOnce = false; generation++ }
+                            if (controller.web === view) {
+                                controller.lost(view)
+                                val now = android.os.SystemClock.elapsedRealtime()
+                                // упал сразу после прошлого раза: эта страница роняет его сама, по кругу не открываем
+                                if (now - goneAt < 10_000) { dead = true; error = stopped; onLoad(WebLoad("failed", error = stopped), src.path) }
+                                else { goneAt = now; loadedOnce = false; generation++ }
+                            }
                             return true
                         }
                     }
-                    controller.ready = CompletableDeferred()
+                    if (controller.ready.isCompleted) controller.ready = CompletableDeferred()
                     controller.web = this
                     loadDataWithBaseURL("https://text.agterm-page.invalid/", textPageHtml(colors.css(styled = true), controller.highlights) { n -> c.assets.open(n).bufferedReader().use { it.readText() } }, "text/html", "utf-8", null)
                 }
-            }, onRelease = { if (controller.web === it) controller.web = null; it.destroy() }) }
+            }, onRelease = { controller.lost(it); it.destroy() }) }
             error?.let { Text(it, Modifier.align(Alignment.Center).padding(24.dp), color = MaterialTheme.colorScheme.error) }
         }
     }
