@@ -6,6 +6,8 @@ Every line also goes into CHANGELOG.ru.md: the release carries both, and the app
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-27
+
 ### Added
 
 - In a split session a question from the Mac shows which pane asked, and you can go to the other pane and answer later.
